@@ -1,0 +1,75 @@
+import { ApiError } from './api.js';
+
+export const appLabels = { personal: '个人通信', sandbox: '联调沙盒' };
+
+const personal = [
+  ['BH-1048', 'PENDING', 'MESSAGE', 'msg_82ef', '一条私聊消息冒充客服，要求在外部页面填写短信验证码。', '点开下面的链接，把收到的验证码发给我，我们就可以解锁你的账户。', '2026-11-25T06:42:00Z'],
+  ['BH-1047', 'PENDING', 'GROUP', 'grp_4b27', '群内多次发布投资推广信息，邀请成员到站外联系。', null, '2026-11-25T06:19:00Z'],
+  ['BH-1046', 'IN_REVIEW', 'USER', 'usr_901a', '对方在未获同意的情况下多次发送好友申请及骚扰消息。', '举报者提供了两条重复好友申请的文字记录。', '2026-11-25T05:56:00Z'],
+  ['BH-1045', 'PENDING', 'MESSAGE', 'msg_170a', '收到包含人身攻击的私聊消息，请核实。', null, '2026-11-25T05:31:00Z'],
+  ['BH-1044', 'RESOLVED', 'GROUP', 'grp_78c3', '群内发布大量重复的推广消息。', null, '2026-11-25T04:12:00Z', '已核对举报记录并通知群管理人员。'],
+  ['BH-1043', 'IN_REVIEW', 'MESSAGE', 'msg_62da', '消息要求支付站外费用，并声称来自平台官方。', null, '2026-11-25T03:45:00Z'],
+  ['BH-1042', 'REJECTED', 'USER', 'usr_b743', '该用户可能冒用他人身份。', null, '2026-11-25T02:19:00Z', '现有信息不足以确认冒用。'],
+  ['BH-1041', 'RESOLVED', 'USER', 'usr_a983', '账号反复发送引流信息。', null, '2026-11-24T11:02:00Z', '已处理重复推广行为。'],
+];
+const sandbox = [
+  ['BH-1302', 'PENDING', 'GROUP', 'grp_sb24', '测试群出现重复邀请。', '这是一条仅用于演示权限隔离的证据。', '2026-11-25T04:30:00Z'],
+  ['BH-1301', 'RESOLVED', 'MESSAGE', 'msg_sb12', '测试用户提交了内容举报。', null, '2026-11-24T09:30:00Z', '演示处理已完成。'],
+];
+const grants = [
+  { app_id: 'personal', permissions: ['REPORT_READ', 'REPORT_EVIDENCE_READ', 'REPORT_RESOLVE'] },
+  { app_id: 'sandbox', permissions: ['REPORT_READ'] },
+];
+
+function fixtures(rows) {
+  return rows.map(([report_id, status, target_type, target_id, reason, evidence_text, updated_at, resolution_note]) => ({
+    report_id, status, target_type, target_id, reason, evidence_text, updated_at, resolution_note: resolution_note ?? null,
+    has_evidence: Boolean(evidence_text), reporter_id: 'usr_' + report_id.slice(3),
+  }));
+}
+
+export function createDemoApi() {
+  const reports = { personal: fixtures(personal), sandbox: fixtures(sandbox) };
+  function permitted(app, permission) {
+    const grant = grants.find(item => item.app_id === app);
+    if (!grant) throw new ApiError(404);
+    if (!grant.permissions.includes(permission)) throw new ApiError(403);
+  }
+  function find(app, id) {
+    permitted(app, 'REPORT_READ');
+    const report = reports[app].find(item => item.report_id === id);
+    if (!report) throw new ApiError(404);
+    return report;
+  }
+  return {
+    async session() {
+      return { subject_id: 'demo_reviewer', grants, csrf_token: 'demo-only', expires_at: null };
+    },
+    async reports(app) {
+      permitted(app, 'REPORT_READ');
+      return {
+        items: reports[app].map(({ report_id, status, updated_at, reason }) => ({ report_id, status, updated_at, reason })),
+        next_page_token: null,
+      };
+    },
+    async detail(app, id) {
+      const { evidence_text, ...detail } = find(app, id);
+      return detail;
+    },
+    async evidence(app, id) {
+      permitted(app, 'REPORT_EVIDENCE_READ');
+      const { report_id, evidence_text } = find(app, id);
+      if (!evidence_text) throw new ApiError(404);
+      return { report_id, evidence_text };
+    },
+    async review(app, id, body) {
+      permitted(app, 'REPORT_RESOLVE');
+      const report = find(app, id);
+      const allowed = report.status === 'PENDING' ? ['IN_REVIEW'] :
+        report.status === 'IN_REVIEW' ? ['RESOLVED', 'REJECTED'] : [];
+      if (!allowed.includes(body.status)) throw new ApiError(409);
+      Object.assign(report, body, { updated_at: new Date().toISOString() });
+      return { report_id: id, status: report.status, updated_at: report.updated_at };
+    },
+  };
+}

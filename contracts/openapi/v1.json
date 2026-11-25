@@ -1,0 +1,3437 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title":"Black Hole IM REST API","version":"0.4.0-draft","description":"V0.1–V0.2 联调契约。密码学负载外层可联调，载荷语义随 V0.3 冻结。"},
+  "servers": [{"url":"/","description":"当前服务地址"}],
+  "security": [{"bearerAuth":[]}],
+  "paths": {
+    "/v1/auth/sms-verifications": {
+      "post": {
+        "operationId": "requestSmsVerification",
+        "summary": "发起手机号注册短信验证",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"phone_number":{"$ref":"#/components/schemas/PhoneNumber"}},
+                "required": ["phone_number"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"verification_id":{"$ref":"#/components/schemas/Id"},"expires_at":{"$ref":"#/components/schemas/Time"},"resend_after_seconds":{"type":"integer","minimum":0,"description":"同一手机号的重发等待秒数。"}},
+                      "required": ["verification_id","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/device-challenges": {
+      "post": {
+        "operationId": "createDeviceChallenge",
+        "summary": "申请单次设备证明挑战",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "purpose": {"type":"string","enum":["LOGIN","REFRESH","REGISTER_DEVICE","APPROVE_DEVICE","MANAGE_RECOVERY","RECOVER_ACCOUNT"]},
+                  "device_id": {"$ref":"#/components/schemas/Id"}
+                },
+                "required": ["purpose"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "challenge_id": {"$ref":"#/components/schemas/Id"},
+                        "nonce": {"$ref":"#/components/schemas/OpaqueBytes"},
+                        "expires_at": {"$ref":"#/components/schemas/Time"}
+                      },
+                      "required": ["challenge_id","nonce","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/register": {
+      "post": {
+        "operationId": "registerAccount",
+        "summary": "注册账户",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "verification_id": {"$ref":"#/components/schemas/Id"},
+                  "verification_code": {"$ref":"#/components/schemas/VerificationCode"},
+                  "username": {"type":"string","minLength":3,"maxLength":32,"pattern":"^[A-Za-z][A-Za-z0-9_]{2,31}$"},
+                  "password": {"type":"string","minLength":6,"maxLength":128}
+                },
+                "required": ["verification_id","verification_code","username","password"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"user_id":{"$ref":"#/components/schemas/Id"},"username":{"type":"string"}},
+                      "required": ["user_id","username"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "使用手机号和密码登录",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "username_or_phone": {"$ref":"#/components/schemas/PhoneNumber","description":"保留 v1 字段名，只接受 E.164 手机号。"},
+                  "password": {"type":"string","minLength":6,"maxLength":128},
+                  "device_name": {"type":"string","minLength":1,"maxLength":80},
+                  "device_id": {"$ref":"#/components/schemas/Id"},
+                  "device_proof": {"$ref":"#/components/schemas/DeviceProof"}
+                },
+                "required": ["username_or_phone","password","device_name"],
+                "dependentRequired": {"device_id":["device_proof"],"device_proof":["device_id"]}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Session"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "operationId": "refresh",
+        "summary": "轮换会话令牌",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"refresh_token":{"type":"string"},"device_proof":{"$ref":"#/components/schemas/DeviceProof"}},
+                "required": ["refresh_token"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Session"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "终止当前登录会话",
+        "tags": ["账户与设备"],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "operationId": "listDevices",
+        "summary": "查询本人设备",
+        "tags": ["账户与设备"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/Device"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/devices/{id}/verification": {
+      "put": {
+        "operationId": "submitDeviceIdentity",
+        "summary": "提交本人设备身份",
+        "tags": ["账户与设备"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"public_identity":{"$ref":"#/components/schemas/OpaqueBytes"},"device_proof":{"$ref":"#/components/schemas/DeviceProof"}},
+                "required": ["public_identity","device_proof"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Verification"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "get": {
+        "operationId": "getDeviceVerification",
+        "summary": "查询设备验证记录",
+        "tags": ["账户与设备"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Verification"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/devices/{id}/verify": {
+      "post": {
+        "operationId": "approveDevice",
+        "summary": "批准待验证设备",
+        "tags": ["账户与设备"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"verification_id":{"$ref":"#/components/schemas/Id"},"approval_proof":{"$ref":"#/components/schemas/DeviceProof"}},
+                "required": ["verification_id","approval_proof"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"device_id":{"$ref":"#/components/schemas/Id"},"status":{"type":"string","enum":["ACTIVE"]}},
+                      "required": ["device_id","status"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/devices/{id}": {
+      "delete": {
+        "operationId": "revokeDevice",
+        "summary": "撤销本人设备及其会话",
+        "tags": ["账户与设备"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/devices/me/push-registration": {
+      "put": {
+        "operationId": "upsertPushRegistration",
+        "summary": "登记或更新当前授权设备的移动推送令牌",
+        "tags": ["设备通知"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "platform": {"type":"string","enum":["ANDROID","IOS"]},
+                  "provider": {"type":"string","pattern":"^[A-Z][A-Z0-9_]{1,31}$","description":"iOS 使用 APNS，Android 使用部署允许的渠道。"},
+                  "token": {"type":"string","minLength":1,"maxLength":4096,"writeOnly":true}
+                },
+                "required": ["platform","provider","token"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"registration_version":{"$ref":"#/components/schemas/Counter"}},
+                      "required": ["registration_version"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "delete": {
+        "operationId": "deletePushRegistration",
+        "summary": "停用当前会话登记的推送令牌",
+        "tags": ["设备通知"],
+        "responses": {
+          "204": {"description":"处理成功"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/recovery-email/verifications": {
+      "post": {
+        "operationId": "requestRecoveryEmailVerification",
+        "summary": "向待绑定邮箱发送验证码",
+        "tags": ["账户与设备"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"email":{"type":"string","minLength":3,"maxLength":254,"format":"email"}},
+                "required": ["email"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"verification_id":{"$ref":"#/components/schemas/Id"},"expires_at":{"$ref":"#/components/schemas/Time"}},
+                      "required": ["verification_id","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/recovery-email": {
+      "put": {
+        "operationId": "bindRecoveryEmail",
+        "summary": "通过验证码和设备证明绑定恢复邮箱",
+        "tags": ["账户与设备"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "verification_id": {"$ref":"#/components/schemas/Id"},
+                  "verification_code": {"$ref":"#/components/schemas/VerificationCode"},
+                  "device_proof": {"$ref":"#/components/schemas/DeviceProof"}
+                },
+                "required": ["verification_id","verification_code","device_proof"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {"description":"处理成功"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/recovery-codes": {
+      "post": {
+        "operationId": "issueAccountRecoveryCode",
+        "summary": "生成一次性账号恢复码",
+        "tags": ["账户与设备"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"device_proof":{"$ref":"#/components/schemas/DeviceProof"}},
+                "required": ["device_proof"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"recovery_code":{"$ref":"#/components/schemas/RecoveryCode"}},
+                      "required": ["recovery_code"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/password-resets": {
+      "post": {
+        "operationId": "requestPasswordReset",
+        "summary": "发起密码重置验证",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"username_or_phone":{"$ref":"#/components/schemas/UsernameOrPhone"}},
+                "required": ["username_or_phone"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"verification_id":{"$ref":"#/components/schemas/Id"},"expires_at":{"$ref":"#/components/schemas/Time"}},
+                      "required": ["verification_id","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/password-resets/confirm": {
+      "post": {
+        "operationId": "confirmPasswordReset",
+        "summary": "消费邮件验证码并重置密码",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "verification_id": {"$ref":"#/components/schemas/Id"},
+                  "verification_code": {"$ref":"#/components/schemas/VerificationCode"},
+                  "new_password": {"type":"string","minLength":12,"maxLength":128}
+                },
+                "required": ["verification_id","verification_code","new_password"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {"description":"处理成功"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/account-recoveries": {
+      "post": {
+        "operationId": "requestAccountRecovery",
+        "summary": "发起设备身份恢复",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"username_or_phone":{"$ref":"#/components/schemas/UsernameOrPhone"}},
+                "required": ["username_or_phone"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"verification_id":{"$ref":"#/components/schemas/Id"},"expires_at":{"$ref":"#/components/schemas/Time"}},
+                      "required": ["verification_id","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/auth/account-recoveries/confirm": {
+      "post": {
+        "operationId": "confirmAccountRecovery",
+        "summary": "恢复账号并登记新的加密设备身份",
+        "tags": ["账户与设备"],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "verification_id": {"$ref":"#/components/schemas/Id"},
+                  "verification_code": {"$ref":"#/components/schemas/VerificationCode"},
+                  "recovery_code": {"$ref":"#/components/schemas/RecoveryCode"},
+                  "new_password": {"type":"string","minLength":12,"maxLength":128},
+                  "device_name": {"type":"string","minLength":1,"maxLength":80},
+                  "public_identity": {"$ref":"#/components/schemas/OpaqueBytes"},
+                  "device_proof": {"$ref":"#/components/schemas/DeviceProof"}
+                },
+                "required": ["verification_id","verification_code","recovery_code","new_password","device_name","public_identity","device_proof"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Session"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/users/search": {
+      "get": {
+        "operationId": "searchUsers",
+        "summary": "按完整用户名或用户 ID 查找",
+        "tags": ["联系人"],
+        "parameters": [
+          {"name":"q","in":"query","required":true,"schema":{"type":"string","minLength":1,"maxLength":128}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/Profile"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/friend-requests": {
+      "post": {
+        "operationId": "createFriendRequest",
+        "summary": "发起好友申请",
+        "tags": ["联系人"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"target_user_id":{"$ref":"#/components/schemas/Id"},"note":{"type":"string","minLength":0,"maxLength":200}},
+                "required": ["target_user_id"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/FriendRequest"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/FriendRequest"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "get": {
+        "operationId": "listFriendRequests",
+        "summary": "列出好友申请",
+        "tags": ["联系人"],
+        "parameters": [
+          {"name":"direction","in":"query","required":true,"schema":{"type":"string","enum":["INBOUND","OUTBOUND"]}},
+          {"name":"state","in":"query","required":false,"schema":{"$ref":"#/components/schemas/FriendState"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/FriendRequest"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/friend-requests/{id}/decision": {
+      "post": {
+        "operationId": "decideFriendRequest",
+        "summary": "处理好友申请",
+        "tags": ["联系人"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"decision":{"type":"string","enum":["ACCEPT","REJECT","CANCEL"]}},
+                "required": ["decision"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/FriendRequest"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/contacts": {
+      "get": {
+        "operationId": "listContacts",
+        "summary": "列出联系人",
+        "tags": ["联系人"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/Profile"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/contacts/{user_id}": {
+      "delete": {
+        "operationId": "removeContact",
+        "summary": "解除好友关系",
+        "tags": ["联系人"],
+        "parameters": [{"name":"user_id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/blocks": {
+      "get": {
+        "operationId": "listBlocks",
+        "summary": "列出本人拉黑对象",
+        "tags": ["联系人"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {"user_id":{"$ref":"#/components/schemas/Id"}},
+                            "required": ["user_id"]
+                          }
+                        },
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/blocks/{user_id}": {
+      "put": {
+        "operationId": "blockUser",
+        "summary": "拉黑目标用户",
+        "tags": ["联系人"],
+        "parameters": [{"name":"user_id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "delete": {
+        "operationId": "unblockUser",
+        "summary": "解除拉黑",
+        "tags": ["联系人"],
+        "parameters": [{"name":"user_id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups": {
+      "post": {
+        "operationId": "createGroup",
+        "summary": "创建群组",
+        "tags": ["群组与会话"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","minLength":0,"maxLength":500}},
+                "required": ["name"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupCreated"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}": {
+      "get": {
+        "operationId": "getGroup",
+        "summary": "查询群组详情",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Group"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/members": {
+      "get": {
+        "operationId": "listGroupMembers",
+        "summary": "查询已生效群成员",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/GroupMember"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "post": {
+        "operationId": "inviteGroupMember",
+        "summary": "邀请好友加入群",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"user_id":{"$ref":"#/components/schemas/Id"}},
+                "required": ["user_id"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupInvite"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupInvite"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/group-invites": {
+      "get": {
+        "operationId": "listGroupInvites",
+        "summary": "列出收到的群邀请",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"state","in":"query","required":false,"schema":{"$ref":"#/components/schemas/FriendState"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/GroupInvite"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/group-invites/{id}/decision": {
+      "post": {
+        "operationId": "decideGroupInvite",
+        "summary": "处理群邀请",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"decision":{"type":"string","enum":["ACCEPT","REJECT"]}},
+                "required": ["decision"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupInvite"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/members/{user_id}": {
+      "delete": {
+        "operationId": "removeGroupMember",
+        "summary": "退群或移除成员",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"user_id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/members/{user_id}/role": {
+      "put": {
+        "operationId": "setGroupMemberRole",
+        "summary": "调整群成员角色",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"user_id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"role":{"type":"string","enum":["ADMIN","MEMBER"]}},
+                "required": ["role"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupMember"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/transfer": {
+      "post": {
+        "operationId": "transferGroup",
+        "summary": "转让群主身份",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"new_owner_user_id":{"$ref":"#/components/schemas/Id"}},
+                "required": ["new_owner_user_id"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"owner_user_id":{"$ref":"#/components/schemas/Id"}},
+                      "required": ["owner_user_id"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/conversations": {
+      "get": {
+        "operationId": "listConversations",
+        "summary": "查询活跃会话",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/Conversation"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "post": {
+        "operationId": "openDirectConversation",
+        "summary": "打开或创建单聊",
+        "tags": ["群组与会话"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"type":{"type":"string","enum":["DIRECT"]},"peer_user_id":{"$ref":"#/components/schemas/Id"}},
+                "required": ["type","peer_user_id"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Direct"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Direct"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/conversations/{id}/settings": {
+      "patch": {
+        "operationId": "setConversationSettings",
+        "summary": "修改本人会话设置",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"pinned":{"type":"boolean"},"muted":{"type":"boolean"}},
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Settings"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/conversations/{id}/messages": {
+      "get": {
+        "operationId": "getMessageHistory",
+        "summary": "分页查询历史消息",
+        "tags": ["群组与会话"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"before_seq","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Counter"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/MessageView"}},
+                        "next_before_seq": {"anyOf":[{"$ref":"#/components/schemas/Counter"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_before_seq"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "sendMessage",
+        "summary": "提交密文消息",
+        "tags": ["消息与同步"],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SendMessage"}}}},
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/MessageAck"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/MessageAck"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "413": {"$ref":"#/components/responses/TooLarge"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/messages/{id}/recall": {
+      "post": {
+        "operationId": "recallMessage",
+        "summary": "撤回本人消息",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"message_id":{"$ref":"#/components/schemas/Id"},"recalled_at":{"$ref":"#/components/schemas/Time"}},
+                      "required": ["message_id","recalled_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/messages/{id}/view": {
+      "delete": {
+        "operationId": "deleteMessageView",
+        "summary": "从本人视图中删除",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "204": {"description":"处理成功，无响应体"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/conversations/{id}/read-cursor": {
+      "put": {
+        "operationId": "advanceReadCursor",
+        "summary": "推进已读位置",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"read_through_seq":{"$ref":"#/components/schemas/Counter"}},
+                "required": ["read_through_seq"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/ReadCursor"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/sync": {
+      "get": {
+        "operationId": "syncEvents",
+        "summary": "获取授权增量事件",
+        "tags": ["消息与同步"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"cursor","in":"query","required":true,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/SyncEvent"}},
+                        "next_cursor": {"$ref":"#/components/schemas/Cursor"},
+                        "has_more": {"type":"boolean"}
+                      },
+                      "required": ["items","next_cursor","has_more"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "410": {"$ref":"#/components/responses/Gone"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/sync/snapshot": {
+      "get": {
+        "operationId": "getSyncSnapshot",
+        "summary": "分页读取固定水位快照",
+        "tags": ["消息与同步"],
+        "parameters": [
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/SnapshotItem"}},
+                        "sync_cursor": {"$ref":"#/components/schemas/Cursor"},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","sync_cursor","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "410": {"$ref":"#/components/responses/Gone"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/keys/devices/{id}": {
+      "get": {
+        "operationId": "getDeviceKey",
+        "summary": "查询设备公开身份",
+        "tags": ["密钥"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "device_id": {"$ref":"#/components/schemas/Id"},
+                        "public_identity": {"$ref":"#/components/schemas/OpaqueBytes"},
+                        "fingerprint": {"type":"string"},
+                        "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+                        "identity_generation": {"$ref":"#/components/schemas/Counter"}
+                      },
+                      "required": ["device_id","public_identity","fingerprint","protocol_version","identity_generation"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/keys/packages": {
+      "post": {
+        "operationId": "publishKeyPackages",
+        "summary": "登记设备公开密钥包",
+        "tags": ["密钥"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+                  "packages": {"type":"array","items":{"$ref":"#/components/schemas/PublicPackage"},"maxItems":100,"minItems":1}
+                },
+                "required": ["protocol_version","packages"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"package_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":100}},
+                      "required": ["package_ids"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "413": {"$ref":"#/components/responses/TooLarge"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/keys/bundles/claim": {
+      "post": {
+        "operationId": "claimKeyBundles",
+        "summary": "为单聊领取当前设备集合的公钥包",
+        "tags": ["密钥"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"conversation_id":{"$ref":"#/components/schemas/Id"},"claim_id":{"type":"string","format":"uuid"}},
+                "required": ["conversation_id","claim_id"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "device_set_version": {"$ref":"#/components/schemas/Counter"},
+                        "bundles": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "device_id": {"$ref":"#/components/schemas/Id"},
+                              "public_identity": {"$ref":"#/components/schemas/OpaqueBytes"},
+                              "fingerprint": {"type":"string"},
+                              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+                              "packages": {"type":"array","items":{"$ref":"#/components/schemas/PublicPackage"}},
+                              "identity_generation": {"$ref":"#/components/schemas/Counter"}
+                            },
+                            "required": ["device_id","public_identity","fingerprint","protocol_version","packages","identity_generation"]
+                          },
+                          "maxItems": 64
+                        }
+                      },
+                      "required": ["device_set_version","bundles"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/keys/state": {
+      "get": {
+        "operationId": "getGroupKeyState",
+        "summary": "读取授权群更新材料",
+        "tags": ["密钥"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"after_epoch","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Counter"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "membership_version": {"$ref":"#/components/schemas/Counter"},
+                        "group_epoch": {"$ref":"#/components/schemas/Counter"},
+                        "crypto_state": {"$ref":"#/components/schemas/CryptoState"},
+                        "target_membership_version": {"$ref":"#/components/schemas/Counter"},
+                        "target_devices": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {"user_id":{"$ref":"#/components/schemas/Id"},"device_id":{"$ref":"#/components/schemas/Id"}},
+                            "required": ["user_id","device_id"]
+                          }
+                        },
+                        "updates": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "group_epoch": {"$ref":"#/components/schemas/Counter"},
+                              "membership_version": {"$ref":"#/components/schemas/Counter"},
+                              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+                              "commit_payload": {"$ref":"#/components/schemas/OpaqueBytes"},
+                              "welcome_payload": {"$ref":"#/components/schemas/OpaqueBytes"}
+                            },
+                            "required": ["group_epoch","membership_version","protocol_version","commit_payload"]
+                          }
+                        },
+                        "next_after_epoch": {"anyOf":[{"$ref":"#/components/schemas/Counter"},{"type":"null"}]}
+                      },
+                      "required": ["membership_version","group_epoch","crypto_state","updates","next_after_epoch"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/groups/{id}/keys/commit": {
+      "post": {
+        "operationId": "commitGroupKeys",
+        "summary": "提交群成员及密钥代次更新",
+        "tags": ["密钥"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "commit_id": {"type":"string","format":"uuid"},
+                  "expected_membership_version": {"$ref":"#/components/schemas/Counter"},
+                  "previous_epoch": {"$ref":"#/components/schemas/Counter"},
+                  "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+                  "commit_payload": {"$ref":"#/components/schemas/OpaqueBytes"},
+                  "welcome_payloads": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"recipient_device_id":{"$ref":"#/components/schemas/Id"},"welcome_payload":{"$ref":"#/components/schemas/OpaqueBytes"}},
+                      "required": ["recipient_device_id","welcome_payload"]
+                    }
+                  }
+                },
+                "required": ["commit_id","expected_membership_version","previous_epoch","protocol_version","commit_payload"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/GroupCrypto"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "413": {"$ref":"#/components/responses/TooLarge"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/media/uploads": {
+      "post": {
+        "operationId": "createMediaUpload",
+        "summary": "签发密文附件上传任务",
+        "tags": ["附件"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "ciphertext_size": {"type":"integer","minimum":1,"maximum":101000000},
+                  "ciphertext_sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"}
+                },
+                "required": ["conversation_id","ciphertext_size","ciphertext_sha256"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "attachment_id": {"$ref":"#/components/schemas/Id"},
+                        "upload_url": {"type":"string","format":"uri"},
+                        "expires_at": {"$ref":"#/components/schemas/Time"},
+                        "required_headers": {"type":"object","additionalProperties":{"type":"string"}}
+                      },
+                      "required": ["attachment_id","upload_url","expires_at","required_headers"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "413": {"$ref":"#/components/responses/TooLarge"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/media/uploads/{id}/complete": {
+      "post": {
+        "operationId": "completeMediaUpload",
+        "summary": "校验并绑定已上传密文的指定对象版本",
+        "tags": ["附件"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"attachment_id":{"$ref":"#/components/schemas/Id"},"state":{"type":"string","enum":["READY"]}},
+                      "required": ["attachment_id","state"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "410": {"$ref":"#/components/responses/Gone"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "object_version_id": {"type":"string","minLength":1,"maxLength":1024,"pattern":"\\S","not":{"pattern":"^\\s*[nN][uU][lL][lL]\\s*$"}}
+                },
+                "required": ["object_version_id"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/media/attachments/{id}/download": {
+      "get": {
+        "operationId": "getAttachmentDownload",
+        "summary": "签发授权附件下载地址",
+        "tags": ["附件"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {"download_url":{"type":"string","format":"uri"},"expires_at":{"$ref":"#/components/schemas/Time"}},
+                      "required": ["download_url","expires_at"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/reports": {
+      "post": {
+        "operationId": "createReport",
+        "summary": "提交举报及可选主动共享的证据",
+        "tags": ["举报"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "target_type": {"type":"string","enum":["USER","GROUP","MESSAGE"]},
+                  "target_id": {"$ref":"#/components/schemas/Id"},
+                  "reason": {"type":"string","minLength":1,"maxLength":500},
+                  "evidence_text": {"type":"string","minLength":1,"maxLength":4000},
+                  "consent": {"const":true}
+                },
+                "required": ["target_type","target_id","reason"],
+                "dependentRequired": {"evidence_text":["consent"],"consent":["evidence_text"]}
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Report"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "413": {"$ref":"#/components/responses/TooLarge"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/reports/{id}": {
+      "get": {
+        "operationId": "getOwnReport",
+        "summary": "查询本人举报状态",
+        "tags": ["举报"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Report"}},
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/admin/session": {
+      "get": {
+        "operationId": "getAdminSession",
+        "summary": "读取后台会话与当前授权",
+        "tags": ["运营后台"],
+        "security": [{"adminSession":[]}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/AdminSession"}},
+                  "required": ["data"]
+                }
+              }
+            },
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}}
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      },
+      "delete": {
+        "operationId": "endAdminSession",
+        "summary": "终止后台会话",
+        "tags": ["运营后台"],
+        "security": [{"adminSession":[]}],
+        "parameters": [{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string","minLength":1,"maxLength":512}}],
+        "responses": {
+          "204": {"description":"处理成功","headers":{"Set-Cookie":{"schema":{"type":"string"},"description":"使后台 Cookie 失效。"}}},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/admin/reports": {
+      "get": {
+        "operationId": "listAdminReports",
+        "summary": "审核人员查询举报",
+        "tags": ["运营后台"],
+        "parameters": [
+          {"name":"status","in":"query","required":false,"schema":{"$ref":"#/components/schemas/ReportState"}},
+          {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
+          {"name":"page_token","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Cursor"}},
+          {"name":"app_id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/Report"}},
+                        "next_page_token": {"anyOf":[{"$ref":"#/components/schemas/Cursor"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            },
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}}
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "security": [{"adminSession":[]}],
+        "x-required-permissions": ["REPORT_READ"]
+      }
+    },
+    "/v1/admin/reports/{id}": {
+      "get": {
+        "operationId": "getAdminReport",
+        "summary": "审核人员查询举报详情摘要",
+        "tags": ["运营后台"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"app_id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/ReportDetail"}},
+                  "required": ["data"]
+                }
+              }
+            },
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}}
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "security": [{"adminSession":[]}],
+        "x-required-permissions": ["REPORT_READ"]
+      },
+      "patch": {
+        "operationId": "reviewReport",
+        "summary": "更新审核状态",
+        "tags": ["运营后台"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"app_id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string","minLength":1,"maxLength":512}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "status": {"type":"string","enum":["IN_REVIEW","RESOLVED","REJECTED"]},
+                  "resolution_note": {"type":"string","minLength":1,"maxLength":1000}
+                },
+                "required": ["status","resolution_note"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/Report"}},
+                  "required": ["data"]
+                }
+              }
+            },
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}}
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "security": [{"adminSession":[]}],
+        "x-required-permissions": ["REPORT_READ","REPORT_RESOLVE"]
+      }
+    },
+    "/v1/admin/reports/{id}/evidence": {
+      "get": {
+        "operationId": "getReportEvidence",
+        "summary": "读取用户主动共享的举报证据",
+        "tags": ["运营后台"],
+        "security": [{"adminSession":[]}],
+        "x-required-permissions": ["REPORT_READ","REPORT_EVIDENCE_READ"],
+        "parameters": [
+          {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"app_id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"data":{"$ref":"#/components/schemas/ReportEvidence"}},
+                  "required": ["data"]
+                }
+              }
+            },
+            "headers": {"Cache-Control":{"schema":{"type":"string","enum":["no-store"]},"required":true}}
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {"type":"http","scheme":"bearer"},
+      "adminSession": {"type":"apiKey","in":"cookie","name":"__Host-im_admin","description":"OIDC 登录后由同源后台签发的会话 Cookie。"}
+    },
+    "responses": {
+      "BadRequest": {"description":"参数或协议无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "Unauthorized": {"description":"身份认证失败","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "Forbidden": {"description":"权限或参与关系无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "NotFound": {"description":"资源不存在或不可见","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "Conflict": {"description":"业务状态冲突","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "Gone": {"description":"同步凭证到期","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "TooLarge": {"description":"请求负载超过上限","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "RateLimited": {
+        "description": "限流",
+        "headers": {"Retry-After":{"schema":{"type":"integer","minimum":0,"maximum":2147483647},"description":"等待秒数。"}},
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+      },
+      "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+    },
+    "schemas": {
+      "Id": {"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"},
+      "Counter": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$","description":"十进制字符串，服务端校验不超过有符号 64 位整数上限。"},
+      "Time": {"type":"string","format":"date-time"},
+      "OpaqueBytes": {
+        "type": "string",
+        "minLength": 4,
+        "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        "contentEncoding": "base64"
+      },
+      "Cursor": {"type":"string","minLength":1,"maxLength":4096},
+      "DeviceStatus": {"type":"string","enum":["PENDING_VERIFICATION","ACTIVE","REVOKED"]},
+      "FriendState": {"type":"string","enum":["PENDING","ACCEPTED","REJECTED","CANCELED","EXPIRED"]},
+      "CryptoState": {"type":"string","enum":["REKEY_PENDING","READY"]},
+      "Role": {"type":"string","enum":["OWNER","ADMIN","MEMBER"]},
+      "ReportState": {"type":"string","enum":["PENDING","IN_REVIEW","RESOLVED","REJECTED"]},
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {"type":"string","pattern":"^[A-Z][A-Z0-9_]*$"},
+              "message": {"type":"string"},
+              "request_id": {"$ref":"#/components/schemas/Id"},
+              "retry_after_ms": {"type":"integer","minimum":0,"maximum":2147483647}
+            },
+            "required": ["code","message","request_id"]
+          }
+        },
+        "required": ["error"]
+      },
+      "DeviceProof": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"challenge_id":{"$ref":"#/components/schemas/Id"},"payload":{"$ref":"#/components/schemas/OpaqueBytes"}},
+        "required": ["challenge_id","payload"],
+        "description": "证明签名及上下文编码由 V0.3 冻结。"
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "access_token": {"type":"string"},
+          "refresh_token": {"type":"string"},
+          "expires_at": {"$ref":"#/components/schemas/Time"},
+          "device_id": {"$ref":"#/components/schemas/Id"},
+          "device_status": {"$ref":"#/components/schemas/DeviceStatus"}
+        },
+        "required": ["access_token","refresh_token","expires_at","device_id","device_status"]
+      },
+      "Device": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {"$ref":"#/components/schemas/Id"},
+          "device_name": {"type":"string"},
+          "status": {"$ref":"#/components/schemas/DeviceStatus"},
+          "fingerprint": {"anyOf":[{"type":"string"},{"type":"null"}]},
+          "last_seen_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]}
+        },
+        "required": ["device_id","device_name","status","fingerprint","last_seen_at"]
+      },
+      "Verification": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "status": {"$ref":"#/components/schemas/DeviceStatus"},
+          "verification_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
+          "expires_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]}
+        },
+        "required": ["status","verification_id","expires_at"]
+      },
+      "Profile": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "user_id": {"$ref":"#/components/schemas/Id"},
+          "username": {"type":"string"},
+          "display_name": {"type":"string"},
+          "avatar_url": {"anyOf":[{"type":"string","format":"uri"},{"type":"null"}]}
+        },
+        "required": ["user_id","username","display_name","avatar_url"]
+      },
+      "FriendRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {"$ref":"#/components/schemas/Id"},
+          "sender_id": {"$ref":"#/components/schemas/Id"},
+          "sender_username": {"type":"string","description":"好友申请列表返回发送者的当前用户名。"},
+          "target_user_id": {"$ref":"#/components/schemas/Id"},
+          "state": {"$ref":"#/components/schemas/FriendState"},
+          "expires_at": {"$ref":"#/components/schemas/Time"}
+        },
+        "required": ["request_id","sender_id","target_user_id","state","expires_at"]
+      },
+      "GroupInvite": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "invite_id": {"$ref":"#/components/schemas/Id"},
+          "group_id": {"$ref":"#/components/schemas/Id"},
+          "state": {"$ref":"#/components/schemas/FriendState"},
+          "expires_at": {"$ref":"#/components/schemas/Time"}
+        },
+        "required": ["invite_id","group_id","state","expires_at"]
+      },
+      "GroupCrypto": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "membership_version": {"$ref":"#/components/schemas/Counter"},
+          "group_epoch": {"$ref":"#/components/schemas/Counter"},
+          "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
+        },
+        "required": ["membership_version","group_epoch","crypto_state"]
+      },
+      "GroupCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "group_id": {"$ref":"#/components/schemas/Id"},
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "membership_version": {"$ref":"#/components/schemas/Counter"},
+          "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
+        },
+        "required": ["group_id","conversation_id","membership_version","crypto_state"]
+      },
+      "Group": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "group_id": {"$ref":"#/components/schemas/Id"},
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "name": {"type":"string"},
+          "description": {"type":"string"},
+          "role": {"$ref":"#/components/schemas/Role"},
+          "member_count": {"type":"integer","minimum":0,"maximum":200},
+          "membership_version": {"$ref":"#/components/schemas/Counter"},
+          "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
+        },
+        "required": ["group_id","conversation_id","name","description","role","member_count","membership_version","crypto_state"]
+      },
+      "GroupMember": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"user_id":{"$ref":"#/components/schemas/Id"},"role":{"$ref":"#/components/schemas/Role"}},
+        "required": ["user_id","role"]
+      },
+      "Direct": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "type": {"type":"string","enum":["DIRECT"]},
+          "encryption_mode": {"type":"string","enum":["E2EE"]}
+        },
+        "required": ["conversation_id","type","encryption_mode"]
+      },
+      "Conversation": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "type": {"type":"string","enum":["DIRECT","GROUP"]},
+          "encryption_mode": {"type":"string","enum":["E2EE"]},
+          "last_visible_seq": {"$ref":"#/components/schemas/Counter"},
+          "read_through_seq": {"$ref":"#/components/schemas/Counter"},
+          "unread_count": {"type":"integer","minimum":0,"maximum":2147483647},
+          "pinned": {"type":"boolean"},
+          "muted": {"type":"boolean"},
+          "peer_user_id": {"$ref":"#/components/schemas/Id"},
+          "group_id": {"$ref":"#/components/schemas/Id"}
+        },
+        "required": ["conversation_id","type","encryption_mode","last_visible_seq","read_through_seq","unread_count","pinned","muted"],
+        "oneOf": [
+          {"properties":{"type":{"type":"string","enum":["DIRECT"]}},"required":["peer_user_id"],"not":{"required":["group_id"]}},
+          {"properties":{"type":{"type":"string","enum":["GROUP"]}},"required":["group_id"],"not":{"required":["peer_user_id"]}}
+        ]
+      },
+      "Settings": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"pinned":{"type":"boolean"},"muted":{"type":"boolean"}},
+        "required": ["pinned","muted"]
+      },
+      "ReadCursor": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"conversation_id":{"$ref":"#/components/schemas/Id"},"read_through_seq":{"$ref":"#/components/schemas/Counter"}},
+        "required": ["conversation_id","read_through_seq"]
+      },
+      "Envelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"recipient_device_id":{"$ref":"#/components/schemas/Id"},"ciphertext":{"$ref":"#/components/schemas/OpaqueBytes"}},
+        "required": ["recipient_device_id","ciphertext"]
+      },
+      "MessageAck": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "client_message_id": {"type":"string","format":"uuid"},
+          "message_id": {"$ref":"#/components/schemas/Id"},
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "seq": {"$ref":"#/components/schemas/Counter"},
+          "committed_at": {"$ref":"#/components/schemas/Time"}
+        },
+        "required": ["client_message_id","message_id","conversation_id","seq","committed_at"]
+      },
+      "PublicPackage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "package_id": {"$ref":"#/components/schemas/Id"},
+          "kind": {"type":"string"},
+          "public_payload": {"$ref":"#/components/schemas/OpaqueBytes"}
+        },
+        "required": ["package_id","kind","public_payload"]
+      },
+      "Report": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "report_id": {"$ref":"#/components/schemas/Id"},
+          "status": {"$ref":"#/components/schemas/ReportState"},
+          "updated_at": {"$ref":"#/components/schemas/Time"}
+        },
+        "required": ["report_id","status","updated_at"]
+      },
+      "ReportDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "report_id": {"$ref":"#/components/schemas/Id"},
+          "status": {"$ref":"#/components/schemas/ReportState"},
+          "updated_at": {"$ref":"#/components/schemas/Time"},
+          "reporter_id": {"$ref":"#/components/schemas/Id"},
+          "target_type": {"type":"string","enum":["USER","GROUP","MESSAGE"]},
+          "target_id": {"$ref":"#/components/schemas/Id"},
+          "reason": {"type":"string"},
+          "resolution_note": {"anyOf":[{"type":"string"},{"type":"null"}]},
+          "has_evidence": {"type":"boolean"}
+        },
+        "required": ["report_id","status","updated_at","reporter_id","target_type","target_id","reason","has_evidence","resolution_note"]
+      },
+      "SendMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10,"uniqueItems":true},
+              "device_set_version": {"$ref":"#/components/schemas/Counter"},
+              "envelopes": {"type":"array","items":{"$ref":"#/components/schemas/Envelope"},"maxItems":64,"minItems":1}
+            },
+            "required": ["client_message_id","conversation_id","encryption_mode","protocol_version","device_set_version","envelopes"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10,"uniqueItems":true},
+              "membership_version": {"$ref":"#/components/schemas/Counter"},
+              "group_epoch": {"$ref":"#/components/schemas/Counter"},
+              "group_ciphertext": {"$ref":"#/components/schemas/OpaqueBytes"}
+            },
+            "required": [
+              "client_message_id",
+              "conversation_id",
+              "encryption_mode",
+              "protocol_version",
+              "membership_version",
+              "group_epoch",
+              "group_ciphertext"
+            ]
+          }
+        ]
+      },
+      "MessageView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "message_id": {"$ref":"#/components/schemas/Id"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "seq": {"$ref":"#/components/schemas/Counter"},
+              "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_user_id": {"$ref":"#/components/schemas/Id"},
+              "sender_device_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10},
+              "content_state": {"type":"string","enum":["AVAILABLE"]},
+              "envelope": {"$ref":"#/components/schemas/Envelope"}
+            },
+            "required": [
+              "client_message_id",
+              "message_id",
+              "conversation_id",
+              "seq",
+              "committed_at",
+              "sender_user_id",
+              "sender_device_id",
+              "encryption_mode",
+              "protocol_version",
+              "attachment_ids",
+              "content_state",
+              "envelope"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "message_id": {"$ref":"#/components/schemas/Id"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "seq": {"$ref":"#/components/schemas/Counter"},
+              "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_user_id": {"$ref":"#/components/schemas/Id"},
+              "sender_device_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10},
+              "content_state": {"type":"string","enum":["AVAILABLE"]},
+              "group_epoch": {"$ref":"#/components/schemas/Counter"},
+              "group_ciphertext": {"$ref":"#/components/schemas/OpaqueBytes"}
+            },
+            "required": [
+              "client_message_id",
+              "message_id",
+              "conversation_id",
+              "seq",
+              "committed_at",
+              "sender_user_id",
+              "sender_device_id",
+              "encryption_mode",
+              "protocol_version",
+              "attachment_ids",
+              "content_state",
+              "group_epoch",
+              "group_ciphertext"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "message_id": {"$ref":"#/components/schemas/Id"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "seq": {"$ref":"#/components/schemas/Counter"},
+              "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_user_id": {"$ref":"#/components/schemas/Id"},
+              "sender_device_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10},
+              "content_state": {"type":"string","enum":["LOCAL_ONLY","KEY_UNAVAILABLE"]}
+            },
+            "required": [
+              "client_message_id",
+              "message_id",
+              "conversation_id",
+              "seq",
+              "committed_at",
+              "sender_user_id",
+              "sender_device_id",
+              "encryption_mode",
+              "protocol_version"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "client_message_id": {"type":"string","format":"uuid"},
+              "message_id": {"$ref":"#/components/schemas/Id"},
+              "conversation_id": {"$ref":"#/components/schemas/Id"},
+              "seq": {"$ref":"#/components/schemas/Counter"},
+              "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_user_id": {"$ref":"#/components/schemas/Id"},
+              "sender_device_id": {"$ref":"#/components/schemas/Id"},
+              "encryption_mode": {"type":"string","enum":["E2EE"]},
+              "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
+              "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10},
+              "content_state": {"type":"string","enum":["RECALLED"]},
+              "recalled_at": {"$ref":"#/components/schemas/Time"}
+            },
+            "required": [
+              "client_message_id",
+              "message_id",
+              "conversation_id",
+              "seq",
+              "committed_at",
+              "sender_user_id",
+              "sender_device_id",
+              "encryption_mode",
+              "protocol_version",
+              "recalled_at",
+              "content_state"
+            ],
+            "not": {"required":["attachment_ids"]}
+          }
+        ]
+      },
+      "SyncEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["message.receive"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {"$ref":"#/components/schemas/MessageView"}
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["message.delivered"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "message_id": {"$ref":"#/components/schemas/Id"},
+                  "user_id": {"$ref":"#/components/schemas/Id"},
+                  "delivered_at": {"$ref":"#/components/schemas/Time"}
+                },
+                "required": ["message_id","user_id","delivered_at"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["message.read"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "read_through_seq": {"$ref":"#/components/schemas/Counter"},
+                  "reader_user_id": {"$ref":"#/components/schemas/Id"}
+                },
+                "required": ["conversation_id","read_through_seq","reader_user_id"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["message.recall"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "message_id": {"$ref":"#/components/schemas/Id"},
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "seq": {"$ref":"#/components/schemas/Counter"},
+                  "recalled_at": {"$ref":"#/components/schemas/Time"}
+                },
+                "required": ["message_id","conversation_id","seq","recalled_at"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["message.view_deleted"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "message_id": {"$ref":"#/components/schemas/Id"},
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "seq": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["message_id","conversation_id","seq"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["friend_request.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"request":{"$ref":"#/components/schemas/FriendRequest"},"version":{"$ref":"#/components/schemas/Counter"}},
+                "required": ["request","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["contact.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "user_id": {"$ref":"#/components/schemas/Id"},
+                  "active": {"type":"boolean"},
+                  "profile": {"$ref":"#/components/schemas/Profile"},
+                  "version": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["user_id","active","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["block.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"user_id":{"$ref":"#/components/schemas/Id"},"blocked":{"type":"boolean"},"version":{"$ref":"#/components/schemas/Counter"}},
+                "required": ["user_id","blocked","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["group.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "group_id": {"$ref":"#/components/schemas/Id"},
+                  "membership_version": {"$ref":"#/components/schemas/Counter"},
+                  "visible": {"type":"boolean"},
+                  "crypto_state": {"$ref":"#/components/schemas/CryptoState"},
+                  "group": {"$ref":"#/components/schemas/Group"},
+                  "version": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["group_id","membership_version","visible","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["group_invite.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"invite":{"$ref":"#/components/schemas/GroupInvite"},"version":{"$ref":"#/components/schemas/Counter"}},
+                "required": ["invite","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["conversation.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "visible": {"type":"boolean"},
+                  "conversation": {"$ref":"#/components/schemas/Conversation"},
+                  "version": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["conversation_id","visible","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["key.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "conversation_id": {"$ref":"#/components/schemas/Id"},
+                  "device_id": {"$ref":"#/components/schemas/Id"},
+                  "version": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"$ref":"#/components/schemas/Id"},
+              "event": {"type":"string","enum":["device.updated"]},
+              "occurred_at": {"$ref":"#/components/schemas/Time"},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "device_id": {"$ref":"#/components/schemas/Id"},
+                  "status": {"$ref":"#/components/schemas/DeviceStatus"},
+                  "version": {"$ref":"#/components/schemas/Counter"}
+                },
+                "required": ["device_id","status","version"]
+              }
+            },
+            "required": ["event_id","event","occurred_at","data"]
+          }
+        ]
+      },
+      "SnapshotItem": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["CONVERSATION"]},"data":{"$ref":"#/components/schemas/Conversation"}},
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["GROUP"]},"data":{"$ref":"#/components/schemas/Group"}},
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type":"string","enum":["GROUP_MEMBER"]},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"group_id":{"$ref":"#/components/schemas/Id"},"member":{"$ref":"#/components/schemas/GroupMember"}},
+                "required": ["group_id","member"]
+              }
+            },
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["CONTACT"]},"data":{"$ref":"#/components/schemas/Profile"}},
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type":"string","enum":["BLOCK"]},
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"user_id":{"$ref":"#/components/schemas/Id"}},
+                "required": ["user_id"]
+              }
+            },
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["FRIEND_REQUEST"]},"data":{"$ref":"#/components/schemas/FriendRequest"}},
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["GROUP_INVITE"]},"data":{"$ref":"#/components/schemas/GroupInvite"}},
+            "required": ["type","data"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"type":{"type":"string","enum":["DEVICE"]},"data":{"$ref":"#/components/schemas/Device"}},
+            "required": ["type","data"]
+          }
+        ]
+      },
+      "PhoneNumber": {"type":"string","pattern":"^[+][1-9][0-9]{1,14}$","description":"已规范为 E.164 的手机号。"},
+      "UsernameOrPhone": {
+        "oneOf": [
+          {"$ref":"#/components/schemas/PhoneNumber"},
+          {"type":"string","minLength":3,"maxLength":32,"pattern":"^[A-Za-z][A-Za-z0-9_]{2,31}$"}
+        ]
+      },
+      "VerificationCode": {"type":"string","pattern":"^[0-9]{6}$"},
+      "RecoveryCode": {"type":"string","pattern":"^[A-Za-z0-9_-]{21}[AQgw]$","description":"128 位随机值，无填充 Base64URL。"},
+      "AdminPermission": {"type":"string","enum":["REPORT_READ","REPORT_EVIDENCE_READ","REPORT_RESOLVE"]},
+      "AdminSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "subject_id": {"$ref":"#/components/schemas/Id"},
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "app_id": {"$ref":"#/components/schemas/Id"},
+                "permissions": {"type":"array","items":{"$ref":"#/components/schemas/AdminPermission"}}
+              },
+              "required": ["app_id","permissions"]
+            }
+          },
+          "csrf_token": {"type":"string"},
+          "expires_at": {"$ref":"#/components/schemas/Time"}
+        },
+        "required": ["subject_id","grants","csrf_token","expires_at"]
+      },
+      "ReportEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"report_id":{"$ref":"#/components/schemas/Id"},"evidence_text":{"type":"string"}},
+        "required": ["report_id","evidence_text"]
+      }
+    }
+  }
+}

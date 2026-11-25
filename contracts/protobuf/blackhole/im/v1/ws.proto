@@ -1,0 +1,309 @@
+syntax = "proto3";
+
+package blackhole.im.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Each WSS binary frame carries exactly one ClientFrame or ServerFrame.
+// The field selected in payload determines the event name.
+message ClientFrame {
+  uint32 version = 1;
+  string request_id = 2;
+  reserved 3 to 9;
+  oneof payload {
+    Authenticate connection_auth = 10;
+    Heartbeat connection_heartbeat = 11;
+    SendMessage message_send = 12;
+    DeliverMessage message_delivered = 13;
+    AdvanceReadCursor message_read = 14;
+  }
+}
+
+message ServerFrame {
+  uint32 version = 1;
+  string request_id = 2;
+  string event_id = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+  reserved 5 to 9;
+  oneof payload {
+    Authenticated connection_authenticated = 10;
+    Heartbeat connection_pong = 11;
+    MessageAck message_ack = 12;
+    MessageView message_receive = 13;
+    MessageDelivered message_delivered = 14;
+    MessageRead message_read = 15;
+    MessageRecall message_recall = 16;
+    MessageViewDeleted message_view_deleted = 17;
+    FriendRequestUpdated friend_request_updated = 18;
+    ContactUpdated contact_updated = 19;
+    BlockUpdated block_updated = 20;
+    GroupUpdated group_updated = 21;
+    GroupInviteUpdated group_invite_updated = 22;
+    ConversationUpdated conversation_updated = 23;
+    KeyUpdated key_updated = 24;
+    DeviceUpdated device_updated = 25;
+    SyncRequired sync_required = 26;
+    CommandOk command_ok = 27;
+    Error error = 28;
+  }
+}
+
+message Authenticate {
+  string access_token = 1;
+}
+
+message Authenticated {
+  string device_id = 1;
+  uint32 heartbeat_interval_ms = 2;
+}
+
+message Heartbeat {}
+
+message SendMessage {
+  string client_message_id = 1;
+  string conversation_id = 2;
+  EncryptionMode encryption_mode = 3;
+  uint32 protocol_version = 4;
+  repeated string attachment_ids = 5;
+  oneof delivery {
+    DirectCiphertext direct = 6;
+    GroupCiphertext group = 7;
+  }
+}
+
+message DirectCiphertext {
+  uint64 device_set_version = 1;
+  repeated Envelope envelopes = 2;
+}
+
+message GroupCiphertext {
+  uint64 membership_version = 1;
+  uint64 group_epoch = 2;
+  bytes group_ciphertext = 3;
+}
+
+message Envelope {
+  string recipient_device_id = 1;
+  bytes ciphertext = 2;
+}
+
+message MessageAck {
+  string client_message_id = 1;
+  string message_id = 2;
+  string conversation_id = 3;
+  uint64 seq = 4;
+  google.protobuf.Timestamp committed_at = 5;
+}
+
+message MessageView {
+  MessageAck identity = 1;
+  string sender_user_id = 2;
+  string sender_device_id = 3;
+  EncryptionMode encryption_mode = 4;
+  uint32 protocol_version = 5;
+  repeated string attachment_ids = 6;
+  ContentState content_state = 7;
+  oneof content {
+    Envelope envelope = 8;
+    GroupMessageContent group = 9;
+    google.protobuf.Timestamp recalled_at = 10;
+  }
+}
+
+message GroupMessageContent {
+  uint64 group_epoch = 1;
+  bytes group_ciphertext = 2;
+}
+
+message DeliverMessage {
+  string message_id = 1;
+}
+
+message MessageDelivered {
+  string message_id = 1;
+  string user_id = 2;
+  google.protobuf.Timestamp delivered_at = 3;
+}
+
+message AdvanceReadCursor {
+  string conversation_id = 1;
+  uint64 read_through_seq = 2;
+}
+
+message MessageRead {
+  string conversation_id = 1;
+  uint64 read_through_seq = 2;
+  string reader_user_id = 3;
+}
+
+message MessageRecall {
+  string message_id = 1;
+  string conversation_id = 2;
+  uint64 seq = 3;
+  google.protobuf.Timestamp recalled_at = 4;
+}
+
+message MessageViewDeleted {
+  string message_id = 1;
+  string conversation_id = 2;
+  uint64 seq = 3;
+}
+
+message FriendRequestUpdated {
+  FriendRequest request = 1;
+  uint64 version = 2;
+}
+
+message FriendRequest {
+  string request_id = 1;
+  string sender_id = 2;
+  string target_user_id = 3;
+  RelationshipState state = 4;
+  google.protobuf.Timestamp expires_at = 5;
+}
+
+message ContactUpdated {
+  string user_id = 1;
+  bool active = 2;
+  Profile profile = 3;
+  uint64 version = 4;
+}
+
+message Profile {
+  string user_id = 1;
+  string username = 2;
+  string display_name = 3;
+  optional string avatar_url = 4;
+}
+
+message BlockUpdated {
+  string user_id = 1;
+  bool blocked = 2;
+  uint64 version = 3;
+}
+
+message GroupUpdated {
+  string group_id = 1;
+  uint64 membership_version = 2;
+  bool visible = 3;
+  optional CryptoState crypto_state = 4;
+  Group group = 5;
+  uint64 version = 6;
+}
+
+message Group {
+  string group_id = 1;
+  string conversation_id = 2;
+  string name = 3;
+  string description = 4;
+  GroupRole role = 5;
+  uint32 member_count = 6;
+  uint64 membership_version = 7;
+  CryptoState crypto_state = 8;
+}
+
+message GroupInviteUpdated {
+  GroupInvite invite = 1;
+  uint64 version = 2;
+}
+
+message GroupInvite {
+  string invite_id = 1;
+  string group_id = 2;
+  RelationshipState state = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message ConversationUpdated {
+  string conversation_id = 1;
+  bool visible = 2;
+  Conversation conversation = 3;
+  uint64 version = 4;
+}
+
+message Conversation {
+  string conversation_id = 1;
+  ConversationType type = 2;
+  EncryptionMode encryption_mode = 3;
+  uint64 last_visible_seq = 4;
+  uint64 read_through_seq = 5;
+  uint32 unread_count = 6;
+  bool pinned = 7;
+  bool muted = 8;
+  oneof target {
+    string peer_user_id = 9;
+    string group_id = 10;
+  }
+}
+
+message KeyUpdated {
+  optional string conversation_id = 1;
+  optional string device_id = 2;
+  uint64 version = 3;
+}
+
+message DeviceUpdated {
+  string device_id = 1;
+  DeviceStatus status = 2;
+  uint64 version = 3;
+}
+
+message SyncRequired {
+  string reason = 1;
+}
+
+message CommandOk {}
+
+message Error {
+  string code = 1;
+  string message = 2;
+  optional uint32 retry_after_ms = 3;
+}
+
+enum EncryptionMode {
+  ENCRYPTION_MODE_UNSPECIFIED = 0;
+  E2EE = 1;
+}
+
+enum ContentState {
+  CONTENT_STATE_UNSPECIFIED = 0;
+  AVAILABLE = 1;
+  KEY_UNAVAILABLE = 2;
+  RECALLED = 3;
+  LOCAL_ONLY = 4;
+}
+
+enum RelationshipState {
+  RELATIONSHIP_STATE_UNSPECIFIED = 0;
+  PENDING = 1;
+  ACCEPTED = 2;
+  REJECTED = 3;
+  CANCELED = 4;
+  EXPIRED = 5;
+}
+
+enum CryptoState {
+  CRYPTO_STATE_UNSPECIFIED = 0;
+  REKEY_PENDING = 1;
+  READY = 2;
+}
+
+enum GroupRole {
+  GROUP_ROLE_UNSPECIFIED = 0;
+  OWNER = 1;
+  ADMIN = 2;
+  MEMBER = 3;
+}
+
+enum ConversationType {
+  CONVERSATION_TYPE_UNSPECIFIED = 0;
+  DIRECT = 1;
+  GROUP = 2;
+}
+
+enum DeviceStatus {
+  DEVICE_STATUS_UNSPECIFIED = 0;
+  PENDING_VERIFICATION = 1;
+  ACTIVE = 2;
+  REVOKED = 3;
+}

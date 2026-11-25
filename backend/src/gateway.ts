@@ -1,0 +1,179 @@
+import { Module, OnModuleDestroy } from '@nestjs/common';
+import { WsAdapter } from '@nestjs/platform-ws';
+import { OnGatewayConnection, WebSocketGateway } from '@nestjs/websockets';
+import { WebSocket, type RawData, type ServerOptions } from 'ws';
+import { Database, identifier, invalid, payloadLimit, type Principal } from './core.js';
+import { Identity, IdentityModule } from './identity.js';
+import { Messages, MessagesModule } from './messages.js';
+import { Sync, SyncModule } from './sync.js';
+import { ackFrame, decodeCommand, directFromWire, errorFrame, eventFrame, frame } from './wire.js';
+
+const verifyClient: NonNullable<ServerOptions['verifyClient']> = (info, done) => {
+  if (!info.origin) return done(true);
+  try {
+    if (new URL(info.origin).host.toLowerCase() === info.req.headers.host?.toLowerCase()) return done(true);
+  } catch {
+    // Invalid origins fail the same check as cross-origin upgrades.
+  }
+  done(false, 403, 'Forbidden');
+};
+
+// The gateway consumes ordered binary commands directly from each connection.
+export class BinaryWsAdapter extends WsAdapter {
+  override bindMessageHandlers() {}
+}
+
+@WebSocketGateway({ path: '/v1/ws', maxPayload: payloadLimit, perMessageDeflate: false, verifyClient, handleProtocols: () => false })
+export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
+  private readonly sockets = new Set<WebSocket>();
+
+  constructor(private readonly db: Database, private readonly identity: Identity,
+    private readonly messages: Messages, private readonly sync: Sync) {}
+
+  onModuleDestroy() {
+    for (const socket of this.sockets) socket.terminate();
+  }
+
+  handleConnection(socket: WebSocket) {
+    this.sockets.add(socket);
+    let token = '';
+    let principal: Principal | undefined;
+    let position = 0n;
+    let queue = Promise.resolve();
+    let queuedBytes = 0;
+    let queuedCommands = 0;
+    let polling = false;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const deadline = setTimeout(() => socket.terminate(), 5000);
+    const live = () => socket.readyState === WebSocket.OPEN;
+
+    const send = (value: Uint8Array) => {
+      if (!live()) return;
+      if (socket.bufferedAmount + value.length > payloadLimit * 2) {
+        socket.terminate();
+        return;
+      }
+      socket.send(value, { binary: true }, error => {
+        if (error) socket.terminate();
+      });
+    };
+
+    const deliverEvents = async () => {
+      if (polling || !principal || !live()) return;
+      polling = true;
+      try {
+        await this.identity.authenticate(token, true);
+        const batch = await this.sync.items(principal, position, 50);
+        for (const item of batch.items) send(eventFrame(item));
+        position = batch.position;
+      } catch {
+        if (live()) socket.close(1008, 'Session unavailable');
+      } finally {
+        polling = false;
+      }
+    };
+
+    socket.on('close', () => {
+      this.sockets.delete(socket);
+      clearTimeout(deadline);
+      clearTimeout(idle);
+      clearInterval(poll);
+    });
+    socket.on('error', () => socket.terminate());
+
+    socket.on('message', (data: RawData, binary: boolean) => {
+      if (!live()) return;
+      if (!binary) {
+        socket.close(1003, 'Binary Protobuf required');
+        return;
+      }
+      const raw = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+      queuedBytes += raw.length;
+      if (++queuedCommands > 32 || queuedBytes > payloadLimit * 2) {
+        socket.close(1008, 'Too many pending commands');
+        return;
+      }
+      queue = queue.then(async () => {
+        if (!live()) return;
+        let command: ReturnType<typeof decodeCommand>;
+        try {
+          command = decodeCommand(raw);
+        } catch {
+          socket.close(principal ? 1003 : 1008, principal ? 'Invalid Protobuf command' : 'Authentication required');
+          return;
+        }
+        const request = command.requestId;
+        if (!principal) {
+          if (command.payload !== 'connectionAuth') {
+            socket.close(1008, 'Authentication required');
+            return;
+          }
+          token = command.connectionAuth?.accessToken ?? '';
+          try {
+            const p = await this.identity.authenticate(token, true);
+            position = await this.sync.position(this.db.pool, p);
+            if (!live()) return;
+            principal = p;
+            clearTimeout(deadline);
+            send(frame({ connectionAuthenticated: { deviceId: p.device_id, heartbeatIntervalMs: 25000 } }, request));
+            send(frame({ syncRequired: { reason: 'RECONNECT' } }));
+            poll = setInterval(() => void deliverEvents(), 1000);
+          } catch (error) {
+            send(errorFrame(error, request));
+            socket.close(1008, 'Authentication failed');
+          }
+          return;
+        }
+        try {
+          await this.identity.authenticate(token, true);
+        } catch {
+          socket.close(1008, 'Session unavailable');
+          return;
+        }
+        if (!live()) return;
+        try {
+          send(await this.command(principal, command));
+        } catch (error) {
+          send(errorFrame(error, request));
+        }
+      }).catch(() => socket.terminate()).finally(() => {
+        queuedCommands--;
+        queuedBytes -= raw.length;
+        if (principal && live()) {
+          clearTimeout(idle);
+          idle = setTimeout(() => socket.terminate(), 75000);
+        }
+      });
+    });
+  }
+
+  private async command(p: Principal, command: ReturnType<typeof decodeCommand>) {
+    const request = command.requestId;
+    switch (command.payload) {
+      case 'connectionHeartbeat':
+        return frame({ connectionPong: {} }, request);
+      case 'messageSend': {
+        const { value } = await this.messages.send(p, directFromWire(command));
+        return ackFrame(value, request);
+      }
+      case 'messageDelivered': {
+        const id = command.messageDelivered?.messageId ?? '';
+        if (!identifier.test(id)) throw invalid();
+        await this.messages.deliver(p, id);
+        return frame({ commandOk: {} }, request);
+      }
+      case 'messageRead': {
+        const id = command.messageRead?.conversationId ?? '';
+        if (!identifier.test(id)) throw invalid();
+        await this.messages.markRead(p, id, command.messageRead?.readThroughSeq ?? '0');
+        return frame({ commandOk: {} }, request);
+      }
+      default:
+        throw invalid();
+    }
+  }
+}
+
+@Module({ imports: [IdentityModule, MessagesModule, SyncModule], providers: [MessageGateway] })
+export class GatewayModule {}

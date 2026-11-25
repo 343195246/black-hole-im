@@ -1,0 +1,242 @@
+import 'package:black_hole_im/api/im_api.dart';
+import 'package:black_hole_im/main.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _PhoneApi extends ImApi {
+  _PhoneApi({this.profile})
+    : super(
+        baseUri: Uri.parse('https://test.invalid'),
+        allowFixture: profile != null,
+      );
+
+  final String? profile;
+  int activations = 0;
+  String? phone;
+  String? registeredWith;
+  String? loginAccount;
+  int? retryAfter;
+
+  @override
+  Future<({String id, int resendAfter})> requestSms(String phone) async {
+    this.phone = phone;
+    if (retryAfter != null) {
+      throw ImApiError('RATE_LIMITED', status: 429, retryAfter: retryAfter);
+    }
+    return (id: 'test_sms_id', resendAfter: 60);
+  }
+
+  @override
+  Future<void> register(
+    String verificationId,
+    String code,
+    String username,
+    String password,
+  ) async {
+    registeredWith = verificationId;
+  }
+
+  @override
+  Future<Session> login(String account, String password) async {
+    loginAccount = account;
+    if (profile != null)
+      return const Session('access', 'device', DeviceStatus.pending);
+    throw const ImApiError('AUTH_REQUIRED');
+  }
+
+  @override
+  Future<JsonObject> requireFixtureServer() async => {
+    'fixture_mode': true,
+    'fixture_profile': profile,
+  };
+
+  @override
+  Future<JsonObject> activateFixtureDevice(Session session) async {
+    activations++;
+    return {'status': 'ACTIVE'};
+  }
+
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async => {
+    'items': <JsonObject>[],
+  };
+}
+
+void main() {
+  Future<_PhoneApi> openAuth(WidgetTester tester, {String? profile}) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = _PhoneApi(profile: profile);
+    await tester.pumpWidget(BlackHoleApp(api: api));
+    await tester.pumpAndSettle();
+    return api;
+  }
+
+  Future<void> selectPrefix(WidgetTester tester, String prefix) async {
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(prefix).last);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('registration binds verification to the selected full number', (
+    tester,
+  ) async {
+    final api = await openAuth(tester);
+    await tester.tap(find.text('没有账号？手机号注册'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.tap(find.text('发送验证码'));
+    await tester.pumpAndSettle();
+    expect(api.phone, '+8612345678901');
+    expect(find.text('验证码请求已受理，请查看短信。'), findsOneWidget);
+    expect(find.text('60s 后重发'), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, '60s 后重发'),
+          )
+          .onPressed,
+      isNull,
+    );
+    await tester.pump(const Duration(seconds: 60));
+    expect(find.text('重发验证码'), findsOneWidget);
+
+    await selectPrefix(tester, '+1');
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '短信验证码'),
+      '012345',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '用户名'), 'Alice');
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    final confirmation = find.widgetWithText(TextFormField, '确认密码');
+    final create = find.text('创建账号');
+    await tester.enterText(confirmation, 'abcdeg');
+    await tester.ensureVisible(create);
+    await tester.tap(create);
+    await tester.pumpAndSettle();
+    expect(find.text('两次输入的密码不一致'), findsOneWidget);
+    expect(api.registeredWith, isNull);
+    await tester.enterText(confirmation, 'abcdef');
+    await tester.ensureVisible(create);
+    await tester.tap(create);
+    await tester.pumpAndSettle();
+    expect(api.registeredWith, isNull);
+    expect(find.text('请向当前手机号发送验证码。'), findsOneWidget);
+
+    await tester.tap(find.text('发送验证码'));
+    await tester.pumpAndSettle();
+    expect(api.phone, '+112345678901');
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '短信验证码'),
+      '012345',
+    );
+    await tester.tap(find.text('创建账号'));
+    await tester.pumpAndSettle();
+    expect(api.registeredWith, 'test_sms_id');
+    final loginPhone = find.descendant(
+      of: find.widgetWithText(TextFormField, '手机号'),
+      matching: find.byType(EditableText),
+    );
+    expect(
+      tester.widget<EditableText>(loginPhone).controller.text,
+      '12345678901',
+    );
+    expect(find.text('+1'), findsOneWidget);
+    expect(find.widgetWithText(TextFormField, '用户名'), findsNothing);
+  });
+
+  testWidgets('SMS rate-limit countdown follows Retry-After', (tester) async {
+    final api = await openAuth(tester);
+    api.retryAfter = 2;
+    await tester.tap(find.text('没有账号？手机号注册'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.tap(find.text('发送验证码'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '2s 后重发'))
+          .onPressed,
+      isNull,
+    );
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '发送验证码'))
+          .onPressed,
+      isNotNull,
+    );
+  });
+
+  for (final profile in ['development', 'strict']) {
+    testWidgets('device activation follows the $profile fixture profile', (
+      tester,
+    ) async {
+      final api = await openAuth(tester, profile: profile);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      expect(api.activations, profile == 'development' ? 1 : 0);
+      expect(
+        find.text('联调验证此设备'),
+        profile == 'development' ? findsNothing : findsOneWidget,
+      );
+    });
+  }
+
+  testWidgets('login only accepts a phone number', (tester) async {
+    final api = await openAuth(tester);
+    expect(find.text('用户名登录'), findsNothing);
+    await selectPrefix(tester, '+1');
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '5551234567',
+    );
+    final password = find.widgetWithText(TextFormField, '密码');
+    await tester.enterText(password, 'abcde');
+    final editable = find.descendant(
+      of: password,
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(editable).obscureText, isTrue);
+    await tester.tap(find.byTooltip('显示密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(editable).obscureText, isFalse);
+    expect(tester.widget<EditableText>(editable).controller.text, 'abcde');
+    await tester.tap(find.byTooltip('隐藏密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(editable).obscureText, isTrue);
+    final submit = find.widgetWithText(FilledButton, '登录');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(api.loginAccount, isNull);
+    expect(find.text('至少输入 6 个字符'), findsOneWidget);
+
+    await tester.enterText(password, 'abcdef');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(api.loginAccount, '+15551234567');
+
+    await tester.enterText(find.widgetWithText(TextFormField, '手机号'), 'Alice');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.text('请输入有效的手机号'), findsOneWidget);
+    expect(api.loginAccount, '+15551234567');
+  });
+}

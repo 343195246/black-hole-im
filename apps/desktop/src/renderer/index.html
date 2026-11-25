@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <title>Black Hole IM</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
+    <div class="top-actions">
+      <span class="connection" id="connection">正在检查连接</span>
+      <button type="button" id="logout" class="quiet" hidden>退出</button>
+    </div>
+  </header>
+  <p id="fixture-banner" class="fixture-banner" hidden>开发联调 · 仅使用合成消息，消息内容未经加密。</p>
+  <main id="auth" class="auth">
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <h1 id="auth-title">登录</h1>
+      <form id="login-form">
+        <div class="phone-fields">
+          <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
+          <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
+        </div>
+        <div class="password-field">
+          <label for="login-password">密码</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required minlength="6" maxlength="128">
+          <button type="button" data-password-toggle aria-controls="login-password">显示密码</button>
+        </div>
+        <button type="submit" class="primary auth-submit">登录</button>
+      </form>
+      <form id="register-form" hidden>
+        <div class="phone-fields">
+          <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
+          <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
+        </div>
+        <div class="form-inline">
+          <label>短信验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
+          <button type="button" id="request-code">获取验证码</button>
+        </div>
+        <label>用户名<input name="username" autocomplete="username" pattern="[A-Za-z][A-Za-z0-9_]{2,31}" required maxlength="32" placeholder="以英文字母开头"></label>
+        <div class="password-field">
+          <label for="register-password">密码</label>
+          <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="6" maxlength="128" required>
+          <button type="button" data-password-toggle aria-controls="register-password">显示密码</button>
+        </div>
+        <div class="password-field">
+          <label for="confirm-password">确认密码</label>
+          <input id="confirm-password" name="confirmPassword" type="password" autocomplete="new-password" required minlength="6" maxlength="128">
+          <button type="button" data-password-toggle aria-controls="confirm-password">显示密码</button>
+        </div>
+        <button type="submit" class="primary auth-submit">创建账号</button>
+      </form>
+      <section id="verify-panel" hidden>
+        <p id="verification-label">验证此设备后，即可查看会话。</p>
+        <div class="form-inline">
+          <button class="primary" type="button" id="activate-device">验证设备</button>
+          <button type="button" id="check-device">查看状态</button>
+        </div>
+      </section>
+      <p class="feedback" id="auth-feedback" role="status"></p>
+      <button type="button" id="toggle-auth" class="quiet">使用手机号注册</button>
+    </section>
+  </main>
+  <main id="workspace" class="workspace" hidden>
+    <nav class="rail" aria-label="工作区">
+      <button type="button" data-section="conversations" aria-current="page">会话</button>
+      <button type="button" data-section="contacts">联系人</button>
+      <button type="button" data-section="inbox">好友申请</button>
+      <button type="button" data-section="devices">设备</button>
+    </nav>
+    <section class="directory" aria-labelledby="directory-title">
+      <div class="pane-heading">
+        <h1 id="directory-title">会话</h1>
+        <button type="button" id="refresh-directory" class="quiet">刷新</button>
+      </div>
+      <form id="search-form" class="search-form" hidden>
+        <label class="visually-hidden" for="search">用户名或用户 ID</label>
+        <input id="search" placeholder="用户名或用户 ID" maxlength="128" required>
+        <button type="submit">搜索</button>
+      </form>
+      <p class="feedback directory-feedback" id="directory-feedback" role="status"></p>
+      <div id="directory-list" class="directory-list"></div>
+    </section>
+    <section class="thread" aria-labelledby="thread-title">
+      <header class="thread-heading">
+        <button type="button" id="back" class="quiet" aria-label="返回会话列表">返回</button>
+        <div><h2 id="thread-title">会话详情</h2><p id="thread-meta" class="meta"></p></div>
+        <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
+      </header>
+      <div id="timeline" class="timeline" role="log" aria-label="消息记录">
+        <p class="empty">选择会话以查看消息，或从联系人发起聊天。</p>
+      </div>
+      <form id="composer" class="composer" hidden>
+        <div class="compose-controls">
+          <label class="visually-hidden" for="message">测试消息</label>
+          <textarea id="message" placeholder="输入测试消息" rows="2" maxlength="4000" required></textarea>
+          <button type="submit" class="primary">发送</button>
+        </div>
+        <p id="thread-feedback" class="feedback" role="status"></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

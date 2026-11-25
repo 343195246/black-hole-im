@@ -1,0 +1,135 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:black_hole_im/api/im_api.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('SMS and password authentication use the public v1 contract', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <JsonObject>[];
+    server.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      requests.add({
+        'method': request.method,
+        'path': request.uri.path,
+        'auth': request.headers.value(HttpHeaders.authorizationHeader),
+        'body': jsonDecode(body),
+      });
+      request.response.headers.contentType = ContentType.json;
+      if (request.uri.path.endsWith('sms-verifications')) {
+        request.response.statusCode = 202;
+        request.response.write(
+          jsonEncode({
+            'data': {'verification_id': 'sms1'},
+          }),
+        );
+      } else if (request.uri.path.endsWith('register')) {
+        request.response.statusCode = 201;
+        request.response.write(
+          jsonEncode({
+            'data': {'username': 'alice'},
+          }),
+        );
+      } else {
+        request.response.write(
+          jsonEncode({
+            'data': {
+              'access_token': 'session',
+              'device_id': 'mobile',
+              'device_status': 'PENDING_VERIFICATION',
+            },
+          }),
+        );
+      }
+      await request.response.close();
+    });
+    final api = ImApi(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      allowFixture: true,
+    );
+    try {
+      final verification = await api.requestSms('+8612345678901');
+      expect(verification.resendAfter, 60);
+      await api.register(
+        verification.id,
+        '012345',
+        'alice',
+        'example password',
+      );
+      await expectLater(
+        api.login('alice', 'example password'),
+        throwsA(
+          isA<ImApiError>().having(
+            (error) => error.code,
+            'code',
+            'REQUEST_INVALID',
+          ),
+        ),
+      );
+      final session = await api.login('+8612345678901', 'example password');
+      expect(session.status, DeviceStatus.pending);
+      expect(requests.map((request) => request['path']), [
+        '/v1/auth/sms-verifications',
+        '/v1/auth/register',
+        '/v1/auth/login',
+      ]);
+      expect(requests.map((request) => request['auth']), everyElement(isNull));
+      expect(requests[0]['body'], {'phone_number': '+8612345678901'});
+      expect(
+        (requests[1]['body'] as JsonObject)['verification_code'],
+        '012345',
+      );
+      expect(
+        (requests[2]['body'] as JsonObject)['username_or_phone'],
+        '+8612345678901',
+      );
+    } finally {
+      api.close();
+      await server.close(force: true);
+    }
+  });
+
+  test(
+    'fixture operations reject a service without the fixture capability',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final paths = <String>[];
+      server.listen((request) async {
+        paths.add(request.uri.path);
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'data': {'fixture_mode': false},
+          }),
+        );
+        await request.response.close();
+      });
+      final api = ImApi(
+        baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        allowFixture: true,
+      );
+      try {
+        await expectLater(
+          api.activateFixtureDevice(
+            const Session('session', 'mobile', DeviceStatus.pending),
+          ),
+          throwsA(
+            isA<ImApiError>().having((e) => e.code, 'code', 'FIXTURE_REQUIRED'),
+          ),
+        );
+        expect(paths, ['/healthz']);
+      } finally {
+        api.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  test('remote plaintext service URLs are rejected', () {
+    expect(
+      () => ImApi(baseUri: Uri.parse('http://example.com'), allowFixture: true),
+      throwsA(isA<ImApiError>().having((e) => e.code, 'code', 'CONFIGURATION')),
+    );
+  });
+}

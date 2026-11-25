@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.dart_tool/
+.flutter-plugins-dependencies
+build/
+dist/
+coverage/
+*.log
+*.exe

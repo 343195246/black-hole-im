@@ -1,0 +1,11 @@
+{
+  "name": "black-hole-im-integration",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "protobufjs": "8.8.1"
+  }
+}

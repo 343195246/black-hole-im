@@ -1,0 +1,48 @@
+export class ApiError extends Error {
+  constructor(status) {
+    super('审核接口响应异常');
+    this.status = status;
+  }
+}
+
+export function describeError(error) {
+  switch (error.status) {
+    case 401: return '运营会话已失效，请重新登录。';
+    case 403: return '当前账号没有此操作的权限。';
+    case 404: return '这条举报已不可访问，请刷新队列。';
+    case 409: return '审核状态已改变，请刷新后重试。';
+    case 429: return '请求过于频繁，请稍后再试。';
+    case 501: return '后端尚未实现运营审核接口。';
+    default: return '无法连接审核服务，请稍后重试。';
+  }
+}
+
+async function request(path, { signal, method = 'GET', body, csrf } = {}) {
+  const headers = { Accept: 'application/json' };
+  if (body) headers['Content-Type'] = 'application/json';
+  if (csrf) headers['X-CSRF-Token'] = csrf;
+  const response = await fetch(path, {
+    method, signal, headers, credentials: 'same-origin', cache: 'no-store',
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) throw new ApiError(response.status);
+  if (response.status === 204) return;
+  const result = await response.json();
+  return result.data;
+}
+
+const reportPath = (app, id, suffix = '') =>
+  '/v1/admin/reports/' + encodeURIComponent(id) + suffix + '?' + new URLSearchParams({ app_id: app });
+
+export const liveApi = {
+  session: () => request('/v1/admin/session'),
+  signOut: (csrf) => request('/v1/admin/session', { method: 'DELETE', csrf }),
+  reports: (app, cursor, signal) => {
+    const query = new URLSearchParams({ app_id: app, limit: '50' });
+    if (cursor) query.set('page_token', cursor);
+    return request('/v1/admin/reports?' + query, { signal });
+  },
+  detail: (app, id, signal) => request(reportPath(app, id), { signal }),
+  evidence: (app, id, signal) => request(reportPath(app, id, '/evidence'), { signal }),
+  review: (app, id, body, csrf) => request(reportPath(app, id), { method: 'PATCH', body, csrf }),
+};

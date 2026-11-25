@@ -1,0 +1,405 @@
+import {
+  All, ArgumentsHost, CallHandler, CanActivate, Catch, Controller, Delete, ExecutionContext, Get, Header, HttpCode,
+  HttpException, Injectable, Module, NestInterceptor, Param, Patch, Post, Put, Redirect, Req, Res, SetMetadata, createParamDecorator,
+} from '@nestjs/common';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core';
+import type { Request, Response } from 'express';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import readRawBody from 'raw-body';
+import { map } from 'rxjs';
+import {
+  ApiError, Database, FixtureConfig, Tokens, fail, invalid, newId, notImplemented, pageLimit, payloadLimit,
+  sqlState, unauthorized, unavailable, type Principal,
+} from './core.js';
+import { Identity, IdentityModule } from './identity.js';
+import { boolean, bytes, fields, optional, requestBody, string } from './input.js';
+import { Messages, MessagesModule, sendInput } from './messages.js';
+import { Social, SocialModule } from './social.js';
+import { Sync, SyncModule } from './sync.js';
+
+type Access = 'active' | 'pending';
+type FixtureRequest = Request & { principal?: Principal };
+const accessKey = Symbol('access');
+const Access = (mode: Access) => SetMetadata(accessKey, mode);
+const User = createParamDecorator((_data, context) => context.switchToHttp().getRequest<FixtureRequest>().principal);
+const QueryParams = createParamDecorator((_data, context) => {
+  const target = context.switchToHttp().getRequest<Request>().originalUrl;
+  const index = target.indexOf('?');
+  return new URLSearchParams(index === -1 ? '' : target.slice(index + 1));
+});
+const Path = createParamDecorator((_data, context) => {
+  const req = context.switchToHttp().getRequest<Request>();
+  return req.path.split('/').map(decodeURIComponent).join('/');
+});
+
+async function decodeJson<T>(req: Request, decode: (value: unknown) => T) {
+  let raw: Buffer;
+  try {
+    raw = await readRawBody(req, { limit: payloadLimit, length: req.headers['content-length'] });
+  } catch (error) {
+    if (error && typeof error === 'object' && 'status' in error && error.status === 413) {
+      throw fail(413, 'PAYLOAD_TOO_LARGE', 'Payload too large.');
+    }
+    throw invalid();
+  }
+  return requestBody(raw, decode);
+}
+
+const JsonBody = createParamDecorator((decode: Parameters<typeof requestBody>[1], context) =>
+  decodeJson(context.switchToHttp().getRequest<Request>(), decode));
+
+@Injectable()
+class SessionGuard implements CanActivate {
+  constructor(private readonly identity: Identity, private readonly reflector: Reflector) {}
+
+  async canActivate(context: ExecutionContext) {
+    const access = this.reflector.getAllAndOverride<Access>(accessKey, [context.getHandler(), context.getClass()]);
+    if (!access) return true;
+    const req = context.switchToHttp().getRequest<FixtureRequest>();
+    const auth = req.headers.authorization;
+    if (!auth?.startsWith('Bearer ')) throw unauthorized();
+    req.principal = await this.identity.authenticate(auth.slice(7), access === 'active');
+    return true;
+  }
+}
+
+@Catch()
+class ApiFilter {
+  catch(error: unknown, host: ArgumentsHost) {
+    const res = host.switchToHttp().getResponse<Response>();
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    if (error instanceof HttpException) {
+      res.status(error.getStatus()).json(error.getResponse());
+      return;
+    }
+    let api: ApiError;
+    if (error instanceof ApiError) {
+      api = error;
+    } else {
+      const code = sqlState(error);
+      if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) console.error('Database request failed (SQLSTATE %s)', code);
+      api = unavailable();
+    }
+    if (api.status === 429) res.set('Retry-After', String(api.retryAfter ?? 60));
+    res.status(api.status).json({ error: { code: api.code, message: api.message, request_id: newId('req') } });
+  }
+}
+
+@Injectable()
+class ResponseEnvelope implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler) {
+    const { path } = context.switchToHttp().getRequest<Request>();
+    if (!path.startsWith('/v1/')) return next.handle();
+    return next.handle().pipe(map(data => ({ data })));
+  }
+}
+
+const smsInput = fields({ phone_number: string });
+const registerInput = fields({ verification_id: string, verification_code: string, username: string, password: string });
+const proof = optional(fields({ challenge_id: string, payload: bytes }));
+const loginInput = fields({ username_or_phone: string, password: string, device_name: string, device_id: string, device_proof: proof });
+const refreshInput = fields({ refresh_token: string, device_proof: proof });
+const challengeInput = fields({ purpose: string, device_id: string });
+const submitInput = fields({ public_identity: bytes, device_proof: proof });
+const approveInput = fields({ verification_id: string, approval_proof: proof });
+
+@Controller('v1/auth')
+class AuthController {
+  constructor(private readonly identity: Identity) {}
+
+  @Post('sms-verifications') @HttpCode(202)
+  sms(@JsonBody(smsInput) req: ReturnType<typeof smsInput>) {
+    return this.identity.sms(req.phone_number);
+  }
+
+  @Post('register')
+  register(@JsonBody(registerInput) req: ReturnType<typeof registerInput>) {
+    return this.identity.register(req.verification_id, req.verification_code, req.username, req.password);
+  }
+
+  @Post('login') @HttpCode(200)
+  login(@JsonBody(loginInput) req: ReturnType<typeof loginInput>) {
+    return this.identity.login(req.username_or_phone, req.password, req.device_name, req.device_id, req.device_proof);
+  }
+
+  @Post('refresh') @HttpCode(200)
+  refresh(@JsonBody(refreshInput) req: ReturnType<typeof refreshInput>) {
+    return this.identity.refresh(req.refresh_token, req.device_proof);
+  }
+
+  @Post('device-challenges')
+  challenge(@JsonBody(challengeInput) req: ReturnType<typeof challengeInput>) {
+    return this.identity.challenge(req.purpose, req.device_id);
+  }
+
+  @Post('logout') @HttpCode(204) @Access('pending')
+  logout(@User() p: Principal) {
+    return this.identity.logout(p);
+  }
+}
+
+@Controller('v1/devices')
+@Access('active')
+class DeviceController {
+  constructor(private readonly identity: Identity, private readonly tokens: Tokens) {}
+
+  @Get()
+  async devices(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.identity.devices(p, after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'device_id');
+  }
+
+  @Get(':id/verification') @Access('pending')
+  verification(@User() p: Principal, @Param('id') id: string) {
+    return this.identity.verification(p, id);
+  }
+
+  @Put(':id/verification') @Access('pending')
+  async submit(@User() p: Principal, @Param('id') id: string, @Req() req: Request) {
+    this.identity.assertCurrentDevice(p, id);
+    const data = await decodeJson(req, submitInput);
+    return this.identity.submitDevice(p, data.public_identity, data.device_proof);
+  }
+
+  @Post(':id/verify') @HttpCode(200)
+  approve(@User() p: Principal, @Param('id') id: string, @JsonBody(approveInput) req: ReturnType<typeof approveInput>) {
+    return this.identity.approveDevice(p, id, req.verification_id, req.approval_proof);
+  }
+
+  @Delete(':id') @HttpCode(204)
+  revoke(@User() p: Principal, @Param('id') id: string) {
+    return this.identity.revokeDevice(p, id);
+  }
+}
+
+const friendInput = fields({ target_user_id: string, note: string });
+const decisionInput = fields({ decision: string });
+
+@Controller('v1')
+@Access('active')
+class SocialController {
+  constructor(private readonly social: Social, private readonly tokens: Tokens) {}
+
+  @Get('users/search')
+  async search(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.social.search(p, query.get('q') ?? '', after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'user_id');
+  }
+
+  @Get('contacts')
+  async contacts(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.social.contacts(p, after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'user_id');
+  }
+
+  @Delete('contacts/:user_id') @HttpCode(204)
+  removeContact(@User() p: Principal, @Param('user_id') user: string) {
+    return this.social.removeContact(p, user);
+  }
+
+  @Post('friend-requests')
+  async request(@User() p: Principal, @JsonBody(friendInput) req: ReturnType<typeof friendInput>, @Res({ passthrough: true }) res: Response) {
+    const { created, value } = await this.social.request(p, req.target_user_id, req.note);
+    res.status(created ? 201 : 200);
+    return value;
+  }
+
+  @Get('friend-requests')
+  async requests(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.social.requests(p, query.get('direction') ?? '', query.get('state') ?? '', after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'request_id');
+  }
+
+  @Post('friend-requests/:id/decision') @HttpCode(200)
+  decide(@User() p: Principal, @Param('id') id: string, @JsonBody(decisionInput) req: ReturnType<typeof decisionInput>) {
+    return this.social.decide(p, id, req.decision);
+  }
+
+  @Get('blocks')
+  async blocks(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.social.blocks(p, after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'user_id');
+  }
+
+  @Put('blocks/:user_id') @HttpCode(204)
+  block(@User() p: Principal, @Param('user_id') user: string) {
+    return this.social.block(p, user);
+  }
+
+  @Delete('blocks/:user_id') @HttpCode(204)
+  unblock(@User() p: Principal, @Param('user_id') user: string) {
+    return this.social.unblock(p, user);
+  }
+}
+
+const conversationInput = fields({ type: string, peer_user_id: string });
+const settingsInput = fields({ pinned: boolean, muted: boolean });
+const claimInput = fields({ conversation_id: string, claim_id: string });
+const readInput = fields({ read_through_seq: string });
+
+@Controller('v1')
+@Access('active')
+class MessagesController {
+  constructor(private readonly messages: Messages, private readonly tokens: Tokens) {}
+
+  @Post('conversations')
+  async open(@User() p: Principal, @JsonBody(conversationInput) req: ReturnType<typeof conversationInput>, @Res({ passthrough: true }) res: Response) {
+    const { created, value } = await this.messages.open(p, req.type, req.peer_user_id);
+    res.status(created ? 201 : 200);
+    return value;
+  }
+
+  @Get('conversations')
+  async conversations(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.messages.conversations(p, after, limit + 1);
+    return this.tokens.list(query, path, p, items, limit, 'conversation_id');
+  }
+
+  @Patch('conversations/:id/settings')
+  settings(@User() p: Principal, @Param('id') id: string, @JsonBody(settingsInput) req: ReturnType<typeof settingsInput>) {
+    return this.messages.settings(p, id, req.pinned, req.muted);
+  }
+
+  @Post('keys/bundles/claim') @HttpCode(200)
+  claim(@User() p: Principal, @JsonBody(claimInput) req: ReturnType<typeof claimInput>) {
+    return this.messages.claimKeys(p, req.conversation_id, req.claim_id);
+  }
+
+  @Get('keys/devices/:id')
+  key(@User() p: Principal, @Param('id') id: string) {
+    return this.messages.getKey(p, id);
+  }
+
+  @Post('messages')
+  async send(@User() p: Principal, @JsonBody(sendInput) req: ReturnType<typeof sendInput>, @Res({ passthrough: true }) res: Response) {
+    const { created, value } = await this.messages.send(p, req);
+    res.status(created ? 201 : 200);
+    return value;
+  }
+
+  @Get('conversations/:id/messages')
+  history(@User() p: Principal, @Param('id') id: string, @QueryParams() query: URLSearchParams) {
+    return this.messages.history(p, id, query);
+  }
+
+  @Post('messages/:id/recall') @HttpCode(200)
+  recall(@User() p: Principal, @Param('id') id: string) {
+    return this.messages.recall(p, id);
+  }
+
+  @Delete('messages/:id/view') @HttpCode(204)
+  remove(@User() p: Principal, @Param('id') id: string) {
+    return this.messages.remove(p, id);
+  }
+
+  @Put('conversations/:id/read-cursor')
+  read(@User() p: Principal, @Param('id') id: string, @JsonBody(readInput) req: ReturnType<typeof readInput>) {
+    return this.messages.markRead(p, id, req.read_through_seq);
+  }
+}
+
+@Controller('v1/sync')
+@Access('active')
+class SyncController {
+  constructor(private readonly sync: Sync) {}
+
+  @Get()
+  events(@User() p: Principal, @QueryParams() query: URLSearchParams) {
+    return this.sync.events(p, query.get('cursor') ?? '', pageLimit(query));
+  }
+
+  @Get('snapshot')
+  snapshot(@User() p: Principal, @QueryParams() query: URLSearchParams) {
+    return this.sync.snapshot(p, query.get('page_token') ?? '', pageLimit(query));
+  }
+}
+
+const swagger = fileURLToPath(new URL('../swagger/', import.meta.url));
+const swaggerAssets = new Set(['init.js', 'swagger-ui.css', 'swagger-ui-bundle.js', 'swagger-ui-bundle.js.LICENSE.txt', 'LICENSE', 'NOTICE']);
+
+@Controller()
+export class DocsController {
+  constructor(private readonly config: FixtureConfig) {}
+
+  @Get('openapi.json')
+  async openapi(@Res() res: Response) {
+    try {
+      const spec = await readFile(this.config.openapi);
+      JSON.parse(spec.toString('utf8'));
+      res.set({ 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' }).type('application/json').send(spec);
+    } catch {
+      res.status(503).type('text/plain').send('OpenAPI document unavailable\n');
+    }
+  }
+
+  @Get('docs{/}')
+  @Header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'")
+  @Header('X-Content-Type-Options', 'nosniff')
+  docs(@Res() res: Response) {
+    if (res.req.path === '/docs/') {
+      res.redirect(308, '/docs');
+      return;
+    }
+    res.sendFile('index.html', { root: swagger });
+  }
+
+  @Get('docs/assets/:name')
+  asset(@Param('name') name: string, @Res() res: Response) {
+    if (!swaggerAssets.has(name)) {
+      res.status(404).type('text/plain').send('404 page not found\n');
+      return;
+    }
+    res.set('X-Content-Type-Options', 'nosniff');
+    if (name === 'LICENSE' || name === 'NOTICE') res.type('text/plain');
+    res.sendFile(name, { root: swagger });
+  }
+}
+
+@Controller()
+class StatusController {
+  constructor(private readonly config: FixtureConfig, private readonly db: Database) {}
+
+  @Get('healthz')
+  @Header('X-IM-Backend', 'NestJS')
+  async health() {
+    const probe = { text: 'SELECT 1', query_timeout: 2000 };
+    await this.db.pool.query(probe);
+    return { data: {
+      service: 'black-hole-im', app_id: this.config.app, status: 'ok', fixture_mode: true,
+      fixture_profile: this.config.profile,
+    } };
+  }
+
+  @Get('v1/ws')
+  upgradeRequired(@Res() res: Response) {
+    res.set('Upgrade', 'websocket').status(426).type('text/plain').send('WebSocket upgrade required\n');
+  }
+
+  @All('v1') @Redirect('/v1/', 301)
+  apiRedirect() {}
+
+  @All('v1/{*rest}')
+  unsupported() {
+    throw notImplemented();
+  }
+}
+
+@Module({
+  imports: [IdentityModule, SocialModule, MessagesModule, SyncModule],
+  controllers: [AuthController, DeviceController, SocialController, MessagesController, SyncController, DocsController, StatusController],
+  providers: [
+    { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
+    { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },
+  ],
+})
+export class HttpModule {}

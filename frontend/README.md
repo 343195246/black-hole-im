@@ -1,0 +1,29 @@
+# Black Hole IM 管理后台
+
+管理后台使用 Vue 3 和 Vite。举报审核页支持按应用查看队列、按状态筛选、搜索已加载举报、查看详情及证据、处理和驳回举报。权限页显示当前运营身份的授权范围。
+
+## 本地启动
+
+在项目根目录执行：
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
+
+开发服务器监听 `127.0.0.1:5173`，默认打开明确标识的演示数据。演示操作保留在当前页面内，刷新后恢复示例。通过页顶「查看接口模式」切换到真实 API，也可直接访问 `http://127.0.0.1:5173/?mode=live`。开发代理默认接到 `http://127.0.0.1:8080`，可用根目录 `.env` 中的 `ADMIN_API_TARGET` 修改地址。
+
+当前 NestJS 联调版的后台认证及审核接口尚未实现。接口模式会显示服务状态或登录入口。真实环境走同源 OIDC 会话，证据仅在点击且具备权限时单独请求，状态更新与退出带 `X-CSRF-Token`。
+
+## 验证和构建
+
+```powershell
+npm --prefix frontend test
+npm --prefix frontend run build
+```
+
+`frontend/dist/` 为静态产物。发布时通过 HTTPS 静态托管，并将 `/v1/admin/*`、`/admin/auth/*`、`/docs` 和 `/openapi.json` 转发给同源后端。发布产物只连接真实接口。
+
+- [管理后台接口](../docs/api/v1.md#运营后台)
+- [运营后台身份与审核权限](../docs/security/admin-access.md)
+- [项目启动与目录结构](../README.md)

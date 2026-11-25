@@ -1,0 +1,64 @@
+import { first, type Principal, type Queryable } from './core.js';
+
+export type Ack = {
+  client_message_id: string; message_id: string; conversation_id: string; seq: string; committed_at: Date;
+};
+
+export type MessageView = Ack & {
+  sender_user_id: string;
+  sender_device_id: string;
+  encryption_mode: 'E2EE';
+  protocol_version: number;
+  content_state: 'AVAILABLE' | 'LOCAL_ONLY' | 'RECALLED' | 'KEY_UNAVAILABLE';
+  recalled_at?: Date;
+  envelope?: { recipient_device_id: string; ciphertext: string };
+  attachment_ids?: string[];
+};
+
+type MessageRow = Ack & {
+  sender_user_id: string; sender_device_id: string; protocol_version: number;
+  recalled_at: Date | null; ciphertext: Buffer | null;
+};
+
+const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
+  m.sender_user_id,m.sender_device_id,m.protocol_version,m.recalled_at,en.ciphertext FROM im.messages m
+  JOIN im.conversations c ON c.app_id=m.app_id AND c.id=m.conversation_id AND c.kind='DIRECT'
+  LEFT JOIN im.message_envelopes en ON en.app_id=m.app_id AND en.message_id=m.id AND en.recipient_device_id=$3
+  WHERE m.app_id=$1 AND (c.user_low_id=$2 OR c.user_high_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
+
+function messageView(row: MessageRow, p: Principal): MessageView {
+  const { ciphertext, recalled_at, ...fields } = row;
+  const message = { ...fields, encryption_mode: 'E2EE' as const };
+  if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
+  if (ciphertext?.length) return {
+    ...message, content_state: 'AVAILABLE', attachment_ids: [],
+    envelope: { recipient_device_id: p.device_id, ciphertext: ciphertext.toString('base64') },
+  };
+  return { ...message, content_state: row.sender_device_id === p.device_id ? 'LOCAL_ONLY' : 'KEY_UNAVAILABLE' };
+}
+
+export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false) {
+  const row = await first<MessageRow>(q, messageSelect + ' AND m.id=$4' + (own ? ' AND m.sender_user_id=$2' : ''),
+    [app, p.user_id, p.device_id, id]);
+  return row && messageView(row, p);
+}
+
+export async function messageHistory(q: Queryable, app: string, p: Principal, id: string, before: bigint | null, limit: number) {
+  const { rows } = await q.query<MessageRow>(messageSelect +
+    ' AND m.conversation_id=$4 AND ($5::bigint IS NULL OR m.seq<$5) ORDER BY m.seq DESC LIMIT $6',
+  [app, p.user_id, p.device_id, id, before, limit]);
+  return rows.map(row => messageView(row, p));
+}
+
+export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number) {
+  const { rows } = await q.query(`
+    SELECT c.id AS conversation_id,CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
+    c.last_seq AS last_visible_seq,u.read_through_seq,u.pinned,u.muted,
+    (SELECT count(*) FROM im.messages m WHERE m.app_id=c.app_id AND m.conversation_id=c.id AND
+      m.seq>u.read_through_seq AND m.sender_user_id<>$2 AND m.recalled_at IS NULL AND NOT EXISTS
+      (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)) AS unread_count
+    FROM im.conversations c JOIN im.conversation_user_state u ON u.app_id=c.app_id AND u.conversation_id=c.id AND u.user_id=$2
+    WHERE c.app_id=$1 AND c.kind='DIRECT' AND c.id>$3 ORDER BY c.id LIMIT $4`, [app, user, after, limit]);
+  return rows.map(row => ({ ...row, type: 'DIRECT', encryption_mode: 'E2EE', unread_count: Number(row.unread_count) }));
+}

@@ -1,0 +1,22 @@
+name: black-hole-im-dev
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: ${COMPOSE_POSTGRES_DB:-black_hole_im}
+      POSTGRES_USER: ${COMPOSE_POSTGRES_USER:-imdev}
+      POSTGRES_PASSWORD: ${COMPOSE_POSTGRES_PASSWORD:-imdev_local_only}
+    ports:
+      - "127.0.0.1:${COMPOSE_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ../../backend/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+
+volumes:
+  postgres-data:

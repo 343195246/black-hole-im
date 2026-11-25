@@ -1,0 +1,39 @@
+{
+  "name": "black-hole-im-backend",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.12.0 || >=24.0.0"
+  },
+  "scripts": {
+    "dev": "pwsh -NoProfile -File ../scripts/start-local-api.ps1",
+    "dev:strict": "pwsh -NoProfile -File ../scripts/start-local-api.ps1 -Strict",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js --production",
+    "start:prod": "node dist/main.js --production",
+    "db:init": "node scripts/init-db.mjs",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@nestjs/common": "^12.6.0",
+    "@nestjs/core": "^12.6.0",
+    "@nestjs/platform-express": "^12.6.0",
+    "@nestjs/platform-ws": "^12.6.0",
+    "@nestjs/websockets": "^12.6.0",
+    "bcryptjs": "^3.0.3",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "protobufjs": "^8.8.1",
+    "raw-body": "^3.0.2",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.6",
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "typescript": "^6.0.3"
+  }
+}

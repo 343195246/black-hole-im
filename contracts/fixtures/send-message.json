@@ -1,0 +1,42 @@
+{
+  "description": "Transport fixtures only; the ciphertext test bytes are not valid cryptographic ciphertext.",
+  "cases": [
+    {
+      "name": "direct-send",
+      "rest_body": {
+        "client_message_id": "550e8400-e29b-41d4-a716-446655440000",
+        "conversation_id": "conv_100001",
+        "encryption_mode": "E2EE",
+        "protocol_version": 1,
+        "device_set_version": "7",
+        "envelopes": [
+          {
+            "recipient_device_id": "dev_002",
+            "ciphertext": "AAEC"
+          }
+        ]
+      },
+      "ws_client_frame_base64": "CAESB3JlcV8wMDFiSwokNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwEgtjb252XzEwMDAwMRgBIAEyEggHEg4KB2Rldl8wMDISAwABAg==",
+      "canonical_fingerprint_input": "[\"550e8400-e29b-41d4-a716-446655440000\",\"conv_100001\",\"E2EE\",1,[],[\"DIRECT\",\"7\",[[\"dev_002\",\"AAEC\"]]]]",
+      "expected_sha256": "5f3af8c031bf67c6093284dc3e82d3812662ff02d33f70c1b86546f852c3ad0e"
+    },
+    {
+      "name": "group-send",
+      "rest_body": {
+        "client_message_id": "550e8400-e29b-41d4-a716-446655440000",
+        "conversation_id": "conv_100001",
+        "encryption_mode": "E2EE",
+        "protocol_version": 1,
+        "attachment_ids": [
+          "att_001"
+        ],
+        "membership_version": "4",
+        "group_epoch": "3",
+        "group_ciphertext": "AAEC"
+      },
+      "ws_client_frame_base64": "CAESB3JlcV8wMDJiSwokNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwEgtjb252XzEwMDAwMRgBIAEqB2F0dF8wMDE6CQgEEAMaAwABAg==",
+      "canonical_fingerprint_input": "[\"550e8400-e29b-41d4-a716-446655440000\",\"conv_100001\",\"E2EE\",1,[\"att_001\"],[\"GROUP\",\"4\",\"3\",\"AAEC\"]]",
+      "expected_sha256": "55b81da3a9edf821169a06e30f3d7ac17b26af7a22b59da44b7ebc5d74e779c1"
+    }
+  ]
+}
