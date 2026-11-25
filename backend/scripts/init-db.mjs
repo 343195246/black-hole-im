@@ -72,33 +72,31 @@ async function initialize() {
     await client.query('SELECT pg_advisory_xact_lock($1)', [0x426c61636b48494dn]);
     const { rows: [existing] } = await client.query(`SELECT to_regnamespace('im') IS NOT NULL AS schema,
       to_regclass('im.schema_migrations') IS NOT NULL AS history`);
+    let applied = 0;
     if (existing.history) {
       const { rows } = await client.query('SELECT name,sha256 FROM im.schema_migrations ORDER BY name COLLATE "C"');
-      if (rows.length !== files.length || rows.some((row, i) => row.name !== files[i].name || row.sha256 !== files[i].sha256)) {
+      if (rows.length > files.length || rows.some((row, i) => row.name !== files[i].name || row.sha256 !== files[i].sha256)) {
         throw new Error('Existing migration history differs from the SQL files. No changes applied.');
       }
-      await client.query('COMMIT');
-      console.log('Database %j is already initialized (%d migrations).', name, files.length);
-      return;
-    }
-    if (existing.schema) {
+      applied = rows.length;
+    } else if (existing.schema) {
       throw new Error('Schema im already exists without an initialization history. Use a new database or verify the existing schema with the migration guide.');
     }
-    for (const file of files) {
+    for (const file of files.slice(applied)) {
       try {
         await client.query(file.sql);
       } catch (error) {
         throw new Error('Could not apply ' + file.name + ' (SQLSTATE ' + (error.code || 'unavailable') + ').');
       }
     }
-    await client.query(`CREATE TABLE im.schema_migrations (
+    if (!existing.history) await client.query(`CREATE TABLE im.schema_migrations (
       name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
-    for (const file of files) {
+    for (const file of files.slice(applied)) {
       await client.query('INSERT INTO im.schema_migrations (name,sha256) VALUES ($1,$2)', [file.name, file.sha256]);
     }
     await client.query('COMMIT');
-    console.log('Initialized database %j with %d migrations.', name, files.length);
+    console.log('Database %j is up to date (%d new migrations).', name, files.length - applied);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;

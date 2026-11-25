@@ -84,6 +84,36 @@ test('SMS rate limits preserve the retry delay', async t => {
   await assert.rejects(api.requestSms('+15550109999'), { code: 'RATE_LIMITED', status: 429, retryAfter: 123 });
 });
 
+test('desktop moderation actions use the authenticated REST contract', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    switch (request.url) {
+      case '/healthz': return data({ fixture_mode: true });
+      case '/v1/auth/login': return data(active);
+    }
+    requests.push([request.method, request.url, body, request.headers.authorization]);
+    if (request.method === 'DELETE' || request.method === 'PUT') return data({}, 204);
+    return data({});
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  await api.removeContact('usr_2');
+  await api.blockContact('usr_2');
+  await api.unblockContact('usr_2');
+  await api.list({ kind: 'blocks', pageToken: 'opaque+/=' });
+  await api.conversationSettings({ conversationId: 'conv_1', field: 'muted', value: true });
+  await api.recallMessage('msg_1');
+  await api.deleteMessageView('msg_1');
+  assert.deepEqual(requests, [
+    ['DELETE', '/v1/contacts/usr_2', undefined, 'Bearer secret-access'],
+    ['PUT', '/v1/blocks/usr_2', undefined, 'Bearer secret-access'],
+    ['DELETE', '/v1/blocks/usr_2', undefined, 'Bearer secret-access'],
+    ['GET', '/v1/blocks?page_token=opaque%2B%2F%3D', undefined, 'Bearer secret-access'],
+    ['PATCH', '/v1/conversations/conv_1/settings', { muted: true }, 'Bearer secret-access'],
+    ['POST', '/v1/messages/msg_1/recall', undefined, 'Bearer secret-access'],
+    ['DELETE', '/v1/messages/msg_1/view', undefined, 'Bearer secret-access'],
+  ]);
+});
+
 test('development traces report HTTP metadata without credentials, queries or resource IDs', async t => {
   const traces = [];
   const api = await start(t, (request, _body, data) => {
@@ -105,6 +135,106 @@ test('development traces report HTTP metadata without credentials, queries or re
   ]);
   assert.ok(traces.every(({ elapsedMs }) => Number.isInteger(elapsedMs) && elapsedMs >= 0));
   assert.doesNotMatch(JSON.stringify(traces), /5551234567|private-|dev_private_id|secret-access|secret-refresh/);
+});
+
+test('desktop group operations use documented request fields and opaque page tokens', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    switch (request.url) {
+      case '/healthz': return data({ fixture_mode: true });
+      case '/v1/auth/login': return data(active);
+    }
+    requests.push([request.method, request.url, body, request.headers.authorization]);
+    return data(request.method === 'DELETE' ? null : {}, request.method === 'DELETE' ? 204 : 200);
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  await api.createGroup({ name: 'Project', description: '' });
+  await api.groupDetails('grp_1');
+  await api.listGroups({ pageToken: 'a+/=' });
+  await api.groupMembers({ groupId: 'grp_1', pageToken: 'b-/=' });
+  await api.groupInvites('c-/=');
+  await api.inviteGroupMember({ groupId: 'grp_1', userId: 'usr_2' });
+  await api.decideGroupInvite({ inviteId: 'inv_1', decision: 'ACCEPT' });
+  await api.setGroupRole({ groupId: 'grp_1', userId: 'usr_2', role: 'ADMIN' });
+  await api.transferGroup({ groupId: 'grp_1', userId: 'usr_2' });
+  await api.removeGroupMember({ groupId: 'grp_1', userId: 'usr_2' });
+  assert.ok(requests.every(entry => entry[3] === 'Bearer secret-access'));
+  assert.deepEqual(requests.map(entry => entry.slice(0, 3)), [
+    ['POST', '/v1/groups', { name: 'Project', description: '' }],
+    ['GET', '/v1/groups/grp_1', undefined],
+    ['GET', '/v1/conversations?page_token=a%2B%2F%3D', undefined],
+    ['GET', '/v1/groups/grp_1/members?page_token=b-%2F%3D', undefined],
+    ['GET', '/v1/group-invites?page_token=c-%2F%3D', undefined],
+    ['POST', '/v1/groups/grp_1/members', { user_id: 'usr_2' }],
+    ['POST', '/v1/group-invites/inv_1/decision', { decision: 'ACCEPT' }],
+    ['PUT', '/v1/groups/grp_1/members/usr_2/role', { role: 'ADMIN' }],
+    ['POST', '/v1/groups/grp_1/transfer', { new_owner_user_id: 'usr_2' }],
+    ['DELETE', '/v1/groups/grp_1/members/usr_2', undefined],
+  ]);
+});
+
+test('desktop reporting only sends evidence after explicit consent', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    switch (request.url) {
+      case '/healthz': return data({ fixture_mode: true });
+      case '/v1/auth/login': return data(active);
+    }
+    requests.push([request.method, request.url, body]);
+    return data({ report_id: 'rpt_1', status: 'PENDING' });
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  assert.throws(() => api.report({
+    targetType: 'MESSAGE', targetId: 'msg_1', reason: 'Report reason', evidence: 'Optional evidence',
+  }), { code: 'REQUEST_INVALID' });
+  await api.report({ targetType: 'USER', targetId: 'usr_2', reason: 'Report reason' });
+  await api.report({
+    targetType: 'MESSAGE', targetId: 'msg_1', reason: 'Report reason', evidence: 'Optional evidence', consent: true,
+  });
+  assert.equal((await api.reportStatus('rpt_1')).status, 'PENDING');
+  assert.deepEqual(requests, [
+    ['POST', '/v1/reports', { target_type: 'USER', target_id: 'usr_2', reason: 'Report reason' }],
+    ['POST', '/v1/reports', {
+      target_type: 'MESSAGE', target_id: 'msg_1', reason: 'Report reason', evidence_text: 'Optional evidence', consent: true,
+    }],
+    ['GET', '/v1/reports/rpt_1', undefined],
+  ]);
+});
+
+test('recovery binds with device proof and password reset has no authorization header', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    switch (request.url) {
+      case '/healthz': return data({ fixture_mode: true });
+      case '/v1/auth/login': return data(active);
+    }
+    requests.push([request.method, request.url, body, request.headers.authorization]);
+    switch (request.url) {
+      case '/v1/auth/device-challenges': return data({ challenge_id: 'challenge_1', nonce: 'challenge-text' });
+      case '/v1/auth/recovery-email/verifications': return data({ verification_id: 'mail_1' }, 202);
+      case '/v1/auth/recovery-email': return data({}, 204);
+      case '/v1/auth/recovery-codes': return data({ recovery_code: 'test-recovery-code' }, 201);
+      case '/v1/auth/password-resets': return data({ verification_id: 'reset_1' }, 202);
+      case '/v1/auth/password-resets/confirm': return data({}, 204);
+    }
+    return data('RESOURCE_NOT_FOUND', 404);
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  assert.equal((await api.requestRecoveryEmail('demo@example.test')).verification_id, 'mail_1');
+  await api.bindRecoveryEmail({ verificationId: 'mail_1', code: '123456' });
+  assert.equal((await api.issueRecoveryCode()).recovery_code, 'test-recovery-code');
+  assert.equal((await api.requestPasswordReset('+15551234567')).verification_id, 'reset_1');
+  await api.confirmPasswordReset({ verificationId: 'reset_1', code: '123456', password: 'new-password' });
+  const expectedProof = { challenge_id: 'challenge_1', payload: 'challenge-text' };
+  assert.deepEqual(requests, [
+    ['POST', '/v1/auth/recovery-email/verifications', { email: 'demo@example.test' }, 'Bearer secret-access'],
+    ['POST', '/v1/auth/device-challenges', { purpose: 'MANAGE_RECOVERY', device_id: 'dev_1' }, undefined],
+    ['PUT', '/v1/auth/recovery-email', { verification_id: 'mail_1', verification_code: '123456', device_proof: expectedProof }, 'Bearer secret-access'],
+    ['POST', '/v1/auth/device-challenges', { purpose: 'MANAGE_RECOVERY', device_id: 'dev_1' }, undefined],
+    ['POST', '/v1/auth/recovery-codes', { device_proof: expectedProof }, 'Bearer secret-access'],
+    ['POST', '/v1/auth/password-resets', { username_or_phone: '+15551234567' }, undefined],
+    ['POST', '/v1/auth/password-resets/confirm', { verification_id: 'reset_1', verification_code: '123456', new_password: 'new-password' }, undefined],
+  ]);
 });
 
 test('ambiguous submission reuses identical payload and does not expose tokens', async t => {

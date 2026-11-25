@@ -1,7 +1,8 @@
 export class ApiError extends Error {
-  constructor(status) {
+  constructor(status, code) {
     super('审核接口响应异常');
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -25,7 +26,10 @@ async function request(path, { signal, method = 'GET', body, csrf } = {}) {
     method, signal, headers, credentials: 'same-origin', cache: 'no-store',
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!response.ok) throw new ApiError(response.status);
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    throw new ApiError(response.status, result?.error?.code);
+  }
   if (response.status === 204) return;
   const result = await response.json();
   return result.data;
@@ -45,4 +49,15 @@ export const liveApi = {
   detail: (app, id, signal) => request(reportPath(app, id), { signal }),
   evidence: (app, id, signal) => request(reportPath(app, id, '/evidence'), { signal }),
   review: (app, id, body, csrf) => request(reportPath(app, id), { method: 'PATCH', body, csrf }),
+};
+
+const configPath = '/v1/admin/service-configuration';
+export const serviceConfigApi = {
+  session: () => request(configPath + '/session'),
+  login: body => request(configPath + '/session', { method: 'POST', body }),
+  logout: csrf => request(configPath + '/session', { method: 'DELETE', csrf }),
+  list: () => request(configPath),
+  save: (kind, body, csrf) => request(configPath + '/' + kind, { method: 'PUT', body, csrf }),
+  test: (kind, body, csrf) => request(configPath + '/' + kind + '/test', { method: 'POST', body, csrf }),
+  enable: (kind, body, csrf) => request(configPath + '/' + kind + '/enable', { method: 'POST', body, csrf }),
 };

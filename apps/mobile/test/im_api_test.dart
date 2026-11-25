@@ -126,6 +126,58 @@ void main() {
     },
   );
 
+  test('management actions use authenticated v1 routes', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final calls = <(String, String, String?, String?)>[];
+    server.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      calls.add((
+        request.method,
+        request.uri.toString(),
+        request.headers.value(HttpHeaders.authorizationHeader),
+        body.isEmpty ? null : body,
+      ));
+      if (request.method == 'DELETE' || request.method == 'PUT') {
+        request.response.statusCode = 204;
+      } else {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"data":{}}');
+      }
+      await request.response.close();
+    });
+    final api = ImApi(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      allowFixture: true,
+    );
+    const session = Session('token', 'mobile', DeviceStatus.active);
+    try {
+      await api.removeContact(session, 'usr_bob');
+      await api.setBlocked(session, 'usr_bob', true);
+      await api.blocks(session, page: 'next');
+      await api.setBlocked(session, 'usr_bob', false);
+      await api.updateConversationSettings(session, 'conv_a', muted: false);
+      await api.recallMessage(session, 'msg_a');
+      await api.deleteMessageView(session, 'msg_a');
+      expect(calls, [
+        ('DELETE', '/v1/contacts/usr_bob', 'Bearer token', null),
+        ('PUT', '/v1/blocks/usr_bob', 'Bearer token', null),
+        ('GET', '/v1/blocks?page_token=next', 'Bearer token', null),
+        ('DELETE', '/v1/blocks/usr_bob', 'Bearer token', null),
+        (
+          'PATCH',
+          '/v1/conversations/conv_a/settings',
+          'Bearer token',
+          '{"muted":false}',
+        ),
+        ('POST', '/v1/messages/msg_a/recall', 'Bearer token', null),
+        ('DELETE', '/v1/messages/msg_a/view', 'Bearer token', null),
+      ]);
+    } finally {
+      api.close();
+      await server.close(force: true);
+    }
+  });
+
   test('remote plaintext service URLs are rejected', () {
     expect(
       () => ImApi(baseUri: Uri.parse('http://example.com'), allowFixture: true),

@@ -12,6 +12,7 @@ Black Hole IM 是一个可独立部署的即时通信平台。首期交付手机
 | [系统架构与数据模型](architecture/system-design.md) | 服务边界、数据约束、事务及部署 |
 | [端到端加密与隐私](security/e2ee.md) | 密钥生命周期、会话安全、设备撤销和发布门槛 |
 | [运营后台身份和授权](security/admin-access.md) | OIDC 会话、逐应用审核授权、证据访问及审计 |
+| [管理后台服务配置](business-rules/service-configuration.md) | 短信、SMTP、MinIO 配置与启用流程 |
 | [设备通知与免打扰](business-rules/notifications.md) | 移动推送、Windows 通知、令牌轮换和同步回退 |
 | [测试与验收](acceptance/mvp.md) | 关键场景、指标口径及需求追踪 |
 | [工程启动与本地联调](engineering/development.md) | 工程结构、契约分工、首期开发顺序和联调门槛 |

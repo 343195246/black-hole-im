@@ -3,6 +3,7 @@ defineProps({ name: { type: String, required: true } });
 const paths = {
   queue: 'M4 4h16v12H4z M4 16l2 4h12l2-4 M8 8h8 M8 12h5',
   shield: 'M12 22s7-3.5 7-10V5l-7-3-7 3v7c0 6.5 7 10 7 10z M9 12l2 2 4-4',
+  settings: 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4',
   book: 'M5 3h12a2 2 0 0 1 2 2v15H7a2 2 0 0 1-2-2z M8 7h8 M8 11h6 M5 17h14',
   search: 'M15.5 15.5L20 20 M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z',
   refresh: 'M20 8v-4m0 4h-4 M20 8a8 8 0 0 0-14-2 M4 16v4m0-4h4 M4 16a8 8 0 0 0 14 2',

@@ -1,0 +1,353 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'im_api.dart';
+
+class RealtimeUpdate {
+  const RealtimeUpdate(this.event, this.data);
+  const RealtimeUpdate.reset() : this('snapshot', const {});
+
+  final String event;
+  final JsonObject data;
+}
+
+/// The socket wakes the REST event drain. REST is authoritative for both order
+/// and the opaque continuation cursor, so socket/REST races cannot skip events.
+class RealtimeSession {
+  RealtimeSession(this._api, this._session);
+
+  final ImApi _api;
+  final Session _session;
+  final _updates = StreamController<RealtimeUpdate>.broadcast(sync: true);
+  final _seen = <String>{};
+  final _random = Random();
+  WebSocket? _socket;
+  Timer? _reconnect;
+  Timer? _authDeadline;
+  Timer? _heartbeat;
+  Timer? _syncTimer;
+  String? _cursor;
+  bool _foreground = false;
+  bool _closed = false;
+  bool _invalidSession = false;
+  bool _connecting = false;
+  bool _authenticated = false;
+  bool _draining = false;
+  bool _dirty = false;
+  int _attempt = 0;
+  int _request = 0;
+
+  Stream<RealtimeUpdate> get updates => _updates.stream;
+
+  void setForeground(bool value) {
+    if (_closed || (value && _invalidSession) || value == _foreground) return;
+    _foreground = value;
+    if (!value) {
+      _reconnect?.cancel();
+      _syncTimer?.cancel();
+      _syncTimer = null;
+      _disconnect();
+      return;
+    }
+    _scheduleSync();
+    unawaited(_connect());
+  }
+
+  void close() {
+    setForeground(false);
+    _closed = true;
+    unawaited(_updates.close());
+  }
+
+  Future<void> _connect() async {
+    if (!_foreground || _connecting || _socket != null) return;
+    _connecting = true;
+    try {
+      final opening = _api.connectRealtime();
+      final socket = await opening.timeout(
+        const Duration(seconds: 8),
+        onTimeout: () {
+          unawaited(
+            opening.then((late) => late.close(), onError: (Object _) {}),
+          );
+          throw TimeoutException('Realtime upgrade timed out');
+        },
+      );
+      if (!_foreground) {
+        unawaited(socket.close());
+        return;
+      }
+      _socket = socket;
+      socket.listen(
+        (value) => _onFrame(socket, value),
+        onDone: () => _disconnected(socket),
+        onError: (Object _) => _disconnected(socket),
+      );
+      _authDeadline = Timer(
+        const Duration(seconds: 5),
+        () => _disconnected(socket),
+      );
+      socket.add(
+        _command(10, _field(1, utf8.encode(_api.realtimeToken(_session)))),
+      );
+    } on Exception {
+      _retryConnection();
+    } finally {
+      _connecting = false;
+    }
+  }
+
+  void _onFrame(WebSocket socket, dynamic value) {
+    if (!identical(socket, _socket)) return;
+    try {
+      if (value is! List<int>)
+        throw const FormatException('Expected binary frame');
+      final frame = _ProtoReader(value);
+      int? version;
+      int? event;
+      List<int>? body;
+      while (!frame.done) {
+        final tag = frame.readInt();
+        final field = tag >> 3;
+        final type = tag & 7;
+        if (field == 1 && type == 0) {
+          version = frame.readInt();
+        } else if (field >= 10 && type == 2) {
+          event = field;
+          body = frame.readBytes();
+        } else {
+          frame.skip(type);
+        }
+      }
+      if (version != 1) throw const FormatException('Unexpected version');
+      if (event == 10 && body != null) {
+        _authenticated = true;
+        _attempt = 0;
+        _authDeadline?.cancel();
+        var interval = 25000;
+        final authenticated = _ProtoReader(body);
+        while (!authenticated.done) {
+          final tag = authenticated.readInt();
+          if (tag == 16) {
+            interval = authenticated.readInt().clamp(1000, 30000);
+          } else {
+            authenticated.skip(tag & 7);
+          }
+        }
+        _heartbeat?.cancel();
+        _heartbeat = Timer.periodic(Duration(milliseconds: interval), (_) {
+          if (identical(socket, _socket)) socket.add(_command(11, const []));
+        });
+        _scheduleSync();
+      } else if (_authenticated &&
+          event != null &&
+          event >= 13 &&
+          event <= 26) {
+        _scheduleSync();
+      } else if (!_authenticated && event == 28) {
+        _disconnected(socket);
+      }
+    } on FormatException {
+      _disconnected(socket);
+    }
+  }
+
+  List<int> _command(int field, List<int> body) => [
+    8,
+    1,
+    ..._field(2, utf8.encode('mobile-${++_request}')),
+    ..._field(field, body),
+  ];
+
+  void _disconnected(WebSocket socket) {
+    if (!identical(socket, _socket)) return;
+    _disconnect();
+    _retryConnection();
+  }
+
+  void _disconnect() {
+    final socket = _socket;
+    _socket = null;
+    _authenticated = false;
+    _authDeadline?.cancel();
+    _heartbeat?.cancel();
+    if (socket != null) unawaited(socket.close());
+  }
+
+  void _retryConnection() {
+    if (!_foreground) return;
+    _reconnect?.cancel();
+    final delay = min(
+      30000,
+      (500 << min(_attempt++, 6)) + _random.nextInt(250),
+    );
+    _reconnect = Timer(
+      Duration(milliseconds: delay),
+      () => unawaited(_connect()),
+    );
+    _scheduleSync(const Duration(seconds: 15));
+  }
+
+  void _scheduleSync([Duration delay = const Duration(milliseconds: 180)]) {
+    if (!_foreground || _closed) return;
+    if (_draining) {
+      if (delay.inSeconds < 1) _dirty = true;
+      return;
+    }
+    if (delay.inSeconds >= 1 && _syncTimer?.isActive == true) return;
+    _syncTimer?.cancel();
+    _syncTimer = Timer(delay, () {
+      _syncTimer = null;
+      unawaited(_drain());
+    });
+  }
+
+  Future<void> _drain() async {
+    if (!_foreground || _closed || _draining) return;
+    _draining = true;
+    var retryDelay = const Duration(seconds: 15);
+    try {
+      if (_cursor == null) await _snapshot();
+      while (_foreground && !_closed && _cursor != null) {
+        final cursor = _cursor!;
+        final page = await _api.syncEvents(_session, cursor);
+        if (!_foreground || _closed) return;
+        final next = stringField(page, 'next_cursor');
+        final hasMore = page['has_more'];
+        if (hasMore is! bool || (hasMore && cursor == next)) {
+          throw const ImApiError('INVALID_RESPONSE');
+        }
+        for (final item in resultItems(page)) {
+          final id = stringField(item, 'event_id');
+          final event = stringField(item, 'event');
+          final data = item['data'];
+          if (data is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
+          if (!_seen.add(id)) continue;
+          if (_seen.length > 2048) _seen.remove(_seen.first);
+          _updates.add(RealtimeUpdate(event, data));
+        }
+        _cursor = next;
+        if (!hasMore) break;
+      }
+    } on ImApiError catch (error) {
+      if (error.status == 401 ||
+          error.code == 'DEVICE_REVOKED' ||
+          error.code == 'DEVICE_NOT_VERIFIED') {
+        _invalidSession = true;
+        setForeground(false);
+        _updates.add(
+          RealtimeUpdate('session.unavailable', {'message': error.message}),
+        );
+      } else if (error.code == 'CURSOR_EXPIRED') {
+        _cursor = null;
+        _dirty = true;
+      } else if (error.code == 'SNAPSHOT_EXPIRED') {
+        _cursor = null;
+        _dirty = false;
+        retryDelay = const Duration(seconds: 2);
+      } else if (error.retryAfter case final seconds?) {
+        retryDelay = Duration(seconds: max(seconds, 15));
+        _dirty = false;
+      }
+    } finally {
+      _draining = false;
+      if (_dirty) {
+        _dirty = false;
+        _scheduleSync();
+      } else {
+        _scheduleSync(retryDelay);
+      }
+    }
+  }
+
+  Future<void> _snapshot() async {
+    String? watermark;
+    String? token;
+    do {
+      final previous = token;
+      final page = await _api.syncSnapshot(_session, page: token);
+      if (!_foreground || _closed) return;
+      resultItems(page);
+      final cursor = stringField(page, 'sync_cursor');
+      if (watermark != null && cursor != watermark) {
+        throw const ImApiError('INVALID_RESPONSE');
+      }
+      watermark = cursor;
+      final next = page['next_page_token'];
+      if (next != null && (next is! String || next.isEmpty)) {
+        throw const ImApiError('INVALID_RESPONSE');
+      }
+      token = next as String?;
+      if (token != null && previous == token) {
+        throw const ImApiError('INVALID_RESPONSE');
+      }
+    } while (token != null);
+    _seen.clear();
+    _updates.add(const RealtimeUpdate.reset());
+    _cursor = watermark;
+  }
+}
+
+List<int> _field(int number, List<int> bytes) => [
+  ..._varint((number << 3) | 2),
+  ..._varint(bytes.length),
+  ...bytes,
+];
+
+List<int> _varint(int value) {
+  final bytes = <int>[];
+  while (value > 127) {
+    bytes.add((value & 127) | 128);
+    value >>= 7;
+  }
+  return [...bytes, value];
+}
+
+class _ProtoReader {
+  _ProtoReader(this.bytes) {
+    if (bytes.length > 262144) throw const FormatException('Frame too large');
+  }
+
+  final List<int> bytes;
+  int offset = 0;
+  bool get done => offset == bytes.length;
+
+  int readInt() {
+    var value = 0;
+    for (var shift = 0; shift < 63 && !done; shift += 7) {
+      final byte = bytes[offset++];
+      value |= (byte & 127) << shift;
+      if (byte < 128) return value;
+    }
+    throw const FormatException('Invalid varint');
+  }
+
+  List<int> readBytes() {
+    final size = readInt();
+    final end = offset + size;
+    if (end < offset || end > bytes.length)
+      throw const FormatException('Invalid field length');
+    final result = bytes.sublist(offset, end);
+    offset = end;
+    return result;
+  }
+
+  void skip(int type) {
+    if (type == 0) {
+      readInt();
+    } else if (type == 2) {
+      readBytes();
+    } else {
+      final size = switch (type) {
+        1 => 8,
+        5 => 4,
+        _ => 0,
+      };
+      if (size == 0 || offset + size > bytes.length)
+        throw const FormatException('Invalid field');
+      offset += size;
+    }
+  }
+}

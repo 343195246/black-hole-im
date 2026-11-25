@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { createDecipheriv } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { Module } from '@nestjs/common';
@@ -8,6 +9,8 @@ import { ExpressAdapter } from '@nestjs/platform-express';
 import { FixtureConfig, Tokens, contractFile } from '../dist/core.js';
 import { DocsController } from '../dist/http.js';
 import { canonicalDirect, sendInput } from '../dist/messages.js';
+import { sealText, sealedTextKey } from '../dist/sealed-text.js';
+import { Sync } from '../dist/sync.js';
 import { decodeCommand, directFromWire } from '../dist/wire.js';
 
 test('REST and Protobuf match the published direct-message fingerprint', async () => {
@@ -31,6 +34,46 @@ test('signed cursors keep the legacy numeric format at the int64 limit', () => {
   const claim = tokens.unseal('sync', legacy);
   assert.equal(claim.Position, 9223372036854775807n);
   assert.equal(tokens.seal('sync', claim), legacy);
+});
+
+test('sealed fixture text uses a unique nonce and authenticates its record context', () => {
+  const key = sealedTextKey('fixture key used only by this isolated test', 'local', 'report-evidence');
+  const context = 'rpt_example';
+  const value = 'synthetic evidence';
+  const sealed = sealText(key, value, context);
+  const open = scope => {
+    const decipher = createDecipheriv('aes-256-gcm', key, sealed.subarray(1, 13));
+    decipher.setAAD(Buffer.from(scope));
+    decipher.setAuthTag(sealed.subarray(-16));
+    return Buffer.concat([decipher.update(sealed.subarray(13, -16)), decipher.final()]).toString();
+  };
+  assert.equal(sealed[0], 1);
+  assert.notDeepEqual(sealed, sealText(key, value, context));
+  assert.equal(open(context), value);
+  assert.throws(() => open('rpt_other'));
+});
+
+test('snapshot construction batches all conversations and offsets the other records', async () => {
+  const count = 2125;
+  const rows = Array.from({ length: count }, (_, index) => ({
+    conversation_id: 'conv_' + String(index).padStart(4, '0'), type: 'DIRECT', unread_count: '0',
+  }));
+  const written = [];
+  const db = { query: async (sql, params) => {
+    if (sql.includes('SELECT c.id AS')) return {
+      rows: rows.filter(row => row.conversation_id > params[2]).slice(0, params[3]),
+    };
+    if (sql.includes('jsonb_array_elements')) {
+      assert.equal(params[2], written.length);
+      written.push(...JSON.parse(params[3]));
+    }
+    if (sql.includes('AS snapshot_data')) assert.equal(params[3], count);
+    return { rows: [] };
+  } };
+  const sync = new Sync(undefined, { app: 'local' });
+  await sync.createSnapshot(db, { device_id: 'device', user_id: 'user' }, 'snapshot', 8n);
+  assert.equal(written.length, count);
+  assert.deepEqual(written.map(item => item.data.conversation_id), rows.map(row => row.conversation_id));
 });
 
 test('Swagger serves the local contract and assets', async () => {

@@ -86,9 +86,14 @@ export class Messages {
     if (pinned === null && muted === null) throw invalid();
     return this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      return required<{ pinned: boolean; muted: boolean }>(tx,
+      const settings = await required<{ pinned: boolean; muted: boolean }>(tx,
         `UPDATE im.conversation_user_state SET pinned=COALESCE($4,pinned),muted=COALESCE($5,muted)
-        WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 RETURNING pinned,muted`, [this.config.app, id, p.user_id, pinned, muted]);
+        WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 AND EXISTS (
+          SELECT 1 FROM im.conversation_members WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 AND to_seq IS NULL
+        ) RETURNING pinned,muted`, [this.config.app, id, p.user_id, pinned, muted]);
+      const [conversation] = await conversationList(tx, this.config.app, p.user_id, '', 1, id);
+      await this.sync.emit(tx, 'conversation.updated', id, { conversation_id: id, visible: true, conversation }, p.user_id);
+      return settings;
     });
   }
 

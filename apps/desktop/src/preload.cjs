@@ -7,11 +7,20 @@ const methods = [
   'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
   'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
   'loadInlineVideo', 'cancelInlineVideo', 'saveAttachment',
+  'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
+  'startRealtime',
+  'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember',
+  'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
+  'report', 'reportStatus',
+  'requestRecoveryEmail', 'bindRecoveryEmail', 'issueRecoveryCode', 'requestPasswordReset', 'confirmPasswordReset',
 ];
 
 contextBridge.exposeInMainWorld('blackhole', {
   ...Object.fromEntries(methods.map(method => [method, args => ipcRenderer.invoke('blackhole:command', method, args)])),
   onAttachmentProgress: callback => {
     ipcRenderer.on('blackhole:attachment-progress', (_event, detail) => callback(detail));
+  },
+  onRealtime: callback => {
+    ipcRenderer.on('blackhole:realtime', (_event, update) => callback(update));
   },
 });

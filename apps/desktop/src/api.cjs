@@ -8,10 +8,12 @@ const sequence = /^\d{1,19}$/;
 const phoneNumber = /^\+[1-9][0-9]{1,14}$/;
 
 function traceRoute(path) {
-  return path.split('?', 1)[0].replace(
-    /^(\/v1\/(?:devices|conversations|friend-requests|media\/uploads|media\/attachments)\/)[^/]+/,
-    '$1:id',
-  );
+  return path.split('?', 1)[0]
+    .replace(/^(\/v1\/groups\/[^/]+\/members\/)[^/]+/, '$1:id')
+    .replace(
+      /^(\/v1\/(?:devices|conversations|contacts|blocks|messages|friend-requests|groups|group-invites|reports|media\/uploads|media\/attachments)\/)[^/]+/,
+      '$1:id',
+    );
 }
 
 class DesktopError extends Error {
@@ -77,6 +79,7 @@ class DesktopApi {
   #trace;
   #loginPhone;
   #session;
+  #sessionGeneration = 0;
   #refreshing;
   #sending = new Set();
   #pending = new Map();
@@ -195,6 +198,48 @@ class DesktopApi {
     } });
   }
 
+  async requestRecoveryEmail(email) {
+    await this.#fixtureEndpoint();
+    return this.#request('/v1/auth/recovery-email/verifications', {
+      method: 'POST', auth: true, body: { email: text(email, 3, 254) },
+    });
+  }
+
+  async bindRecoveryEmail({ verificationId, code }) {
+    await this.#fixtureEndpoint();
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/auth/recovery-email', {
+      method: 'PUT', auth: true, body: {
+        verification_id: id(verificationId), verification_code: code,
+        device_proof: await this.#proof('MANAGE_RECOVERY', id(this.#session?.device_id)),
+      },
+    });
+  }
+
+  async issueRecoveryCode() {
+    await this.#fixtureEndpoint();
+    return this.#request('/v1/auth/recovery-codes', {
+      method: 'POST', auth: true,
+      body: { device_proof: await this.#proof('MANAGE_RECOVERY', id(this.#session?.device_id)) },
+    });
+  }
+
+  async requestPasswordReset(phone) {
+    await this.#fixtureEndpoint();
+    if (typeof phone !== 'string' || !phoneNumber.test(phone)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/auth/password-resets', { method: 'POST', body: { username_or_phone: phone } });
+  }
+
+  async confirmPasswordReset({ verificationId, code, password }) {
+    await this.#fixtureEndpoint();
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/auth/password-resets/confirm', {
+      method: 'POST', body: {
+        verification_id: id(verificationId), verification_code: code, new_password: validPassword(password),
+      },
+    });
+  }
+
   async login({ phone, password }) {
     if (this.#session) throw new DesktopError('SESSION_ALREADY_ACTIVE');
     if (typeof phone !== 'string' || !phoneNumber.test(phone)) throw new DesktopError('REQUEST_INVALID');
@@ -209,6 +254,7 @@ class DesktopApi {
       }
     }
     this.#session = await this.#request('/v1/auth/login', { method: 'POST', body });
+    this.#sessionGeneration++;
     this.#loginPhone = phone;
     if (development) return { ...this.#sessionView(), fixture_profile: 'development' };
     return this.#sessionView();
@@ -249,6 +295,7 @@ class DesktopApi {
     try {
       if (this.#session) await this.#request('/v1/auth/logout', { method: 'POST', auth: true });
     } finally {
+      this.#sessionGeneration++;
       this.#session = this.#loginPhone = undefined;
       this.#pending.clear();
       this.#local.clear();
@@ -260,13 +307,113 @@ class DesktopApi {
     const paths = {
       conversations: '/v1/conversations', contacts: '/v1/contacts',
       inbox: '/v1/friend-requests?direction=INBOUND', devices: '/v1/devices',
+      blocks: '/v1/blocks',
     };
+    if (typeof section === 'object' && section?.kind === 'blocks' &&
+        typeof section.pageToken === 'string' && section.pageToken.length <= 4096) {
+      return this.#request(paths.blocks + '?page_token=' + encodeURIComponent(section.pageToken), { auth: true });
+    }
     if (!Object.hasOwn(paths, section)) throw new DesktopError('REQUEST_INVALID');
     return this.#request(paths[section], { auth: true });
   }
 
   search(query) {
     return this.#request('/v1/users/search?q=' + encodeURIComponent(text(query, 1, 128)), { auth: true });
+  }
+
+  removeContact(userId) {
+    return this.#request('/v1/contacts/' + id(userId), { method: 'DELETE', auth: true });
+  }
+
+  blockContact(userId) {
+    return this.#request('/v1/blocks/' + id(userId), { method: 'PUT', auth: true });
+  }
+
+  unblockContact(userId) {
+    return this.#request('/v1/blocks/' + id(userId), { method: 'DELETE', auth: true });
+  }
+
+  conversationSettings({ conversationId, field, value }) {
+    if (!['pinned', 'muted'].includes(field) || typeof value !== 'boolean') throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/conversations/' + id(conversationId) + '/settings',
+      { method: 'PATCH', auth: true, body: { [field]: value } });
+  }
+
+  recallMessage(messageId) {
+    return this.#request('/v1/messages/' + id(messageId) + '/recall', { method: 'POST', auth: true });
+  }
+
+  deleteMessageView(messageId) {
+    return this.#request('/v1/messages/' + id(messageId) + '/view', { method: 'DELETE', auth: true });
+  }
+
+  createGroup({ name, description }) {
+    return this.#request('/v1/groups', {
+      method: 'POST', auth: true, body: { name: text(name, 1, 160), description: text(description, 0, 1000) },
+    });
+  }
+
+  groupDetails(groupId) {
+    return this.#request('/v1/groups/' + id(groupId), { auth: true });
+  }
+
+  listGroups({ pageToken } = {}) {
+    return this.#request('/v1/conversations' + (pageToken
+      ? '?page_token=' + encodeURIComponent(text(pageToken, 1, 4096)) : ''), { auth: true });
+  }
+
+  groupMembers({ groupId, pageToken }) {
+    return this.#request('/v1/groups/' + id(groupId) + '/members' +
+      (pageToken ? '?page_token=' + encodeURIComponent(text(pageToken, 1, 4096)) : ''), { auth: true });
+  }
+
+  groupInvites(pageToken) {
+    return this.#request('/v1/group-invites' +
+      (pageToken ? '?page_token=' + encodeURIComponent(text(pageToken, 1, 4096)) : ''), { auth: true });
+  }
+
+  inviteGroupMember({ groupId, userId }) {
+    return this.#request('/v1/groups/' + id(groupId) + '/members', {
+      method: 'POST', auth: true, body: { user_id: id(userId) },
+    });
+  }
+
+  decideGroupInvite({ inviteId, decision }) {
+    if (!['ACCEPT', 'REJECT'].includes(decision)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/group-invites/' + id(inviteId) + '/decision', {
+      method: 'POST', auth: true, body: { decision },
+    });
+  }
+
+  removeGroupMember({ groupId, userId }) {
+    return this.#request('/v1/groups/' + id(groupId) + '/members/' + id(userId), { method: 'DELETE', auth: true });
+  }
+
+  setGroupRole({ groupId, userId, role }) {
+    if (!['ADMIN', 'MEMBER'].includes(role)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/groups/' + id(groupId) + '/members/' + id(userId) + '/role', {
+      method: 'PUT', auth: true, body: { role },
+    });
+  }
+
+  transferGroup({ groupId, userId }) {
+    return this.#request('/v1/groups/' + id(groupId) + '/transfer', {
+      method: 'POST', auth: true, body: { new_owner_user_id: id(userId) },
+    });
+  }
+
+  report({ targetType, targetId, reason, evidence, consent }) {
+    if (!['USER', 'GROUP', 'MESSAGE'].includes(targetType) || typeof reason !== 'string' || !reason.trim() ||
+        (evidence !== undefined && (typeof evidence !== 'string' || !evidence.trim() || consent !== true))) {
+      throw new DesktopError('REQUEST_INVALID');
+    }
+    const body = { target_type: targetType, target_id: id(targetId), reason: text(reason, 1, 1000) };
+    if (evidence !== undefined) Object.assign(body, { evidence_text: text(evidence, 1, 8000), consent: true });
+    return this.#request('/v1/reports', { method: 'POST', auth: true, body });
+  }
+
+  reportStatus(reportId) {
+    return this.#request('/v1/reports/' + id(reportId), { auth: true });
   }
 
   requestFriend(userId) {
@@ -290,38 +437,59 @@ class DesktopApi {
   }
 
   async history({ conversationId, before }) {
+    const generation = this.#sessionGeneration;
     const conversation = id(conversationId);
     if (before != null && (typeof before !== 'string' || !sequence.test(before))) throw new DesktopError('REQUEST_INVALID');
     const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '');
     const page = await this.#request(path, { auth: true });
-    return {
-      ...page,
-      items: page.items.map(({ envelope, ...row }) => {
-        let fixture_text;
-        if (this.#fixtures && this.#loginPhone !== undefined && row.protocol_version === 1) {
-          fixture_text = envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
-            this.#local.get(row.message_id);
-          const draft = this.#pending.get(conversation);
-          if (draft && row.sender_device_id === this.#session?.device_id &&
-              row.client_message_id === draft.body.client_message_id) {
-            fixture_text = draft.text;
-            this.#local.set(row.message_id, draft.text);
-            this.#pending.delete(conversation);
-          }
-        }
-        const attachment = parseAttachment(fixture_text, row.attachment_ids);
-        if (attachment) {
-          this.#attachments.set(attachment.id, attachment);
-          return { ...row, fixture_attachment: {
-            id: attachment.id, name: attachment.name, size: attachment.size,
-            type: attachment.type, preview: canPreview(attachment.type, attachment.size),
-            inline: canLoadInline(attachment.type, attachment.size),
-            ...(attachment.poster ? { poster: attachment.poster } : {}),
-          } };
-        }
-        return { ...row, fixture_text: fixture_text?.startsWith(marker) ? '附件详情不可用' : fixture_text };
-      }),
-    };
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    return { ...page, items: page.items.map(row => this.#projectMessage(row, conversation)) };
+  }
+
+  async syncPage(cursor) {
+    const generation = this.#sessionGeneration;
+    const page = await this.#request('/v1/sync?limit=100&cursor=' + encodeURIComponent(cursor), { auth: true });
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    return { ...page, items: page.items.map(item => item.event === 'message.receive'
+      ? { ...item, data: this.#projectMessage(item.data) } : item) };
+  }
+
+  syncSnapshot(token) {
+    return this.#request('/v1/sync/snapshot?limit=200' +
+      (token ? '&page_token=' + encodeURIComponent(token) : ''), { auth: true });
+  }
+
+  realtimeCredentials() {
+    if (this.#session?.device_status !== 'ACTIVE') throw new DesktopError('AUTH_REQUIRED');
+    const url = new URL('/v1/ws', this.#origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return { url: url.href, token: this.#session.access_token, device: this.#session.device_id };
+  }
+
+  #projectMessage({ envelope, ...row }, conversation = row.conversation_id) {
+    let fixture_text;
+    if (this.#fixtures && this.#loginPhone !== undefined && row.protocol_version === 1) {
+      fixture_text = envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
+        this.#local.get(row.message_id);
+      const draft = this.#pending.get(conversation);
+      if (draft && row.sender_device_id === this.#session?.device_id &&
+          row.client_message_id === draft.body.client_message_id) {
+        fixture_text = draft.text;
+        this.#local.set(row.message_id, draft.text);
+        this.#pending.delete(conversation);
+      }
+    }
+    const attachment = parseAttachment(fixture_text, row.attachment_ids);
+    if (attachment) {
+      this.#attachments.set(attachment.id, attachment);
+      return { ...row, fixture_attachment: {
+        id: attachment.id, name: attachment.name, size: attachment.size,
+        type: attachment.type, preview: canPreview(attachment.type, attachment.size),
+        inline: canLoadInline(attachment.type, attachment.size),
+        ...(attachment.poster ? { poster: attachment.poster } : {}),
+      } };
+    }
+    return { ...row, fixture_text: fixture_text?.startsWith(marker) ? '附件详情不可用' : fixture_text };
   }
 
   markRead({ conversationId, seq }) {

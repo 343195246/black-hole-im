@@ -13,6 +13,7 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
     <div class="top-actions">
       <span class="connection" id="connection">正在检查连接</span>
+      <button type="button" id="manage-recovery" class="quiet" hidden>账号恢复</button>
       <button type="button" id="logout" class="quiet" hidden>退出</button>
     </div>
   </header>
@@ -63,12 +64,15 @@
       </section>
       <p class="feedback" id="auth-feedback" role="status"></p>
       <button type="button" id="toggle-auth" class="quiet">使用手机号注册</button>
+      <button type="button" id="forgot-password" class="quiet" hidden>忘记密码</button>
     </section>
   </main>
   <main id="workspace" class="workspace" hidden>
     <nav class="rail" aria-label="工作区">
       <button type="button" data-section="conversations" aria-current="page">会话</button>
+      <button type="button" data-section="groups">群聊</button>
       <button type="button" data-section="contacts">联系人</button>
+      <button type="button" data-section="blocks">黑名单</button>
       <button type="button" data-section="inbox">好友申请</button>
       <button type="button" data-section="devices">设备</button>
     </nav>
@@ -82,6 +86,11 @@
         <input id="search" placeholder="用户名或用户 ID" maxlength="128" required>
         <button type="submit">搜索</button>
       </form>
+      <form id="create-group" class="search-form group-form" hidden>
+        <label>群名称<input name="name" maxlength="80" required></label>
+        <label>群描述<input name="description" maxlength="500"></label>
+        <button type="submit">创建群聊</button>
+      </form>
       <p class="feedback directory-feedback" id="directory-feedback" role="status"></p>
       <div id="directory-list" class="directory-list"></div>
     </section>
@@ -89,6 +98,8 @@
       <header class="thread-heading">
         <button type="button" id="back" class="quiet" aria-label="返回会话列表">返回</button>
         <div><h2 id="thread-title">会话详情</h2><p id="thread-meta" class="meta"></p></div>
+        <button type="button" id="thread-pinned" class="quiet" hidden>置顶</button>
+        <button type="button" id="thread-muted" class="quiet" hidden>免打扰</button>
         <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
       </header>
       <div id="timeline" class="timeline" role="log" aria-label="消息记录">
@@ -104,10 +115,83 @@
         <div id="attachment-upload-progress" class="transfer-progress" hidden>
           <label for="attachment-upload-meter"></label><progress id="attachment-upload-meter" max="100"></progress>
         </div>
-        <p id="thread-feedback" class="feedback" role="status"></p>
       </form>
+      <p id="thread-feedback" class="feedback" role="status"></p>
     </section>
   </main>
+  <dialog id="recovery-dialog" class="account-dialog" aria-labelledby="recovery-title">
+    <header class="viewer-toolbar">
+      <h2 id="recovery-title">账号恢复</h2>
+      <button type="button" id="recovery-close">关闭</button>
+    </header>
+    <div class="group-body">
+      <p class="meta">邮件验证码使用服务端配置的联调测试码。</p>
+      <section id="recover-account">
+        <form id="recovery-email" class="report-form">
+          <label>恢复邮箱<input type="email" name="email" maxlength="254" required></label>
+          <button type="button" id="request-recovery-email">获取邮箱验证码</button>
+          <label>邮箱验证码<input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
+          <button type="submit">绑定恢复邮箱</button>
+        </form>
+        <button type="button" id="issue-recovery-code">生成或轮换恢复码</button>
+        <div id="recovery-code-result" hidden>
+          <p class="meta">恢复码仅在本次生成后显示，请离线保存。</p>
+          <code id="recovery-code-value"></code>
+        </div>
+      </section>
+      <form id="reset-password" class="report-form" hidden>
+        <div class="phone-fields">
+          <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
+          <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
+        </div>
+        <button type="button" id="request-password-reset">获取邮箱验证码</button>
+        <label>邮箱验证码<input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
+        <label>新密码<input name="password" type="password" autocomplete="new-password" minlength="6" maxlength="128" required></label>
+        <label>确认新密码<input name="confirmPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" required></label>
+        <button type="submit">重置密码</button>
+      </form>
+      <p id="recovery-feedback" class="feedback" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="group-dialog" aria-labelledby="group-title">
+    <header class="viewer-toolbar">
+      <h2 id="group-title">群聊</h2>
+      <button type="button" id="group-report" hidden>举报群聊</button>
+      <button type="button" id="group-close">关闭</button>
+    </header>
+    <div class="group-body">
+      <p id="group-description"></p>
+      <p id="group-state" class="meta"></p>
+      <form id="invite-group" class="search-form group-form" hidden>
+        <label>邀请好友<input name="userId" list="group-friends" placeholder="选择好友或输入用户 ID" required></label>
+        <datalist id="group-friends"></datalist>
+        <button type="submit">发送邀请</button>
+      </form>
+      <p id="group-feedback" class="feedback" role="status"></p>
+      <div id="group-members"></div>
+    </div>
+  </dialog>
+  <dialog id="report-dialog" aria-labelledby="report-title">
+    <header class="viewer-toolbar">
+      <h2 id="report-title">举报</h2>
+      <button type="button" id="report-close">关闭</button>
+    </header>
+    <div class="group-body">
+      <p id="report-target"></p>
+      <form id="report-form" class="report-form">
+        <label>举报原因<textarea name="reason" rows="2" maxlength="500" required></textarea></label>
+        <label>自愿提供的文字证据（可选）<textarea name="evidence" rows="3" maxlength="4000"></textarea></label>
+        <label id="report-consent" class="report-consent" hidden>
+          <input type="checkbox" name="consent">
+          我同意把上面填写的文字提供给获授权的审核人员。
+        </label>
+        <button type="submit">提交举报</button>
+      </form>
+      <p id="report-feedback" class="feedback" role="status"></p>
+      <p id="report-result" role="status" hidden></p>
+      <button type="button" id="report-refresh" hidden>刷新处理状态</button>
+    </div>
+  </dialog>
   <dialog id="attachment-preview" aria-labelledby="attachment-preview-title">
     <div class="viewer-toolbar">
       <p id="attachment-preview-title"></p>

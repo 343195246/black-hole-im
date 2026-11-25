@@ -50,6 +50,13 @@ export class Social {
     if (!await this.isFriend(q, a, b)) throw fail(403, 'CONTACT_REQUIRED', 'Add the recipient as a contact first.');
   }
 
+  private async relationshipEvent(tx: Queryable, owner: string, userId: string, event: string, change: object) {
+    const { last_position } = await required<{ last_position: string }>(tx,
+      'SELECT last_position FROM im.sync_streams WHERE app_id=$1 AND user_id=$2', [this.config.app, owner]);
+    const version = (BigInt(last_position) + 1n).toString();
+    await this.sync.emit(tx, event, userId, { user_id: userId, ...change, version }, owner);
+  }
+
   async request(p: Principal, target: string, note: string) {
     if (target === p.user_id || !identifier.test(target) || Buffer.byteLength(note) > 200) throw invalid();
     const app = this.config.app;
@@ -106,7 +113,14 @@ export class Social {
         'UPDATE im.friend_requests SET state=$3,version=version+1 WHERE app_id=$1 AND id=$2 RETURNING version', [app, id, state]);
       const pair = sortedPair(request.sender_id, request.target_user_id);
       if (state === 'ACCEPTED') {
-        await tx.query('INSERT INTO im.friendships(app_id,user_low_id,user_high_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [app, ...pair]);
+        const added = await tx.query('INSERT INTO im.friendships(app_id,user_low_id,user_high_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [app, ...pair]);
+        if (added.rowCount) {
+          for (const [owner, userId] of [[pair[0], pair[1]], [pair[1], pair[0]]]) {
+            const profile = await required(tx,
+              'SELECT id AS user_id,username,display_name,avatar_url FROM im.users WHERE app_id=$1 AND id=$2', [app, userId]);
+            await this.relationshipEvent(tx, owner, userId, 'contact.updated', { active: true, profile });
+          }
+        }
       }
       request.state = state;
       await this.sync.emit(tx, 'friend_request.updated', id, { request, version }, ...pair);
@@ -115,10 +129,15 @@ export class Social {
   }
 
   async removeContact(p: Principal, target: string) {
+    if (target === p.user_id || !identifier.test(target)) throw invalid();
     await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      await tx.query('DELETE FROM im.friendships WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3',
+      const removed = await tx.query('DELETE FROM im.friendships WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3',
         [this.config.app, ...sortedPair(p.user_id, target)]);
+      if (removed.rowCount) {
+        await this.relationshipEvent(tx, p.user_id, target, 'contact.updated', { active: false });
+        await this.relationshipEvent(tx, target, p.user_id, 'contact.updated', { active: false });
+      }
     });
   }
 
@@ -133,17 +152,24 @@ export class Social {
     await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
       await required(tx, 'SELECT id FROM im.users WHERE app_id=$1 AND id=$2', [app, target]);
-      await tx.query('INSERT INTO im.user_blocks(app_id,actor_user_id,target_user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+      const added = await tx.query('INSERT INTO im.user_blocks(app_id,actor_user_id,target_user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
         [app, p.user_id, target]);
-      await tx.query(`UPDATE im.friend_requests SET state='CANCELED',version=version+1 WHERE app_id=$1
-        AND LEAST(sender_id,target_user_id)=$2 AND GREATEST(sender_id,target_user_id)=$3 AND state='PENDING'`, [app, ...sortedPair(p.user_id, target)]);
+      if (added.rowCount) await this.relationshipEvent(tx, p.user_id, target, 'block.updated', { blocked: true });
+      const canceled = await tx.query<FriendRequest & { version: string }>(`UPDATE im.friend_requests SET state='CANCELED',version=version+1 WHERE app_id=$1
+        AND LEAST(sender_id,target_user_id)=$2 AND GREATEST(sender_id,target_user_id)=$3 AND state='PENDING'
+        RETURNING ` + friendColumns + ',version', [app, ...sortedPair(p.user_id, target)]);
+      for (const { version, ...request } of canceled.rows) {
+        await this.sync.emit(tx, 'friend_request.updated', request.request_id, { request, version }, request.sender_id, request.target_user_id);
+      }
     });
   }
 
   async unblock(p: Principal, target: string) {
+    if (target === p.user_id || !identifier.test(target)) throw invalid();
     await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      await tx.query('DELETE FROM im.user_blocks WHERE app_id=$1 AND actor_user_id=$2 AND target_user_id=$3', [this.config.app, p.user_id, target]);
+      const removed = await tx.query('DELETE FROM im.user_blocks WHERE app_id=$1 AND actor_user_id=$2 AND target_user_id=$3', [this.config.app, p.user_id, target]);
+      if (removed.rowCount) await this.relationshipEvent(tx, p.user_id, target, 'block.updated', { blocked: false });
     });
   }
 }

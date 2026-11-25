@@ -2426,6 +2426,63 @@
         }
       }
     },
+    "/v1/admin/service-configuration/session": {
+      "post": {
+        "operationId":"loginServiceConfigAdmin",
+        "summary":"登录独立的服务配置后台",
+        "tags":["服务配置"],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["username","password"],"properties":{"username":{"type":"string"},"password":{"type":"string","writeOnly":true}}}}}},
+        "responses":{"200":{"description":"已登录。返回身份、会话期限和 CSRF 令牌，并设置会话 Cookie。"},"401":{"$ref":"#/components/responses/Unauthorized"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      },
+      "get": {
+        "operationId":"getServiceConfigAdminSession","summary":"读取服务配置会话","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "responses":{"200":{"description":"配置管理员、会话期限和 CSRF 令牌。"},"401":{"$ref":"#/components/responses/Unauthorized"}}
+      },
+      "delete": {
+        "operationId":"logoutServiceConfigAdmin","summary":"退出服务配置后台","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "responses":{"204":{"description":"已退出。"}}
+      }
+    },
+    "/v1/admin/service-configuration": {
+      "get": {
+        "operationId":"listServiceConfiguration","summary":"读取草稿和启用版本摘要","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "responses":{"200":{"description":"短信、SMTP 和 MinIO 的配置摘要。只返回凭证是否已设置。"},"401":{"$ref":"#/components/responses/Unauthorized"}}
+      }
+    },
+    "/v1/admin/service-configuration/{kind}": {
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "put": {
+        "operationId":"saveServiceConfiguration","summary":"保存新的配置草稿","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["revision","settings"],"properties":{"revision":{"type":"integer","minimum":0},"settings":{"type":"object","additionalProperties":{"type":"string"}},"credential":{"type":"string","writeOnly":true}}}}}},
+        "responses":{"200":{"description":"保存后的草稿摘要。"},"409":{"$ref":"#/components/responses/Conflict"}}
+      }
+    },
+    "/v1/admin/service-configuration/{kind}/test": {
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "post": {
+        "operationId":"testServiceConfiguration","summary":"测试当前配置草稿","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["revision"],"properties":{"revision":{"type":"integer","minimum":1},"recipient":{"type":"string","writeOnly":true}}}}}},
+        "responses":{"200":{"description":"带有测试结果的草稿摘要。"},"400":{"$ref":"#/components/responses/BadRequest"},"409":{"$ref":"#/components/responses/Conflict"}}
+      }
+    },
+    "/v1/admin/service-configuration/{kind}/enable": {
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "post": {
+        "operationId":"enableServiceConfiguration","summary":"启用通过测试的草稿版本","tags":["服务配置"],
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["revision"],"properties":{"revision":{"type":"integer","minimum":1}}}}}},
+        "responses":{"200":{"description":"启用版本摘要。"},"409":{"$ref":"#/components/responses/Conflict"}}
+      }
+    },
     "/v1/admin/session": {
       "get": {
         "operationId": "getAdminSession",
@@ -2640,7 +2697,8 @@
   "components": {
     "securitySchemes": {
       "bearerAuth": {"type":"http","scheme":"bearer"},
-      "adminSession": {"type":"apiKey","in":"cookie","name":"__Host-im_admin","description":"OIDC 登录后由同源后台签发的会话 Cookie。"}
+      "adminSession": {"type":"apiKey","in":"cookie","name":"__Host-im_admin","description":"OIDC 登录后由同源后台签发的会话 Cookie。"},
+      "serviceConfigSession": {"type":"apiKey","in":"cookie","name":"im_service_config_session","description":"独立服务配置管理员会话。"}
     },
     "responses": {
       "BadRequest": {"description":"参数或协议无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
@@ -2762,6 +2820,7 @@
         "properties": {
           "invite_id": {"$ref":"#/components/schemas/Id"},
           "group_id": {"$ref":"#/components/schemas/Id"},
+          "group_name": {"type":"string"},
           "state": {"$ref":"#/components/schemas/FriendState"},
           "expires_at": {"$ref":"#/components/schemas/Time"}
         },
@@ -2797,6 +2856,7 @@
           "name": {"type":"string"},
           "description": {"type":"string"},
           "role": {"$ref":"#/components/schemas/Role"},
+          "self_user_id": {"$ref":"#/components/schemas/Id"},
           "member_count": {"type":"integer","minimum":0,"maximum":200},
           "membership_version": {"$ref":"#/components/schemas/Counter"},
           "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
@@ -2832,11 +2892,12 @@
           "pinned": {"type":"boolean"},
           "muted": {"type":"boolean"},
           "peer_user_id": {"$ref":"#/components/schemas/Id"},
-          "group_id": {"$ref":"#/components/schemas/Id"}
+          "group_id": {"$ref":"#/components/schemas/Id"},
+          "group_name": {"type":"string"}
         },
         "required": ["conversation_id","type","encryption_mode","last_visible_seq","read_through_seq","unread_count","pinned","muted"],
         "oneOf": [
-          {"properties":{"type":{"type":"string","enum":["DIRECT"]}},"required":["peer_user_id"],"not":{"required":["group_id"]}},
+          {"properties":{"type":{"type":"string","enum":["DIRECT"]}},"required":["peer_user_id"],"not":{"anyOf":[{"required":["group_id"]},{"required":["group_name"]}]}},
           {"properties":{"type":{"type":"string","enum":["GROUP"]}},"required":["group_id"],"not":{"required":["peer_user_id"]}}
         ]
       },

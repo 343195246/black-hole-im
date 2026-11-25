@@ -81,6 +81,14 @@ $launchSettings = @{
     IM_DEV_FIXTURES = $fixtureMode
     IM_APP_ID = $application
     IM_DEV_SMS_CODE = Get-LocalSetting $settings 'IM_DEV_SMS_CODE' '012345'
+    IM_DEV_RECOVERY_MAIL_CODE = Get-LocalSetting $settings 'IM_DEV_RECOVERY_MAIL_CODE'
+    IM_ANDROID_PUSH_PROVIDERS = Get-LocalSetting $settings 'IM_ANDROID_PUSH_PROVIDERS' 'FCM'
+    IM_PUSH_ENVIRONMENT = Get-LocalSetting $settings 'IM_PUSH_ENVIRONMENT' 'fixture'
+    IM_SERVICE_ADMIN_USER = Get-LocalSetting $settings 'IM_SERVICE_ADMIN_USER'
+    IM_SERVICE_ADMIN_PASSWORD_HASH = Get-LocalSetting $settings 'IM_SERVICE_ADMIN_PASSWORD_HASH'
+    IM_SERVICE_CONFIG_KEY = Get-LocalSetting $settings 'IM_SERVICE_CONFIG_KEY'
+    IM_SERVICE_ADMIN_ORIGIN = Get-LocalSetting $settings 'IM_SERVICE_ADMIN_ORIGIN'
+    IM_SERVICE_CONFIG_TEST_DESTINATIONS = Get-LocalSetting $settings 'IM_SERVICE_CONFIG_TEST_DESTINATIONS'
     IM_SIGNING_KEY = $signingKey
     IM_OPENAPI_FILE = Get-LocalSetting $settings 'IM_OPENAPI_FILE' (Join-Path $root 'contracts/openapi/v1.json')
 }

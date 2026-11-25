@@ -100,17 +100,119 @@ class _PhoneApi extends ImApi {
   ) async {}
 }
 
+class _GroupApi extends _PhoneApi {
+  _GroupApi() : super(profile: 'development');
+
+  String? groupName;
+  String? invitedUser;
+  final reports = <String?>[];
+
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async => {
+    'items': <JsonObject>[
+      if (groupName != null)
+        {
+          'conversation_id': 'conv_grp',
+          'group_id': 'grp_demo',
+          'group_name': groupName,
+          'type': 'GROUP',
+        },
+    ],
+  };
+
+  @override
+  Future<JsonObject> createGroup(
+    Session session,
+    String name,
+    String description,
+  ) async {
+    groupName = name;
+    return {'group_id': 'grp_demo'};
+  }
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async => {
+    'group_id': group,
+    'name': groupName,
+    'role': 'OWNER',
+    'self_user_id': 'self_user',
+    'crypto_state': 'REKEY_PENDING',
+  };
+
+  @override
+  Future<JsonObject> groupMembers(Session session, String group) async => {
+    'items': [
+      {'user_id': 'self_user', 'role': 'OWNER'},
+    ],
+  };
+
+  @override
+  Future<JsonObject> contacts(Session session, {String? page}) async => {
+    'items': [
+      {'user_id': 'usr_friend', 'username': '邀请测试好友'},
+    ],
+  };
+
+  @override
+  Future<JsonObject> inviteGroupMember(
+    Session session,
+    String group,
+    String user,
+  ) async {
+    invitedUser = user;
+    return {'invite_id': 'inv_test'};
+  }
+
+  @override
+  Future<JsonObject> report(
+    Session session,
+    String targetType,
+    String targetId,
+    String reason, {
+    String? consentedEvidence,
+  }) async {
+    expect(targetType, 'GROUP');
+    expect(targetId, 'grp_demo');
+    reports.add(consentedEvidence);
+    return {'report_id': 'rpt_id', 'status': 'PENDING'};
+  }
+}
+
+class _RecoveryApi extends _PhoneApi {
+  _RecoveryApi() : super(profile: 'development');
+
+  String? recoveryPhone;
+  (String, String, String)? confirmation;
+
+  @override
+  Future<String> requestPasswordReset(String phone) async {
+    recoveryPhone = phone;
+    return 'reset-1';
+  }
+
+  @override
+  Future<void> confirmPasswordReset(
+    String id,
+    String code,
+    String password,
+  ) async {
+    confirmation = (id, code, password);
+  }
+}
+
 void main() {
   Future<_PhoneApi> openAuth(
     WidgetTester tester, {
     String? profile,
     bool includeHistory = false,
+    _PhoneApi? source,
   }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final api = _PhoneApi(profile: profile, includeHistory: includeHistory);
+    final api =
+        source ?? _PhoneApi(profile: profile, includeHistory: includeHistory);
     await tester.pumpWidget(BlackHoleApp(api: api));
     await tester.pumpAndSettle();
     return api;
@@ -283,6 +385,43 @@ void main() {
   });
 
   testWidgets(
+    'forgot password uses a phone and waits for matching confirmation',
+    (tester) async {
+      final api = _RecoveryApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.tap(find.text('忘记密码'));
+      await tester.pumpAndSettle();
+      expect(find.text('+8612345678901'), findsOneWidget);
+      await tester.tap(find.text('申请验证码'));
+      await tester.pumpAndSettle();
+      expect(api.recoveryPhone, '+8612345678901');
+      await tester.enterText(find.widgetWithText(TextField, '邮件验证码'), '123456');
+      await tester.enterText(
+        find.widgetWithText(TextField, '新密码'),
+        'secret-data',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, '确认新密码'),
+        'different',
+      );
+      await tester.tap(find.text('确认'));
+      await tester.pumpAndSettle();
+      expect(api.confirmation, isNull);
+      await tester.enterText(
+        find.widgetWithText(TextField, '确认新密码'),
+        'secret-data',
+      );
+      await tester.tap(find.text('确认'));
+      await tester.pumpAndSettle();
+      expect(api.confirmation, ('reset-1', '123456', 'secret-data'));
+    },
+  );
+
+  testWidgets(
     'chat starts at the latest page and keeps its position on older paging',
     (tester) async {
       final api = await openAuth(
@@ -326,6 +465,67 @@ void main() {
       expect(api.historyCursors, [null, '51']);
       expect(tester.getTopLeft(oldest).dy, closeTo(pinned, 1));
       expect(position.maxScrollExtent, greaterThan(position.pixels + 500));
+    },
+  );
+
+  testWidgets(
+    'creates a key-pending group, invites a contact and gates report evidence on consent',
+    (tester) async {
+      final api = _GroupApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('新建群聊'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '群名称'), '项目讨论群');
+      await tester.pump();
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(find.text('项目讨论群'), findsOneWidget);
+      expect(find.textContaining('正在等待群密钥'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      await tester.tap(find.text('邀请好友'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('邀请测试好友'));
+      await tester.pumpAndSettle();
+      expect(api.invitedUser, 'usr_friend');
+      await tester.tap(find.byTooltip('举报群聊'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '举报原因'), '测试原因');
+      await tester.pump();
+      expect(find.text('证据预览，可编辑'), findsNothing);
+      await tester.tap(find.text('提交举报'));
+      await tester.pumpAndSettle();
+      expect(api.reports, [null]);
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget is SelectableText && widget.data == 'rpt_id',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('举报群聊'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '举报原因'), '另一个原因');
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '证据预览，可编辑'),
+        '已预览并授权的证据',
+      );
+      await tester.pump();
+      await tester.tap(find.text('提交举报'));
+      await tester.pumpAndSettle();
+      expect(api.reports, [null, '已预览并授权的证据']);
     },
   );
 }

@@ -54,14 +54,24 @@ export async function messageHistory(q: Queryable, app: string, p: Principal, id
   return rows.map(row => messageView(row, p));
 }
 
-export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number) {
+export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number, target: string | null = null) {
   const { rows } = await q.query(`
-    SELECT c.id AS conversation_id,CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
-    c.last_seq AS last_visible_seq,u.read_through_seq,u.pinned,u.muted,
+    SELECT c.id AS conversation_id,c.kind AS type,c.group_id,g.name AS group_name,
+    CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
+    CASE WHEN c.kind='DIRECT' OR c.last_seq>=membership.from_seq THEN c.last_seq ELSE 0 END AS last_visible_seq,
+    u.read_through_seq,u.pinned,u.muted,
     (SELECT count(*) FROM im.messages m WHERE m.app_id=c.app_id AND m.conversation_id=c.id AND
-      m.seq>u.read_through_seq AND m.sender_user_id<>$2 AND m.recalled_at IS NULL AND NOT EXISTS
+      m.seq>=membership.from_seq AND m.seq>u.read_through_seq AND m.sender_user_id<>$2 AND m.recalled_at IS NULL AND NOT EXISTS
       (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)) AS unread_count
     FROM im.conversations c JOIN im.conversation_user_state u ON u.app_id=c.app_id AND u.conversation_id=c.id AND u.user_id=$2
-    WHERE c.app_id=$1 AND c.kind='DIRECT' AND c.id>$3 ORDER BY c.id LIMIT $4`, [app, user, after, limit]);
-  return rows.map(row => ({ ...row, type: 'DIRECT', encryption_mode: 'E2EE', unread_count: Number(row.unread_count) }));
+    LEFT JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
+    JOIN im.conversation_members membership ON membership.app_id=c.app_id AND membership.conversation_id=c.id
+      AND membership.user_id=$2 AND membership.to_seq IS NULL
+    WHERE c.app_id=$1 AND c.id>$3 AND ($5::text IS NULL OR c.id=$5) AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members member
+      WHERE member.app_id=c.app_id AND member.group_id=c.group_id AND member.user_id=$2 AND member.state='ACTIVE'))
+    ORDER BY c.id LIMIT $4`, [app, user, after, limit, target]);
+  return rows.map(({ peer_user_id, group_id, group_name, ...row }) => ({
+    ...row, ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
+    encryption_mode: 'E2EE', unread_count: Number(row.unread_count),
+  }));
 }

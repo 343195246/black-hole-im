@@ -94,6 +94,7 @@ export class FixtureConfig {
   readonly app = process.env.IM_APP_ID || 'local';
   readonly database = process.env.IM_DATABASE_URL || '';
   readonly sms = process.env.IM_DEV_SMS_CODE || '012345';
+  readonly recoveryMailCode = process.env.IM_DEV_RECOVERY_MAIL_CODE || '';
   readonly host: string;
   readonly port: number;
   readonly profile: 'development' | 'strict';
@@ -107,6 +108,9 @@ export class FixtureConfig {
     }
     if (process.env.IM_DEV_FIXTURES !== '1') {
       throw new Error('This build requires IM_DEV_FIXTURES=1 and is for local fixture testing.');
+    }
+    if (this.recoveryMailCode && !/^[0-9]{6}$/.test(this.recoveryMailCode)) {
+      throw new Error('IM_DEV_RECOVERY_MAIL_CODE must contain six digits.');
     }
     this.profile = mode === '--local-dev' ? 'development' : 'strict';
     const address = process.env.IM_ADDR || '127.0.0.1:8080';

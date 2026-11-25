@@ -9,7 +9,12 @@ import 'package:material_ui/material_ui.dart';
 
 import 'api/im_api.dart';
 import 'api/fixture_attachment.dart';
+import 'api/realtime.dart';
 import 'attachment_message.dart';
+
+part 'group_management.dart';
+part 'report_dialog.dart';
+part 'recovery_dialog.dart';
 
 const _ground = Color(0xfffbf7f8);
 const _ink = Color(0xff111827);
@@ -44,7 +49,11 @@ void main() {
   try {
     runApp(
       BlackHoleApp(
-        api: ImApi(baseUri: Uri.parse(address), allowFixture: fixture),
+        api: ImApi(
+          baseUri: Uri.parse(address),
+          allowFixture: fixture,
+          enableRealtime: true,
+        ),
       ),
     );
   } on ImApiError {
@@ -560,6 +569,20 @@ class _AuthScreenState extends State<_AuthScreen> {
                             : '登录',
                       ),
                     ),
+                    if (!_register && widget.api.allowFixture)
+                      TextButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _openRecovery(
+                                context,
+                                widget.api,
+                                prefilledPhone: _phoneAccount(
+                                  _loginPrefix,
+                                    _loginPhone.text,
+                                ),
+                              ),
+                        child: const Text('忘记密码'),
+                      ),
                     TextButton(
                       onPressed: _busy
                           ? null
@@ -748,19 +771,73 @@ class _Inbox extends StatefulWidget {
   State<_Inbox> createState() => _InboxState();
 }
 
-class _InboxState extends State<_Inbox> {
+class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   int _tab = 0;
   late Future<JsonObject> _rows = _load();
   final _query = TextEditingController();
   Future<JsonObject>? _results;
   late Future<JsonObject> _requests;
+  bool _loadingMoreRows = false;
+  bool _creatingGroup = false;
+  RealtimeSession? _realtime;
+  StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
+  Timer? _realtimeRefresh;
 
   ImApi get api => widget.api;
   Session get session => widget.session;
 
+  @override
+  void initState() {
+    super.initState();
+    if (!api.enableRealtime) return;
+    WidgetsBinding.instance.addObserver(this);
+    final realtime = RealtimeSession(api, session);
+    _realtime = realtime;
+    _realtimeSubscription = realtime.updates.listen(_onRealtimeUpdate);
+    final state = WidgetsBinding.instance.lifecycleState;
+    realtime.setForeground(state == null || state == AppLifecycleState.resumed);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _realtime?.setForeground(state == AppLifecycleState.resumed);
+
+  void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (update.event == 'session.unavailable') {
+      final message = update.data['message'];
+      if (message is String) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      widget.onLogout();
+      return;
+    }
+    final relevant =
+        update.event == 'snapshot' ||
+        switch (_tab) {
+          0 =>
+            update.event.startsWith('message.') ||
+                update.event == 'conversation.updated',
+          1 => const {
+            'friend_request.updated',
+            'contact.updated',
+            'block.updated',
+          }.contains(update.event),
+          2 => update.event == 'device.updated',
+          _ => update.event == 'block.updated',
+        };
+    if (!relevant || _realtimeRefresh != null) return;
+    _realtimeRefresh = Timer(const Duration(milliseconds: 350), () {
+      _realtimeRefresh = null;
+      if (mounted) unawaited(_reload());
+    });
+  }
+
   Future<JsonObject> _load() => switch (_tab) {
     0 => api.conversations(session),
     1 => api.contacts(session),
+    3 => api.blocks(session),
     _ => api.devices(session),
   };
 
@@ -779,6 +856,10 @@ class _InboxState extends State<_Inbox> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _realtimeRefresh?.cancel();
+    unawaited(_realtimeSubscription?.cancel());
+    _realtime?.close();
     _query.dispose();
     super.dispose();
   }
@@ -798,7 +879,12 @@ class _InboxState extends State<_Inbox> {
     }
   }
 
-  Future<void> _chat(String id, String title, {bool group = false}) async {
+  Future<void> _chat(
+    String id,
+    String title, {
+    bool group = false,
+    String? peer,
+  }) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _Conversation(
@@ -807,10 +893,99 @@ class _InboxState extends State<_Inbox> {
           id: id,
           title: title,
           group: group,
+          peer: peer,
+          realtime: _realtime?.updates,
         ),
       ),
     );
     if (mounted) await _reload();
+  }
+
+  Future<void> _openGroup(String id) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => _GroupDetails(
+          api: api,
+          session: session,
+          id: id,
+          updates: _realtime?.updates,
+        ),
+      ),
+    );
+    if (mounted) await _reload();
+  }
+
+  Future<void> _createGroup() async {
+    if (_creatingGroup) return;
+    final draft = await showDialog<(String, String)>(
+      context: context,
+      builder: (_) => const _CreateGroupDialog(),
+    );
+    if (!mounted || draft == null) return;
+    setState(() => _creatingGroup = true);
+    try {
+      final group = await api.createGroup(session, draft.$1, draft.$2);
+      if (mounted) await _openGroup(stringField(group, 'group_id'));
+    } on ImApiError catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+    } finally {
+      if (mounted) setState(() => _creatingGroup = false);
+    }
+  }
+
+  Future<void> _openGroupInvites() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => _GroupInvites(
+          api: api,
+          session: session,
+          updates: _realtime?.updates,
+        ),
+      ),
+    );
+    if (mounted) await _reload();
+  }
+
+  Future<void> _contactAction(String user, String operation) async {
+    final confirmed = await _confirmOperation(context, operation);
+    if (!confirmed || !mounted) return;
+    await _action(
+      () => operation == '移除好友'
+          ? api.removeContact(session, user)
+          : api.setBlocked(session, user, operation == '拉黑'),
+      '已${operation}',
+    );
+  }
+
+  Future<void> _loadMoreRows(JsonObject current) async {
+    final token = current['next_page_token'];
+    if (_loadingMoreRows || token is! String || token.isEmpty) return;
+    final tab = _tab;
+    final source = _rows;
+    setState(() => _loadingMoreRows = true);
+    try {
+      final tail = tab == 0
+          ? await api.conversations(session, page: token)
+          : await api.blocks(session, page: token);
+      if (!mounted || _tab != tab || !identical(source, _rows)) return;
+      final idField = tab == 0 ? 'conversation_id' : 'user_id';
+      final rows = {
+        for (final row in [...resultItems(current), ...resultItems(tail)])
+          row[idField]: row,
+      };
+      setState(() {
+        _rows = Future.value({...tail, 'items': rows.values.toList()});
+      });
+    } on ImApiError catch (error) {
+      if (mounted && _tab == tab && identical(source, _rows)) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } finally {
+      if (mounted) setState(() => _loadingMoreRows = false);
+    }
   }
 
   @override
@@ -818,6 +993,24 @@ class _InboxState extends State<_Inbox> {
     appBar: AppBar(
       title: const _Brand(),
       actions: [
+        if (_tab == 0) ...[
+          IconButton(
+            tooltip: '群邀请',
+            onPressed: _openGroupInvites,
+            icon: const Icon(Icons.mail_outline),
+          ),
+          IconButton(
+            tooltip: '新建群聊',
+            onPressed: _creatingGroup ? null : _createGroup,
+            icon: const Icon(Icons.group_add_outlined),
+          ),
+        ],
+        if (_tab == 2)
+          IconButton(
+            tooltip: '查询举报',
+            onPressed: () => _lookupReport(context, api, session),
+            icon: const Icon(Icons.receipt_long_outlined),
+          ),
         IconButton(
           tooltip: '刷新',
           onPressed: _reload,
@@ -832,7 +1025,7 @@ class _InboxState extends State<_Inbox> {
         padding: const EdgeInsets.all(20),
         children: [
           Text(
-            ['会话', '联系人', '设备'][_tab],
+            ['会话', '联系人', '设备', '黑名单'][_tab],
             style: Theme.of(context).textTheme.headlineSmall
                 ?.copyWith(fontWeight: FontWeight.w700),
           ),
@@ -906,37 +1099,100 @@ class _InboxState extends State<_Inbox> {
           _Rows(
             key: ValueKey(_tab),
             rows: _rows,
-            empty: ['暂无会话，可以从联系人开启聊天', '暂无联系人', '暂无设备记录'][_tab],
+            footer: _tab == 0 || _tab == 3
+                ? (page) => page['next_page_token'] is String
+                      ? TextButton(
+                          onPressed: _loadingMoreRows
+                              ? null
+                              : () => _loadMoreRows(page),
+                          child: Text(_loadingMoreRows ? '正在加载…' : '加载更多'),
+                        )
+                      : const SizedBox.shrink()
+                : null,
+            empty: ['暂无会话，可以从联系人开启聊天', '暂无联系人', '暂无设备记录', '暂无拉黑的用户'][_tab],
             builder: (row) {
               switch (_tab) {
                 case 0:
                   final id = stringField(row, 'conversation_id');
-                  final title = _name(row, 'conversation_id');
+                  final groupId = row['group_id'];
+                  final isGroup = row['type'] == 'GROUP';
+                  final title = isGroup
+                      ? _name(row, 'group_id')
+                      : _name(row, 'conversation_id');
+                  final groupTitle = row['group_name'] as String?;
                   return ListTile(
-                    title: Text(title),
-                    subtitle: Text(row['type'] == 'GROUP' ? '群聊' : '单聊'),
-                    trailing:
-                        row['unread_count'] is num &&
-                            (row['unread_count'] as num) > 0
-                        ? Text(
-                            '${row['unread_count']} 条未读',
-                            style: const TextStyle(color: _accentInk),
-                          )
-                        : null,
-                    onTap: () =>
-                        _chat(id, title, group: row['type'] == 'GROUP'),
+                    title: Text(groupTitle ?? title),
+                    subtitle: Text(
+                      [
+                        row['type'] == 'GROUP' ? '群聊' : '单聊',
+                        if (row['pinned'] == true) '已置顶',
+                        if (row['muted'] == true) '免打扰',
+                        if ((row['unread_count'] as num? ?? 0) > 0)
+                          '${row['unread_count']} 条未读',
+                      ].join(' · '),
+                    ),
+                    trailing: PopupMenuButton<String>(
+                      tooltip: '会话设置',
+                      onSelected: (value) => _action(() async {
+                        await api.updateConversationSettings(
+                          session,
+                          id,
+                          pinned: value == 'pin' ? row['pinned'] != true : null,
+                          muted: value == 'mute' ? row['muted'] != true : null,
+                        );
+                      }, '会话设置已更新'),
+                      itemBuilder: (_) => [
+                        PopupMenuItem(
+                          value: 'pin',
+                          child: Text(row['pinned'] == true ? '取消置顶' : '置顶'),
+                        ),
+                        PopupMenuItem(
+                          value: 'mute',
+                          child: Text(row['muted'] == true ? '关闭免打扰' : '开启免打扰'),
+                        ),
+                      ],
+                    ),
+                    onTap: isGroup && groupId is String
+                        ? () => _openGroup(groupId)
+                        : () => _chat(
+                            id,
+                            title,
+                            group: row['type'] == 'GROUP',
+                            peer: row['peer_user_id'] as String?,
+                          ),
                   );
                 case 1:
+                  final user = stringField(row, 'user_id');
                   return ListTile(
                     title: Text(_name(row, 'user_id')),
-                    trailing: const Icon(Icons.chevron_right),
+                    trailing: PopupMenuButton<String>(
+                      tooltip: '联系人操作',
+                      onSelected: (operation) => operation == '举报用户'
+                          ? _openReport(context, api, session, 'USER', user)
+                          : _contactAction(user, operation),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: '移除好友', child: Text('移除好友')),
+                        PopupMenuItem(value: '拉黑', child: Text('拉黑')),
+                        PopupMenuItem(value: '举报用户', child: Text('举报用户')),
+                      ],
+                    ),
                     onTap: () => _action(() async {
                       final id = await api.openDirect(
                         session,
                         stringField(row, 'user_id'),
                       );
-                      if (mounted) await _chat(id, _name(row, 'user_id'));
+                      if (mounted)
+                        await _chat(id, _name(row, 'user_id'), peer: user);
                     }, '会话已更新'),
+                  );
+                case 3:
+                  final user = stringField(row, 'user_id');
+                  return ListTile(
+                    title: Text(_name(row, 'user_id')),
+                    trailing: TextButton(
+                      onPressed: () => _contactAction(user, '解除拉黑'),
+                      child: const Text('解除拉黑'),
+                    ),
                   );
                 default:
                   final id = stringField(row, 'device_id');
@@ -990,6 +1246,16 @@ class _InboxState extends State<_Inbox> {
               }
             },
           ),
+          if (_tab == 2 && api.allowFixture) ...[
+            ListTile(
+              title: const Text('绑定恢复邮箱'),
+              onTap: () => _openRecovery(context, api, session: session),
+            ),
+            ListTile(
+              title: const Text('生成或更换恢复码'),
+              onTap: () => _openRecoveryCode(context, api, session),
+            ),
+          ],
           if (_tab == 2)
             TextButton(onPressed: widget.onLogout, child: const Text('退出登录')),
         ],
@@ -1011,14 +1277,18 @@ class _InboxState extends State<_Inbox> {
         ),
         NavigationDestination(icon: Icon(Icons.people_outline), label: '联系人'),
         NavigationDestination(icon: Icon(Icons.devices_outlined), label: '设备'),
+        NavigationDestination(icon: Icon(Icons.block), label: '黑名单'),
       ],
     ),
   );
 
   void _search() {
     final query = _query.text.trim();
-    if (query.isNotEmpty)
-      setState(() => _results = api.searchUser(session, query));
+    if (query.isNotEmpty) {
+      setState(() {
+        _results = api.searchUser(session, query);
+      });
+    }
   }
 
   Future<void> _approve(String id) async {
@@ -1094,10 +1364,12 @@ class _Rows extends StatelessWidget {
     required this.rows,
     required this.empty,
     required this.builder,
+    this.footer,
   });
   final Future<JsonObject> rows;
   final String empty;
   final Widget Function(JsonObject) builder;
+  final Widget Function(JsonObject)? footer;
 
   @override
   Widget build(BuildContext context) => FutureBuilder<JsonObject>(
@@ -1127,11 +1399,31 @@ class _Rows extends StatelessWidget {
             builder(row),
             const Divider(height: 1),
           ],
+          if (footer != null && data != null) footer!(data),
         ],
       );
     },
   );
 }
+
+Future<bool> _confirmOperation(BuildContext context, String operation) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('确认${operation}？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('确认'),
+          ),
+        ],
+      ),
+    ) ??
+    false;
 
 class _Conversation extends StatefulWidget {
   const _Conversation({
@@ -1140,12 +1432,16 @@ class _Conversation extends StatefulWidget {
     required this.id,
     required this.title,
     required this.group,
+    this.peer,
+    this.realtime,
   });
   final ImApi api;
   final Session session;
   final String id;
   final String title;
   final bool group;
+  final String? peer;
+  final Stream<RealtimeUpdate>? realtime;
 
   @override
   State<_Conversation> createState() => _ConversationState();
@@ -1157,6 +1453,12 @@ class _ConversationState extends State<_Conversation>
   final _ownMessages = <String, String>{};
   final _inlinePlayback = InlineVideoPlayback();
   final _messageIndex = <String, JsonObject>{};
+  final _messageChanges = <String, JsonObject?>{};
+  bool _changingMessage = false;
+  bool _snapshotPending = false;
+  StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
+  Timer? _readTimer;
+  BigInt _peerReadThrough = BigInt.zero;
   var _messages = <JsonObject>[];
   var _messagePositions = <Object, int>{};
   String? _before;
@@ -1175,6 +1477,7 @@ class _ConversationState extends State<_Conversation>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _realtimeSubscription = widget.realtime?.listen(_onRealtimeUpdate);
     unawaited(_refresh());
     if (widget.api.allowFixture) unawaited(_checkFixture());
   }
@@ -1199,6 +1502,8 @@ class _ConversationState extends State<_Conversation>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_realtimeSubscription?.cancel());
+    _readTimer?.cancel();
     _inlinePlayback.dispose();
     _composer.dispose();
     super.dispose();
@@ -1229,6 +1534,7 @@ class _ConversationState extends State<_Conversation>
       setState(() {
         // A disjoint latest page starts a new contiguous history window.
         if (!older &&
+            _historyLoaded &&
             _messageIndex.isNotEmpty &&
             items.isNotEmpty &&
             !items.any((row) => _messageIndex.containsKey(row['message_id']))) {
@@ -1239,14 +1545,14 @@ class _ConversationState extends State<_Conversation>
           _olderError = null;
         }
         for (final row in items) {
-          if (row['message_id'] case final String id) _messageIndex[id] = row;
+          if (row['message_id'] case final String id) {
+            final message = _messageChanges.containsKey(id)
+                ? _messageChanges[id]
+                : row;
+            if (message != null) _messageIndex[id] = message;
+          }
         }
-        _messages = _messageIndex.values.toList()
-          ..sort((a, b) => _sequence(b).compareTo(_sequence(a)));
-        _messagePositions = {
-          for (final (index, row) in _messages.indexed)
-            row['message_id']!: index,
-        };
+        _rebuildMessageList();
         _historyLoaded = true;
       });
       if (!older && items.isNotEmpty && items.first['seq'] is String) {
@@ -1276,12 +1582,107 @@ class _ConversationState extends State<_Conversation>
             _loadingHistory = false;
           }
         });
+        if (_snapshotPending && !_loadingHistory && !_loadingOlder) {
+          _reloadSnapshotHistory();
+        }
       }
     }
   }
 
+  void _reloadSnapshotHistory() {
+    if (_loadingHistory || _loadingOlder) {
+      _snapshotPending = true;
+      return;
+    }
+    _snapshotPending = false;
+    setState(() {
+      _messageIndex.clear();
+      _before = null;
+      _historyLoaded = false;
+      _rebuildMessageList();
+    });
+    unawaited(_refresh());
+  }
+
+  void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (update.event == 'snapshot') {
+      _reloadSnapshotHistory();
+      return;
+    }
+    final data = update.data;
+    if (data['conversation_id'] != widget.id) return;
+    switch (update.event) {
+      case 'message.receive':
+        final id = data['message_id'];
+        if (id is! String || _messageChanges.containsKey(id)) return;
+        setState(() {
+          _messageIndex[id] = data;
+          _rebuildMessageList();
+        });
+        _queueRealtimeRead();
+      case 'message.recall':
+        final id = data['message_id'];
+        if (id is! String ||
+            _messageChanges.containsKey(id) && _messageChanges[id] == null)
+          return;
+        final message = _messageIndex[id];
+        final recalled =
+            <String, dynamic>{...?message, ...data, 'content_state': 'RECALLED'}
+              ..remove('attachment_ids')
+              ..remove('envelope');
+        setState(() {
+          _messageChanges[id] = recalled;
+          _ownMessages.remove(id);
+          if (message != null) _messageIndex[id] = recalled;
+          _rebuildMessageList();
+        });
+      case 'message.view_deleted':
+        final id = data['message_id'];
+        if (id is! String) return;
+        setState(() {
+          _messageChanges[id] = null;
+          _messageIndex.remove(id);
+          _ownMessages.remove(id);
+          _rebuildMessageList();
+        });
+      case 'message.read':
+        if (widget.peer == null || data['reader_user_id'] != widget.peer)
+          return;
+        final seq = BigInt.tryParse('${data['read_through_seq']}');
+        if (seq != null && seq > _peerReadThrough) {
+          setState(() => _peerReadThrough = seq);
+        }
+    }
+  }
+
+  void _queueRealtimeRead() {
+    if (_readTimer != null) return;
+    _readTimer = Timer(const Duration(milliseconds: 750), () {
+      _readTimer = null;
+      if (!mounted ||
+          _messages.isEmpty ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      final seq = _messages.first['seq'];
+      if (seq is! String) return;
+      unawaited(
+        widget.api
+            .markRead(widget.session, widget.id, seq)
+            .catchError((Object _) {}),
+      );
+    });
+  }
+
   BigInt _sequence(JsonObject row) =>
       BigInt.tryParse('${row['seq']}') ?? BigInt.zero;
+
+  void _rebuildMessageList() {
+    _messages = _messageIndex.values.toList()
+      ..sort((a, b) => _sequence(b).compareTo(_sequence(a)));
+    _messagePositions = {
+      for (final (index, row) in _messages.indexed) row['message_id']!: index,
+    };
+  }
 
   Future<void> _send({FileType? pick}) async {
     final message = _composer.text.trim();
@@ -1364,25 +1765,122 @@ class _ConversationState extends State<_Conversation>
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _mutateMessage(JsonObject row, bool recall) async {
+    if (_changingMessage) return;
+    final verb = recall ? '撤回消息' : '为自己删除消息';
+    if (!await _confirmOperation(context, verb) || !mounted || _changingMessage)
+      return;
+    _changingMessage = true;
+    final id = stringField(row, 'message_id');
+    try {
+      JsonObject? updated;
+      if (recall) {
+        await widget.api.recallMessage(widget.session, id);
+        updated = {...row, 'content_state': 'RECALLED'}
+          ..remove('attachment_ids')
+          ..remove('envelope');
+      } else {
+        await widget.api.deleteMessageView(widget.session, id);
+      }
+      if (!mounted) return;
+      setState(() {
+        _ownMessages.remove(id);
+        _messageChanges[id] = updated;
+        if (updated == null) {
+          _messageIndex.remove(id);
+        } else {
+          _messageIndex[id] = updated;
+        }
+        _rebuildMessageList();
+      });
+    } on ImApiError catch (error) {
+      if (mounted) _attachmentNotice(error.message);
+    } finally {
+      _changingMessage = false;
+    }
+  }
+
+  bool _isOwnMessage(JsonObject row) {
+    final sender = row['sender_user_id'];
+    return row['sender_device_id'] == widget.session.deviceId ||
+        (!widget.group &&
+            widget.peer != null &&
+            sender is String &&
+            sender != widget.peer);
+  }
+
+  Widget _messageMenu(JsonObject row) {
+    final timestamp = DateTime.tryParse('${row['committed_at']}');
+    final recall =
+        _isOwnMessage(row) &&
+        row['content_state'] != 'RECALLED' &&
+        (timestamp == null ||
+            DateTime.now().difference(timestamp) < const Duration(minutes: 2));
+    return PopupMenuButton<String>(
+      tooltip: '消息操作',
+      onSelected: (value) {
+        if (value == 'report') {
+          final message = _message(row);
+          final preview =
+              _fixture &&
+                  (row['content_state'] == 'AVAILABLE' ||
+                      row['content_state'] == 'LOCAL_ONLY') &&
+                  !message.startsWith(attachmentMarker)
+              ? message
+              : null;
+          unawaited(
+            _openReport(
+              context,
+              widget.api,
+              widget.session,
+              'MESSAGE',
+              stringField(row, 'message_id'),
+              preview: preview,
+            ),
+          );
+        } else {
+          unawaited(_mutateMessage(row, value == 'recall'));
+        }
+      },
+      itemBuilder: (_) => [
+        if (recall) const PopupMenuItem(value: 'recall', child: Text('撤回')),
+        const PopupMenuItem(value: 'delete', child: Text('为自己删除')),
+        const PopupMenuItem(value: 'report', child: Text('举报消息')),
+      ],
+    );
+  }
+
   Widget _messageTile(JsonObject row) {
     final content = _message(row);
     final attachment = _fixture
         ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
         : null;
     if (attachment != null) {
-      return AttachmentMessage(
-        key: ValueKey(attachment.id),
-        attachment: attachment,
-        api: widget.api,
-        session: widget.session,
-        inlinePlayback: _inlinePlayback,
+      return Row(
+        children: [
+          Expanded(
+            child: AttachmentMessage(
+              key: ValueKey(attachment.id),
+              attachment: attachment,
+              api: widget.api,
+              session: widget.session,
+              inlinePlayback: _inlinePlayback,
+            ),
+          ),
+          _messageMenu(row),
+        ],
       );
     }
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 2),
       title: Text(content.startsWith(attachmentMarker) ? '附件详情不可用' : content),
+      trailing: _messageMenu(row),
       subtitle: Text(
-        '${row['sender_user_id'] ?? ''}',
+        _isOwnMessage(row) &&
+                _peerReadThrough > BigInt.zero &&
+                _sequence(row) <= _peerReadThrough
+            ? '已读'
+            : '${row['sender_user_id'] ?? ''}',
         style: const TextStyle(color: _muted),
       ),
     );

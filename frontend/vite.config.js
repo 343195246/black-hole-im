@@ -12,7 +12,13 @@ export default defineConfig(({ mode }) => {
       host: '127.0.0.1',
       port: 5173,
       strictPort: true,
-      proxy: { '/v1/admin': backend, '/admin/auth': backend, '/docs': backend, '/openapi.json': backend },
+      proxy: {
+        '/v1/admin/service-configuration': { target: backend, changeOrigin: false },
+        '/v1/admin': backend,
+        '/admin/auth': backend,
+        '/docs': backend,
+        '/openapi.json': backend,
+      },
     },
   };
 });

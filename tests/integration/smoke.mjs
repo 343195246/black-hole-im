@@ -18,6 +18,7 @@ try {
 const address = process.env.IM_ADDR || localSettings.IM_ADDR || '127.0.0.1:8080';
 const base = new URL(process.env.IM_TEST_API || 'http://' + address);
 const smsCode = process.env.IM_DEV_SMS_CODE || localSettings.IM_DEV_SMS_CODE || '012345';
+const recoveryMailCode = process.env.IM_DEV_RECOVERY_MAIL_CODE || localSettings.IM_DEV_RECOVERY_MAIL_CODE;
 const viaSocket = process.env.IM_TEST_WS !== '0';
 assert.equal(base.protocol, 'http:');
 assert(['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname), 'Fixture tests require a loopback API.');
@@ -213,6 +214,45 @@ assert.equal(received?.sender_id, sender.userId);
 await request('/v1/friend-requests/' + invitation.request_id + '/decision', {
   method: 'POST', token: recipient.token, body: { decision: 'ACCEPT' }
 });
+const group = await request('/v1/groups', {
+  method: 'POST', token: sender.token, status: 201, body: { name: 'Fixture group' },
+});
+assert.equal(group.crypto_state, 'REKEY_PENDING');
+assert.equal(group.membership_version, '0');
+const groupPath = '/v1/groups/' + group.group_id;
+const membersPath = groupPath + '/members';
+const ownerGroup = await request(groupPath, { token: sender.token });
+assert.equal(ownerGroup.role, 'OWNER');
+assert.equal(ownerGroup.self_user_id, sender.userId);
+assert.deepEqual((await request(membersPath, { token: sender.token })).items, [{ user_id: sender.userId, role: 'OWNER' }]);
+assert.ok((await request('/v1/conversations', { token: sender.token })).items
+  .some(item => item.conversation_id === group.conversation_id && item.group_id === group.group_id &&
+    item.type === 'GROUP' && item.group_name === 'Fixture group'));
+await request(groupPath, { token: recipient.token, status: 404 });
+await request(membersPath + '/' + sender.userId, { method: 'DELETE', token: sender.token, status: 409 });
+const groupInvitation = await request(membersPath, {
+  method: 'POST', token: sender.token, status: 201, body: { user_id: recipient.userId },
+});
+assert.equal(groupInvitation.group_name, 'Fixture group');
+assert.deepEqual(await request(membersPath, {
+  method: 'POST', token: sender.token, body: { user_id: recipient.userId },
+}), groupInvitation);
+assert.ok((await request('/v1/group-invites?state=PENDING', { token: recipient.token })).items
+  .some(invite => invite.invite_id === groupInvitation.invite_id));
+const groupDecisionPath = '/v1/group-invites/' + groupInvitation.invite_id + '/decision';
+await request(groupDecisionPath, { method: 'POST', token: sender.token, body: { decision: 'ACCEPT' }, status: 404 });
+const acceptedGroup = await request(groupDecisionPath, { method: 'POST', token: recipient.token, body: { decision: 'ACCEPT' } });
+assert.equal(acceptedGroup.state, 'ACCEPTED');
+assert.deepEqual(await request(groupDecisionPath, {
+  method: 'POST', token: recipient.token, body: { decision: 'ACCEPT' },
+}), acceptedGroup);
+await request(groupPath, { token: recipient.token, status: 404 });
+assert.equal((await request(groupPath, { token: sender.token })).member_count, 1);
+assert.ok(!(await request('/v1/conversations', { token: recipient.token })).items
+  .some(item => item.conversation_id === group.conversation_id));
+assert.ok((await request('/v1/sync/snapshot', { token: recipient.token })).items
+  .some(item => item.type === 'GROUP_INVITE' && item.data.invite_id === groupInvitation.invite_id && item.data.state === 'ACCEPTED'));
+
 const opened = await request('/v1/conversations', {
   method: 'POST', token: sender.token, body: { type: 'DIRECT', peer_user_id: recipient.userId }, status: 201
 });
@@ -336,8 +376,144 @@ try {
   await rmdir(directory);
 }
 
+const [recipientSnapshot, senderSnapshot] = await Promise.all([
+  request('/v1/sync/snapshot', { token: secondDevice.token }),
+  request('/v1/sync/snapshot', { token: sender.token }),
+]);
+const settingsPath = '/v1/conversations/' + opened.conversation_id + '/settings';
+assert.deepEqual(await request(settingsPath, { method: 'PATCH', token: recipient.token,
+  body: { pinned: true, muted: true } }), { pinned: true, muted: true });
+assert.deepEqual(await request(settingsPath, { method: 'PATCH', token: recipient.token,
+  body: { muted: false } }), { pinned: true, muted: false });
+const reportBody = { target_type: 'MESSAGE', target_id: sent.message_id, reason: 'synthetic report' };
+await request('/v1/reports', { method: 'POST', token: recipient.token, body: { ...reportBody, evidence_text: 'synthetic' },
+  status: 400, errorCode: 'REQUEST_INVALID' });
+const report = await request('/v1/reports', { method: 'POST', token: recipient.token, status: 201,
+  body: { ...reportBody, evidence_text: 'synthetic', consent: true } });
+assert.deepEqual(Object.keys(report).sort(), ['report_id', 'status']);
+const reportPath = '/v1/reports/' + report.report_id;
+assert.deepEqual(Object.keys(await request(reportPath, { token: secondDevice.token })).sort(), ['report_id', 'status', 'updated_at']);
+await request(reportPath, { token: sender.token, status: 404, errorCode: 'RESOURCE_NOT_FOUND' });
+await request('/v1/messages/' + sent.message_id + '/view', {
+  method: 'DELETE', token: recipient.token, status: 204
+});
+const historyPath = '/v1/conversations/' + opened.conversation_id + '/messages';
+assert.ok(!(await request(historyPath, { token: secondDevice.token })).items.some(row => row.message_id === sent.message_id));
+assert.ok((await request(historyPath, { token: sender.token })).items.some(row => row.message_id === sent.message_id));
+await request('/v1/reports', { method: 'POST', token: secondDevice.token, body: reportBody,
+  status: 404, errorCode: 'RESOURCE_NOT_FOUND' });
+
+const blockPath = '/v1/blocks/' + sender.userId;
+await request(blockPath, { method: 'PUT', token: recipient.token, status: 204 });
+assert.ok((await request('/v1/blocks', { token: recipient.token })).items.some(row => row.user_id === sender.userId));
+await request(blockPath, { method: 'DELETE', token: recipient.token, status: 204 });
+assert.ok(!(await request('/v1/blocks', { token: recipient.token })).items.some(row => row.user_id === sender.userId));
+await request('/v1/contacts/' + recipient.userId, { method: 'DELETE', token: sender.token, status: 204 });
+assert.ok(!(await request('/v1/contacts', { token: sender.token })).items.some(row => row.user_id === recipient.userId));
+
+const recipientChanges = (await request('/v1/sync?cursor=' + encodeURIComponent(recipientSnapshot.sync_cursor),
+  { token: secondDevice.token })).items;
+assert.deepEqual(recipientChanges.filter(row => row.event === 'block.updated').map(row => row.data.blocked), [true, false]);
+assert.ok(recipientChanges.some(row => row.event === 'conversation.updated' && row.data.conversation_id === opened.conversation_id));
+assert.ok(recipientChanges.some(row => row.event === 'contact.updated' && row.data.user_id === sender.userId && row.data.active === false));
+assert.ok(recipientChanges.some(row => row.event === 'message.view_deleted' && row.data.message_id === sent.message_id));
+const senderChanges = (await request('/v1/sync?cursor=' + encodeURIComponent(senderSnapshot.sync_cursor),
+  { token: sender.token })).items;
+assert.ok(senderChanges.some(row => row.event === 'contact.updated' && row.data.user_id === recipient.userId && row.data.active === false));
+assert.ok(!senderChanges.some(row => ['block.updated', 'message.view_deleted', 'conversation.updated'].includes(row.event)));
+
+const pushPath = '/v1/devices/me/push-registration';
+const push = { platform: 'IOS', provider: 'APNS', token: randomBytes(32).toString('hex') };
+const registerPush = (token, body, status = 200, errorCode) => request(pushPath, { method: 'PUT', token, body, status, errorCode });
+const registeredPush = await registerPush(recipient.token, push);
+assert.match(registeredPush.registration_version, /^[1-9][0-9]*$/);
+assert.deepEqual(await registerPush(recipient.token, push), registeredPush);
+await registerPush(secondDevice.token, push, 409, 'STATE_CONFLICT');
+await registerPush(recipient.token, { ...push, platform: 'ANDROID' }, 400, 'REQUEST_INVALID');
+await request(pushPath, { method: 'DELETE', token: recipient.token, status: 204 });
+const reRegisteredPush = await registerPush(recipient.token, push);
+assert.equal(BigInt(reRegisteredPush.registration_version), BigInt(registeredPush.registration_version) + 1n);
+
 await request('/v1/devices/' + secondDevice.deviceId, { method: 'DELETE', token: recipient.token, status: 204 });
 await request('/v1/conversations', { token: secondDevice.token, status: 403, errorCode: 'DEVICE_REVOKED' });
 await request('/v1/devices/' + recipient.deviceId, { method: 'DELETE', token: recipient.token, status: 204 });
 await request('/v1/conversations', { token: recipient.token, status: 403, errorCode: 'DEVICE_REVOKED' });
-console.log('Passed: SMS fixture registration, device authorization and revocation, friends, direct send, idempotency, history, offline sync, multi-device read cursor, and attachment upload, version binding, download and recall' + (viaSocket ? ', including binary WebSocket replay.' : '.'));
+await request('/v1/group-invites', { token: recipient.token, status: 403, errorCode: 'DEVICE_REVOKED' });
+await registerPush(sender.token, push);
+await request(pushPath, { method: 'DELETE', token: sender.token, status: 204 });
+
+if (recoveryMailCode) {
+  const otherDevice = await approveSecondary(sender);
+  const proofFor = async (purpose, device) => {
+    const challenge = await request('/v1/auth/device-challenges', {
+      method: 'POST', status: 201, body: { purpose, device_id: device },
+    });
+    return { challenge_id: challenge.challenge_id, payload: challenge.nonce };
+  };
+  const bind = await request('/v1/auth/recovery-email/verifications', {
+    method: 'POST', status: 202, token: sender.token, body: { email: sender.username + '@example.test' },
+  });
+  assert.deepEqual(Object.keys(bind).sort(), ['expires_at', 'verification_id']);
+  await request('/v1/auth/recovery-email', {
+    method: 'PUT', status: 400, token: otherDevice.token, errorCode: 'VERIFICATION_INVALID',
+    body: { verification_id: bind.verification_id, verification_code: recoveryMailCode,
+      device_proof: await proofFor('MANAGE_RECOVERY', otherDevice.deviceId) },
+  });
+  await request('/v1/auth/recovery-email', {
+    method: 'PUT', status: 204, token: sender.token,
+    body: { verification_id: bind.verification_id, verification_code: recoveryMailCode,
+      device_proof: await proofFor('MANAGE_RECOVERY', sender.deviceId) },
+  });
+  await request('/v1/auth/recovery-email/verifications', {
+    method: 'POST', status: 409, token: sender.token, body: { email: 'another@example.test' }, errorCode: 'STATE_CONFLICT',
+  });
+  const issueCode = (deviceProof, status = 201) => request('/v1/auth/recovery-codes', {
+    method: 'POST', token: sender.token, status, body: { device_proof: deviceProof },
+  });
+  const reuse = await proofFor('MANAGE_RECOVERY', sender.deviceId);
+  const first = await issueCode(reuse);
+  await issueCode(reuse, 400);
+  const rotated = await issueCode(await proofFor('MANAGE_RECOVERY', sender.deviceId));
+  assert.ok(/^[A-Za-z0-9_-]{21}[AQgw]$/.test(rotated.recovery_code));
+  assert.ok(first.recovery_code !== rotated.recovery_code);
+
+  const startReset = username_or_phone => request('/v1/auth/password-resets', {
+    method: 'POST', status: 202, body: { username_or_phone },
+  });
+  const unknown = await startReset('nonexistent' + suffix);
+  const previous = await startReset(sender.username.toUpperCase());
+  const reset = await startReset(sender.phone);
+  assert.deepEqual(Object.keys(reset).sort(), Object.keys(unknown).sort());
+  const newPassword = randomBytes(9).toString('hex');
+  const confirmReset = (id, code, status = 204) => request('/v1/auth/password-resets/confirm', {
+    method: 'POST', status, ...(status === 400 && { errorCode: 'VERIFICATION_INVALID' }),
+    body: { verification_id: id, verification_code: code, new_password: newPassword },
+  });
+  await confirmReset(unknown.verification_id, recoveryMailCode, 400);
+  await confirmReset(previous.verification_id, recoveryMailCode, 400);
+  const wrongCode = recoveryMailCode === '999999' ? '000000' : '999999';
+  await confirmReset(reset.verification_id, wrongCode, 400);
+  await confirmReset(reset.verification_id, recoveryMailCode);
+  await confirmReset(reset.verification_id, recoveryMailCode, 400);
+  for (const token of [sender.token, otherDevice.token]) {
+    await request('/v1/conversations', { token, status: 401 });
+  }
+  const loginAs = async (password, status) => request('/v1/auth/login', {
+    method: 'POST', status,
+    body: { username_or_phone: sender.phone, password, device_name: 'existing test device',
+      device_id: sender.deviceId, device_proof: await proofFor('LOGIN', sender.deviceId) },
+  });
+  await loginAs(sender.password, 401);
+  const restored = await loginAs(newPassword, 200);
+  assert.equal(restored.device_id, sender.deviceId);
+  assert.equal(restored.device_status, 'ACTIVE');
+  const last = await startReset(sender.phone);
+  const throttled = await startReset(sender.phone);
+  await confirmReset(throttled.verification_id, recoveryMailCode, 400);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await confirmReset(last.verification_id, wrongCode, 400);
+  }
+  await confirmReset(last.verification_id, recoveryMailCode, 400);
+}
+console.log('Passed: accounts and devices, group management, social and conversation events, reports, push registration, direct messages and history, sync, and attachment upload/download/recall' +
+  (recoveryMailCode ? ', including recovery mail fixtures' : '') + (viaSocket ? ', including binary WebSocket replay.' : '.'));

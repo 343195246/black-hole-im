@@ -2,7 +2,7 @@
 
 const element = id => document.getElementById(id);
 const buttons = Array.from(document.querySelectorAll('[data-section]'));
-const titles = { conversations: '会话', contacts: '联系人', inbox: '好友申请', devices: '登录设备' };
+const titles = { conversations: '会话', groups: '群聊', contacts: '联系人', blocks: '黑名单', inbox: '好友申请', devices: '登录设备' };
 const errors = {
   AUTH_REQUIRED: '请重新登录。',
   TOKEN_EXPIRED: '会话已过期，请重新登录。',
@@ -17,6 +17,8 @@ const errors = {
   REGISTRATION_UNAVAILABLE: '此手机号或用户名无法注册。',
   RATE_LIMITED: '操作过于频繁，请稍后重试。',
   CONTACT_REQUIRED: '成为好友后可以发起聊天。',
+  RECALL_WINDOW_EXPIRED: '消息已超过撤回时限。',
+  TEMPORARILY_UNAVAILABLE: '当前联调服务未启用此能力，请检查服务配置。',
   KEY_PACKAGE_UNAVAILABLE: '对方暂无可接收消息的设备。',
   DEVICE_SET_STALE: '接收设备已变化，请重新发送。',
   RETRY_PREVIOUS_MESSAGE: '请先按原内容重试上一条待确认消息。',
@@ -32,6 +34,7 @@ const state = {
   latestRead: null, verification: null, searchQuery: '', retryDraft: null,
 };
 let sendingAllowed = false;
+let realtimeReady = false;
 const historyRequests = new Map();
 let viewer;
 let viewerVersion = 0;
@@ -165,6 +168,8 @@ function setAuth(view) {
   element('auth-title').textContent = { login: '登录', register: '手机号注册', verify: '验证登录设备' }[view];
   element('toggle-auth').textContent = view === 'register' ? '返回登录' : '使用手机号注册';
   element('logout').hidden = !state.account;
+  element('manage-recovery').hidden = true;
+  element('forgot-password').hidden = view !== 'login' || !state.mode.fixtures;
   feedback('auth-feedback');
 }
 
@@ -182,7 +187,9 @@ function showAccount(result) {
   element('verify-panel').hidden = true;
   element('workspace').hidden = false;
   element('logout').hidden = false;
+  element('manage-recovery').hidden = !state.mode.fixtures;
   void selectSection('conversations');
+  if (window.blackhole?.startRealtime) void call('startRealtime').catch(() => {});
 }
 
 function makeButton(label, perform, errorBox = 'directory-feedback') {
@@ -212,10 +219,25 @@ function contactLabel(id) {
   return contact?.display_name || contact?.username || id;
 }
 
+const hiddenMessages = new Set();
+const conversationSettings = new Map();
+
+function updateThreadSettings() {
+  const settings = { pinned: ['置顶', '取消置顶'], muted: ['免打扰', '取消免打扰'] };
+  for (const [field, labels] of Object.entries(settings)) {
+    const button = element('thread-' + field);
+    const enabled = Boolean(state.selected?.[field]);
+    button.hidden = !state.selected;
+    button.textContent = labels[Number(enabled)];
+    button.setAttribute('aria-pressed', String(enabled));
+  }
+}
+
 async function selectSection(section) {
   state.section = section;
   state.searchQuery = '';
   element('search-form').hidden = section !== 'contacts';
+  element('create-group').hidden = section !== 'groups';
   element('directory-title').textContent = titles[section];
   element('workspace').dataset.thread = 'false';
   buttons.forEach(button => {
@@ -231,9 +253,22 @@ async function refreshSection() {
   const list = element('directory-list');
   feedback('directory-feedback', '加载中…');
   try {
-    if (section === 'conversations' || section === 'contacts') {
+    if (['conversations', 'contacts', 'groups'].includes(section)) {
       const { items } = await call('list', 'contacts');
       state.contacts = new Map(items.map(item => [item.user_id, item]));
+    }
+    if (section === 'groups') {
+      const [groups, invites] = await Promise.all([call('listGroups'), call('groupInvites')]);
+      if (current !== state.view) return;
+      feedback('directory-feedback');
+      const groupList = node('section');
+      const inviteList = node('section');
+      groupList.append(node('h2', 'group-list-title', '我的群聊'));
+      inviteList.append(node('h2', 'group-list-title', '群邀请'));
+      list.replaceChildren(groupList, inviteList);
+      renderGroupPage(groupList, '群聊', groups, current, true);
+      renderGroupPage(inviteList, '群邀请', invites, current, false);
+      return;
     }
     const result = section === 'contacts' && state.searchQuery ?
       await call('search', state.searchQuery) : await call('list', section);
@@ -245,24 +280,42 @@ async function refreshSection() {
         conversations: '暂无会话。添加联系人后即可发起聊天。',
         contacts: state.searchQuery ? '没有匹配的用户。' : '暂无联系人。输入完整用户名或用户 ID 搜索。',
         inbox: '没有收到好友申请。',
+        blocks: '暂无拉黑用户。',
         devices: '没有找到登录设备。',
       };
       list.append(node('p', 'empty', empty[section]));
     }
-    for (const item of result.items ?? []) paintDirectoryItem(section, item, list);
+    const items = result.items ?? [];
+    if (section === 'conversations') items.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+    for (const item of items) paintDirectoryItem(section, item, list);
+    if (section === 'blocks') appendBlockPager(list, result.next_page_token, current);
   } catch (error) {
     if (current === state.view) feedback('directory-feedback', errors[error.message] ?? '加载未完成，请刷新后重试。', true);
   }
 }
 
+function appendBlockPager(list, token, version) {
+  if (!token) return;
+  const more = makeButton('加载更多', async () => {
+    const page = await call('list', { kind: 'blocks', pageToken: token });
+    if (version !== state.view) return;
+    more.remove();
+    for (const item of page.items ?? []) paintDirectoryItem('blocks', item, list);
+    appendBlockPager(list, page.next_page_token, version);
+  });
+  list.append(more);
+}
+
 function paintDirectoryItem(section, item, list) {
   if (section === 'conversations') {
-    const label = item.type === 'DIRECT' ? contactLabel(item.peer_user_id) : item.group_id;
-    const control = makeButton('', () => openThread(item, label));
+    conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
+    const label = item.type === 'DIRECT' ? contactLabel(item.peer_user_id) : (item.group_name || item.group_id);
+    const control = makeButton('', () => item.type === 'GROUP' ? openGroup(item.group_id) : openThread(item, label));
     control.className = 'row';
     if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
     const identity = node('div', 'row-primary');
-    identity.append(node('p', 'row-title', label), node('p', 'meta', item.pinned ? '已置顶' : '会话'));
+    const details = [item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
+    identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
     control.append(identity);
     if (item.unread_count) control.append(node('span', 'count', String(item.unread_count) + ' 条未读'));
     list.append(control);
@@ -275,7 +328,24 @@ function paintDirectoryItem(section, item, list) {
       await call('requestFriend', item.user_id);
       feedback('directory-feedback', '好友申请已发送。');
     });
-    row(list, item.display_name || item.username, item.display_name ? '@' + item.username : '', [button]);
+    const controls = [button];
+    if (known) controls.push(makeButton('移除', async () => {
+      if (!window.confirm('移除该联系人？')) return;
+      await call('removeContact', item.user_id);
+      await refreshSection();
+    }));
+    controls.push(makeButton('拉黑', async () => {
+      if (!window.confirm('拉黑该用户？')) return;
+      await call('blockContact', item.user_id);
+      await refreshSection();
+    }));
+    controls.push(makeButton('举报', async () => openReport('USER', item.user_id, item.display_name || item.username)));
+    row(list, item.display_name || item.username, item.display_name ? '@' + item.username : '', controls);
+  } else if (section === 'blocks') {
+    row(list, contactLabel(item.user_id), '', [makeButton('解除拉黑', async () => {
+      await call('unblockContact', item.user_id);
+      await refreshSection();
+    })]);
   } else if (section === 'inbox') {
     const decide = decision => async () => {
       await call('decide', { requestId: item.request_id, decision });
@@ -301,10 +371,115 @@ function paintDirectoryItem(section, item, list) {
   }
 }
 
+function renderGroupPage(list, label, page, version, conversations) {
+  const rows = conversations ? page.items.filter(item => item.type === 'GROUP') : page.items;
+  const inviteStates = { PENDING: '待处理', ACCEPTED: '已接受，等待群密钥更新', REJECTED: '已拒绝', EXPIRED: '已过期', CANCELED: '已取消' };
+  for (const item of rows) {
+    if (conversations) paintDirectoryItem('conversations', item, list);
+    else {
+      const decide = decision => async () => {
+        await call('decideGroupInvite', { inviteId: item.invite_id, decision });
+        await refreshSection();
+      };
+      row(list, item.group_name || item.group_id, inviteStates[item.state] || item.state,
+        item.state === 'PENDING' ? [makeButton('接受', decide('ACCEPT')), makeButton('拒绝', decide('REJECT'))] : []);
+    }
+  }
+  const token = page.next_page_token;
+  if (!token && !list.querySelector('.row')) list.append(node('p', 'empty', '暂无' + label + '。'));
+  if (!token) return;
+  const more = makeButton('加载更多' + label, async () => {
+    const next = conversations ? await call('listGroups', { pageToken: token }) : await call('groupInvites', token);
+    if (state.view !== version) return;
+    more.remove();
+    renderGroupPage(list, label, next, version, conversations);
+  });
+  list.append(more);
+}
+
+let currentGroup;
+let groupView = 0;
+
+async function openGroup(groupId) {
+  closeMediaViewer();
+  const dialog = element('group-dialog');
+  if (!dialog.open) dialog.showModal();
+  const version = ++groupView;
+  currentGroup = { group_id: groupId };
+  feedback('group-feedback');
+  element('group-title').textContent = '群聊';
+  element('group-description').textContent = '';
+  element('group-state').textContent = '加载群资料…';
+  const list = element('group-members');
+  list.replaceChildren();
+  element('invite-group').hidden = true;
+  element('group-report').hidden = true;
+  try {
+    const [detail, members] = await Promise.all([call('groupDetails', groupId), call('groupMembers', { groupId })]);
+    if (!dialog.open || version !== groupView) return;
+    currentGroup = detail;
+    element('group-title').textContent = detail.name || groupId;
+    element('group-description').textContent = detail.description || '';
+    const stateText = detail.crypto_state === 'READY' ? '群密钥已就绪' : '等待群密钥更新';
+    element('group-state').textContent = stateText + ' · 群消息收发尚未开放 · ' + detail.member_count + ' 位成员';
+    element('invite-group').hidden = !['OWNER', 'ADMIN'].includes(detail.role);
+    element('group-report').hidden = false;
+    element('group-friends').replaceChildren(...Array.from(state.contacts.values(),
+      contact => new Option(contact.display_name || contact.username, contact.user_id)));
+    list.append(node('h3', 'group-list-title', '群成员'));
+    if (detail.role !== 'OWNER' && detail.self_user_id) list.append(makeButton('退出群聊', async () => {
+      if (!window.confirm('确认退出此群聊？')) return;
+      await call('removeGroupMember', { groupId, userId: detail.self_user_id });
+      if (currentGroup?.group_id === groupId) dialog.close();
+      await refreshSection();
+    }, 'group-feedback'));
+    renderGroupMembers(list, detail, members, version);
+  } catch (error) {
+    if (dialog.open && version === groupView) {
+      element('group-state').textContent = '无法读取群资料。';
+      feedback('group-feedback', errors[error.message] ?? '请刷新后重试。', true);
+    }
+  }
+}
+
+function renderGroupMembers(list, group, page, version) {
+  const roles = { OWNER: '群主', ADMIN: '管理员', MEMBER: '成员' };
+  const groupId = group.group_id;
+  for (const member of page.items) {
+    const userId = member.user_id;
+    const self = userId === group.self_user_id;
+    const controls = [];
+    const actionFor = (label, command, args = {}, confirmation = '') => makeButton(label, async () => {
+      if (confirmation && !window.confirm(confirmation)) return;
+      await call(command, { groupId, userId, ...args });
+      if (currentGroup?.group_id === groupId && element('group-dialog').open) await openGroup(groupId);
+    }, 'group-feedback');
+    if (!self && group.role === 'OWNER' && member.role !== 'OWNER') {
+      const role = member.role === 'ADMIN' ? 'MEMBER' : 'ADMIN';
+      controls.push(actionFor(role === 'ADMIN' ? '设为管理员' : '取消管理员', 'setGroupRole', { role }));
+      controls.push(actionFor('转让群主', 'transferGroup', {}, '确认转让群主？'));
+    }
+    if (!self && member.role !== 'OWNER' &&
+        (group.role === 'OWNER' || (group.role === 'ADMIN' && member.role === 'MEMBER'))) {
+      controls.push(actionFor('移除成员', 'removeGroupMember', {}, '确认移除此成员？'));
+    }
+    row(list, self ? '我' : contactLabel(userId), roles[member.role] || member.role, controls);
+  }
+  if (!page.next_page_token) return;
+  const more = makeButton('加载更多成员', async () => {
+    const next = await call('groupMembers', { groupId, pageToken: page.next_page_token });
+    if (version !== groupView) return;
+    more.remove();
+    renderGroupMembers(list, group, next, version);
+  }, 'group-feedback');
+  list.append(more);
+}
+
 async function openThread(conversation, label) {
   closeMediaViewer();
   element('attachment-upload-progress').hidden = true;
-  state.selected = conversation;
+  state.selected = { ...conversationSettings.get(conversation.conversation_id), ...conversation };
+  updateThreadSettings();
   state.messages.clear();
   state.before = state.latestRead = null;
   state.retryDraft = null;
@@ -344,6 +519,7 @@ async function loadHistory(older, background) {
     const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
     if (!older && state.messages.size && result.items.length &&
         !result.items.some(item => state.messages.has(item.message_id))) {
+      if (timelineRows.length && BigInt(result.items[0].seq) < BigInt(timelineRows.at(-1).seq)) return;
       if (background && !atBottom) return;
       state.messages.clear();
       rowHeights.clear();
@@ -351,7 +527,9 @@ async function loadHistory(older, background) {
     if (older || !state.messages.size) state.before = result.next_before_seq;
     let changed = false;
     for (const item of result.items) {
+      if (hiddenMessages.has(item.message_id)) continue;
       const previous = state.messages.get(item.message_id);
+      if (previous?.content_state === 'RECALLED' && item.content_state !== 'RECALLED') continue;
       if (previous?.content_state !== item.content_state || previous?.fixture_text !== item.fixture_text ||
           previous?.fixture_attachment?.id !== item.fixture_attachment?.id || !previous) {
         state.messages.set(item.message_id, item);
@@ -981,6 +1159,27 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       if (attachment) addAttachment(item, attachment);
       else item.append(node('p', 'message-bubble', content));
       item.append(meta);
+      const actions = node('div', 'row-actions');
+      const generation = state.historyView;
+      if (item.dataset.mine === 'true' && entry.content_state !== 'RECALLED') {
+        actions.append(makeButton('撤回', async () => {
+          if (!window.confirm('撤回该消息？')) return;
+          await call('recallMessage', entry.message_id);
+          if (generation !== state.historyView) return;
+          state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_attachment: undefined });
+          paintHistory(false);
+        }, 'thread-feedback'));
+      }
+      actions.append(makeButton('为自己删除', async () => {
+        if (!window.confirm('仅从自己的消息记录中删除？')) return;
+        await call('deleteMessageView', entry.message_id);
+        if (!state.account) return;
+        hiddenMessages.add(entry.message_id);
+        if (state.messages.delete(entry.message_id)) paintHistory(false);
+      }, 'thread-feedback'));
+      actions.append(makeButton('举报', async () => openReport('MESSAGE', entry.message_id, '消息 #' + entry.seq),
+        'thread-feedback'));
+      item.append(actions);
       rowMeasurements.observe(item);
     }
     if (item !== position) timeline.insertBefore(item, position);
@@ -1014,6 +1213,97 @@ function paintHistory(followLatest) {
   if (viewer) {
     if (gallery().some(attachment => attachment.id === viewer.id)) updateViewerNavigation();
     else closeMediaViewer();
+  }
+}
+
+window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
+  if (state.account?.device_status !== 'ACTIVE') return;
+  if (typeof ready === 'boolean') realtimeReady = ready;
+  if (error) {
+    feedback('thread-feedback', errors[error] ?? '实时同步已断开。', true);
+    return;
+  }
+  if (snapshot) {
+    for (const item of snapshot) {
+      if (item.type === 'CONVERSATION') applyConversationSettings(item.data);
+    }
+    if (reset && state.selected) {
+      state.historyView++;
+      state.messages.clear();
+      state.before = state.latestRead = null;
+      resetTimeline('正在重新同步消息…');
+      void refreshHistory();
+    }
+    void refreshSection();
+  }
+  if (!events) return;
+  const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+  let changed = false;
+  let directoryChanged = false;
+  let read;
+  for (const item of events) {
+    const data = item.data;
+    if (!data) continue;
+    const selected = state.selected && data.conversation_id === state.selected.conversation_id;
+    if (item.event === 'message.receive') {
+      directoryChanged ||= state.section === 'conversations';
+      if (selected && !hiddenMessages.has(data.message_id) && state.messages.get(data.message_id)?.content_state !== 'RECALLED') {
+        state.messages.set(data.message_id, data);
+        changed = true;
+        if (!read || BigInt(data.seq) > BigInt(read)) read = data.seq;
+      }
+    } else if (item.event === 'message.view_deleted') {
+      hiddenMessages.add(data.message_id);
+      if (selected && state.messages.delete(data.message_id)) changed = true;
+      directoryChanged ||= state.section === 'conversations';
+    } else if (item.event === 'message.recall') {
+      const row = selected && state.messages.get(data.message_id);
+      if (row) {
+        state.messages.set(data.message_id, { ...row, content_state: 'RECALLED', fixture_attachment: undefined });
+        changed = true;
+      }
+    } else if (item.event === 'message.read') {
+      directoryChanged ||= state.section === 'conversations';
+      if (selected && data.reader_user_id && data.reader_user_id !== state.selected.peer_user_id &&
+          (!state.latestRead || BigInt(data.read_through_seq) > BigInt(state.latestRead))) {
+        state.latestRead = data.read_through_seq;
+      }
+    } else if (item.event === 'conversation.updated') {
+      applyConversationSettings(data.conversation ?? data);
+      directoryChanged ||= ['conversations', 'groups'].includes(state.section);
+    } else if (item.event === 'group.updated' || item.event === 'group_invite.updated') {
+      directoryChanged ||= ['conversations', 'groups'].includes(state.section);
+      if (item.event === 'group.updated' && currentGroup?.group_id === data.group_id && element('group-dialog').open) {
+        if (data.visible === false) element('group-dialog').close();
+        else void openGroup(data.group_id);
+      }
+    } else if (item.event === 'contact.updated' || item.event === 'friend_request.updated' ||
+        item.event === 'block.updated' || item.event === 'device.updated') {
+      directoryChanged = true;
+    }
+  }
+  if (changed) paintHistory(atBottom);
+  if (read && document.hasFocus() && atBottom &&
+      (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) {
+    const conversationId = state.selected.conversation_id;
+    void call('markRead', { conversationId, seq: read }).then(() => {
+      if (state.selected?.conversation_id === conversationId &&
+          (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) state.latestRead = read;
+    }).catch(() => {});
+  }
+  if (directoryChanged) void refreshSection();
+});
+
+function applyConversationSettings(data) {
+  if (!data?.conversation_id) return;
+  const settings = { ...conversationSettings.get(data.conversation_id) };
+  for (const key of ['pinned', 'muted']) {
+    if (typeof data[key] === 'boolean') settings[key] = data[key];
+  }
+  conversationSettings.set(data.conversation_id, settings);
+  if (state.selected?.conversation_id === data.conversation_id) {
+    Object.assign(state.selected, settings);
+    updateThreadSettings();
   }
 }
 
@@ -1145,14 +1435,21 @@ click('activate-device', 'auth-feedback', async () => showAccount(await call('ac
 click('check-device', 'auth-feedback', async () => showAccount(await call('verification')));
 click('logout', 'auth-feedback', async () => {
   closeMediaViewer();
+  if (element('report-dialog').open) element('report-dialog').close();
+  if (element('recovery-dialog').open) closeRecovery();
+  if (element('group-dialog').open) element('group-dialog').close();
   try {
     await call('logout');
   } finally {
     state.account = state.selected = null;
+    realtimeReady = false;
     state.view++;
     state.historyView++;
     state.contacts.clear();
     state.messages.clear();
+    hiddenMessages.clear();
+    conversationSettings.clear();
+    updateThreadSettings();
     element('directory-list').replaceChildren();
     resetTimeline('选择会话以查看消息，或从联系人发起聊天。');
     element('composer').hidden = true;
@@ -1165,7 +1462,206 @@ click('logout', 'auth-feedback', async () => {
 });
 buttons.forEach(button => button.addEventListener('click', () => { void selectSection(button.dataset.section); }));
 click('refresh-directory', 'directory-feedback', refreshSection);
+let recoveryMode;
+let recoveryView = 0;
+let recoveryVerification;
+
+function clearRecoveryInput() {
+  recoveryVerification = undefined;
+  element('recovery-email').reset();
+  element('reset-password').reset();
+  element('recovery-code-value').textContent = '';
+  element('recovery-code-result').hidden = true;
+}
+
+function openRecovery(mode) {
+  if (!state.mode.fixtures) return;
+  const dialog = element('recovery-dialog');
+  clearRecoveryInput();
+  feedback('recovery-feedback');
+  recoveryView++;
+  recoveryMode = mode;
+  element('recovery-title').textContent = mode === 'manage' ? '账号恢复' : '重置密码';
+  element('recover-account').hidden = mode !== 'manage';
+  element('reset-password').hidden = mode !== 'reset';
+  dialog.showModal();
+}
+
+for (const [control, mode, form, method, value] of [
+  ['request-recovery-email', 'manage', 'recovery-email', 'requestRecoveryEmail', fields => fields.email.trim()],
+  ['request-password-reset', 'reset', 'reset-password', 'requestPasswordReset', phoneAccount],
+]) {
+  click(control, 'recovery-feedback', async () => {
+    if (recoveryMode !== mode) return;
+    const version = recoveryView;
+    const target = value(formFields(element(form)));
+    if (!target) throw new Error('REQUEST_INVALID');
+    recoveryVerification = undefined;
+    const { verification_id } = await call(method, target);
+    if (version !== recoveryView || !element('recovery-dialog').open) return;
+    recoveryVerification = { target, id: verification_id };
+    feedback('recovery-feedback', '如符合验证条件，请输入邮件验证码。');
+  });
+}
+
+click('manage-recovery', 'auth-feedback', async () => openRecovery('manage'));
+click('forgot-password', 'auth-feedback', async () => openRecovery('reset'));
+click('issue-recovery-code', 'recovery-feedback', async () => {
+  if (recoveryMode !== 'manage' || !window.confirm('生成后，旧恢复码会失效。继续生成？')) return;
+  const version = recoveryView;
+  element('recovery-code-value').textContent = '';
+  element('recovery-code-result').hidden = true;
+  const result = await call('issueRecoveryCode');
+  if (version !== recoveryView || !element('recovery-dialog').open) return;
+  element('recovery-code-value').textContent = result.recovery_code;
+  element('recovery-code-result').hidden = false;
+});
+submit('recovery-email', 'recovery-feedback', async fields => {
+  if (recoveryMode !== 'manage' || recoveryVerification?.target !== fields.email.trim()) {
+    feedback('recovery-feedback', '请先为当前邮箱获取验证码。', true);
+    return;
+  }
+  const version = recoveryView;
+  await call('bindRecoveryEmail', { verificationId: recoveryVerification.id, code: fields.code });
+  if (version !== recoveryView || !element('recovery-dialog').open) return;
+  recoveryVerification = undefined;
+  element('recovery-email').reset();
+  feedback('recovery-feedback', '恢复邮箱已绑定。现在可生成恢复码。');
+});
+submit('reset-password', 'recovery-feedback', async fields => {
+  if (recoveryMode !== 'reset' || recoveryVerification?.target !== phoneAccount(fields)) {
+    feedback('recovery-feedback', '请先为当前手机号获取验证码。', true);
+    return;
+  }
+  if (fields.password !== fields.confirmPassword) {
+    feedback('recovery-feedback', '两次输入的密码不一致。', true);
+    return;
+  }
+  const version = recoveryView;
+  await call('confirmPasswordReset', { verificationId: recoveryVerification.id, code: fields.code, password: fields.password });
+  if (version !== recoveryView || !element('recovery-dialog').open) return;
+  closeRecovery();
+  feedback('auth-feedback', '密码已重置，请使用新密码登录。');
+});
+function closeRecovery() {
+  element('recovery-dialog').close();
+  recoveryMode = undefined;
+  recoveryView++;
+  clearRecoveryInput();
+}
+element('recovery-close').addEventListener('click', closeRecovery);
+element('recovery-dialog').addEventListener('cancel', event => {
+  event.preventDefault();
+  closeRecovery();
+});
+submit('create-group', 'directory-feedback', async fields => {
+  const account = state.account;
+  const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim() });
+  if (state.account !== account || state.section !== 'groups') return;
+  element('create-group').reset();
+  await refreshSection();
+  if (state.account === account && state.section === 'groups') await openGroup(group.group_id);
+});
+submit('invite-group', 'group-feedback', async fields => {
+  const groupId = currentGroup?.group_id;
+  const version = groupView;
+  if (!groupId) return;
+  await call('inviteGroupMember', { groupId, userId: fields.userId.trim() });
+  if (groupView !== version) return;
+  element('invite-group').reset();
+  feedback('group-feedback', '群邀请已发送。');
+});
+element('group-close').addEventListener('click', () => element('group-dialog').close());
+element('group-dialog').addEventListener('close', () => {
+  currentGroup = undefined;
+  groupView++;
+  element('invite-group').reset();
+});
+let reportTarget;
+let reportId;
+
+function openReport(targetType, targetId, label) {
+  const dialog = element('report-dialog');
+  if (dialog.open) return;
+  reportTarget = { targetType, targetId };
+  reportId = undefined;
+  const form = element('report-form');
+  form.reset();
+  form.hidden = false;
+  updateReportConsent();
+  element('report-target').textContent = label;
+  element('report-result').textContent = '';
+  element('report-result').hidden = true;
+  element('report-refresh').hidden = true;
+  feedback('report-feedback');
+  dialog.showModal();
+}
+
+function updateReportConsent() {
+  const fields = element('report-form').elements;
+  const hasEvidence = Boolean(fields.evidence.value.trim());
+  element('report-consent').hidden = !hasEvidence;
+  fields.consent.required = hasEvidence;
+  if (!hasEvidence) fields.consent.checked = false;
+}
+
+function showReportStatus(result) {
+  const labels = { PENDING: '待处理', IN_REVIEW: '处理中', RESOLVED: '已处理', REJECTED: '已驳回' };
+  const box = element('report-result');
+  box.textContent = result.report_id + ' · ' + (labels[result.status] || result.status);
+  box.hidden = false;
+  element('report-refresh').hidden = false;
+}
+
+click('group-report', 'group-feedback', async () => {
+  if (currentGroup) openReport('GROUP', currentGroup.group_id, currentGroup.name || currentGroup.group_id);
+});
+element('report-form').elements.evidence.addEventListener('input', updateReportConsent);
+submit('report-form', 'report-feedback', async fields => {
+  const target = reportTarget;
+  if (!target) return;
+  const evidence = fields.evidence.trim();
+  const consent = element('report-form').elements.consent.checked;
+  if (evidence && !consent) {
+    feedback('report-feedback', '请确认同意提供填写的证据。', true);
+    return;
+  }
+  const result = await call('report', { ...target, reason: fields.reason.trim(),
+    ...(evidence ? { evidence, consent: true } : {}) });
+  if (target !== reportTarget) return;
+  reportId = result.report_id;
+  element('report-form').reset();
+  element('report-form').hidden = true;
+  showReportStatus(result);
+});
+click('report-refresh', 'report-feedback', async () => {
+  const id = reportId;
+  if (!id) return;
+  const result = await call('reportStatus', id);
+  if (id === reportId) showReportStatus(result);
+});
+element('report-close').addEventListener('click', () => element('report-dialog').close());
+element('report-dialog').addEventListener('close', () => {
+  reportTarget = reportId = undefined;
+  element('report-form').reset();
+});
 click('history-more', 'thread-feedback', async () => refreshHistory(true));
+for (const field of ['pinned', 'muted']) {
+  click('thread-' + field, 'thread-feedback', async () => {
+    const conversation = state.selected;
+    if (!conversation) return;
+    const result = await call('conversationSettings', {
+      conversationId: conversation.conversation_id, field, value: !conversation[field],
+    });
+    if (state.selected === conversation) {
+      conversation[field] = result[field];
+      updateThreadSettings();
+    }
+    const saved = conversationSettings.get(conversation.conversation_id);
+    conversationSettings.set(conversation.conversation_id, { ...saved, [field]: result[field] });
+    if (state.section === 'conversations') await refreshSection();
+  });
+}
 click('back', 'thread-feedback', async () => {
   closeMediaViewer();
   element('workspace').dataset.thread = 'false';
@@ -1250,9 +1746,11 @@ click('save-viewer-media', 'viewer-feedback', async () => {
 void call('mode').then(mode => {
   state.mode = mode;
   element('fixture-banner').hidden = !mode.fixtures;
+  element('forgot-password').hidden = !mode.fixtures || element('login-form').hidden || element('auth').hidden;
+  element('manage-recovery').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
   element('connection').textContent = mode.connected ? '服务已连接' : '服务未连接';
   element('connection').dataset.connected = mode.connected;
 }).catch(() => { element('connection').textContent = '服务未连接'; });
 setInterval(() => {
-  if (state.account?.device_status === 'ACTIVE' && state.selected) void refreshHistory(false, true);
+  if (!realtimeReady && state.account?.device_status === 'ACTIVE' && state.selected) void refreshHistory(false, true);
 }, 4000);

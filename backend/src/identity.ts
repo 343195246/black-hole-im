@@ -1,9 +1,9 @@
 import { Injectable, Module } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, first, identifier, invalid, newId, nowSeconds,
-  required, sqlState, unauthorized, type Principal, type Queryable,
+  required, sqlState, unauthorized, unavailable, type Principal, type Queryable,
 } from './core.js';
 
 export type DeviceProof = { challenge_id: string; payload: Buffer };
@@ -14,6 +14,9 @@ const smsPattern = /^[0-9]{6}$/;
 const passwordInput = (password: string) => createHash('sha256').update(password).digest('hex');
 const validPassword = (password: string) => Buffer.byteLength(password) <= 128 && [...password].length >= 6;
 const later = (minutes: number) => new Date(Date.now() + minutes * 60000);
+type RecoveryPurpose = 'BIND_RECOVERY_EMAIL' | 'RESET_PASSWORD';
+const badVerification = () => fail(400, 'VERIFICATION_INVALID', 'The verification code is invalid or expired.');
+const recoveryEmailPattern = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*\.[A-Za-z]{2,}$/;
 
 @Injectable()
 export class Identity {
@@ -110,6 +113,139 @@ export class Identity {
     return { user_id: user, username };
   }
 
+  private fixtureMailCode() {
+    if (!this.config.recoveryMailCode) throw unavailable();
+    return this.config.recoveryMailCode;
+  }
+
+  private async issueRecoveryVerification(
+    tx: Queryable, purpose: RecoveryPurpose, id: string, expires: Date, user: string, email: string, code: string, device?: string,
+  ) {
+    const app = this.config.app;
+    const { count } = await required<{ count: number }>(tx, `
+      SELECT count(*)::integer FROM im.auth_verification_requests WHERE app_id=$1 AND user_id=$2
+      AND purpose=$3 AND created_at>now()-interval '1 hour'`, [app, user, purpose]);
+    if (count >= 3) {
+      if (purpose === 'BIND_RECOVERY_EMAIL') throw new ApiError(429, 'RATE_LIMITED', 'Retry later.', 3600);
+      return; // Public request response remains identical even when delivery is throttled.
+    }
+    await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now()
+      WHERE app_id=$1 AND user_id=$2 AND purpose=$3 AND consumed_at IS NULL`, [app, user, purpose]);
+    await tx.query(`INSERT INTO im.auth_verification_requests
+      (app_id,id,purpose,email_normalized,user_id,requester_device_id,code_digest,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [app, id, purpose, email, user, device ?? null, this.tokens.digest('fixture-mail:' + purpose + ':' + id, code), expires]);
+  }
+
+  async requestRecoveryEmail(p: Principal, value: string) {
+    const email = value.trim().toLowerCase();
+    if (Buffer.byteLength(email) > 254 || !recoveryEmailPattern.test(email) || email.split('@')[0].length > 64) throw invalid();
+    const code = this.fixtureMailCode();
+    const id = newId('verify');
+    const expires = later(10);
+    await this.db.mutate(async tx => {
+      await this.sessionPrincipal(tx, p.session_id);
+      const row = await required<{ bound: boolean }>(tx,
+        'SELECT recovery_email_verified_at IS NOT NULL AS bound FROM im.users WHERE app_id=$1 AND id=$2', [this.config.app, p.user_id]);
+      if (row.bound) throw fail(409, 'STATE_CONFLICT', 'The recovery email has already been bound.');
+      await this.issueRecoveryVerification(tx, 'BIND_RECOVERY_EMAIL', id, expires, p.user_id, email, code, p.device_id);
+    });
+    return { verification_id: id, expires_at: expires };
+  }
+
+  async requestPasswordReset(account: string) {
+    if (!phoneNumber.test(account) && !usernamePattern.test(account)) throw invalid();
+    const code = this.fixtureMailCode();
+    const id = newId('verify');
+    const expires = later(10);
+    await this.db.mutate(async tx => {
+      const row = await first<{ id: string; recovery_email_normalized: string }>(tx, `
+        SELECT id,recovery_email_normalized FROM im.users WHERE app_id=$1
+        AND (phone_e164=$2 OR username_normalized=$2) AND phone_verified_at IS NOT NULL
+        AND recovery_email_verified_at IS NOT NULL`, [this.config.app, account.toLowerCase()]);
+      if (row) await this.issueRecoveryVerification(tx, 'RESET_PASSWORD', id, expires, row.id, row.recovery_email_normalized, code);
+    });
+    return { verification_id: id, expires_at: expires };
+  }
+
+  private async checkRecoveryVerification(tx: Queryable, purpose: RecoveryPurpose, id: string, code: string, p?: Principal) {
+    const app = this.config.app;
+    const row = await first<{ user_id: string; email_normalized: string; code_digest: Buffer }>(tx, `
+      SELECT r.user_id,r.email_normalized,r.code_digest FROM im.auth_verification_requests r
+      WHERE r.app_id=$1 AND r.id=$2 AND r.purpose=$3 AND r.expires_at>now()
+        AND r.consumed_at IS NULL AND r.attempt_count<5
+        AND r.requester_device_id IS NOT DISTINCT FROM $4::text AND ($5::text IS NULL OR r.user_id=$5)
+        AND (SELECT COALESCE(sum(attempt_count),0) FROM im.auth_verification_requests recent
+          WHERE recent.app_id=r.app_id AND recent.user_id=r.user_id AND recent.purpose=r.purpose
+          AND recent.created_at>now()-interval '1 hour')<5 FOR UPDATE`, [app, id, purpose, p?.device_id ?? null, p?.user_id ?? null]);
+    if (!row) return;
+    if (timingSafeEqual(row.code_digest, this.tokens.digest('fixture-mail:' + purpose + ':' + id, code))) return row;
+    await tx.query('UPDATE im.auth_verification_requests SET attempt_count=attempt_count+1 WHERE app_id=$1 AND id=$2', [app, id]);
+  }
+
+  async bindRecoveryEmail(p: Principal, id: string, code: string, proof?: DeviceProof) {
+    if (!identifier.test(id) || !smsPattern.test(code)) throw invalid();
+    this.fixtureMailCode();
+    const app = this.config.app;
+    const accepted = await this.db.mutate(async tx => {
+      await this.sessionPrincipal(tx, p.session_id);
+      const mark = await this.checkRecoveryVerification(tx, 'BIND_RECOVERY_EMAIL', id, code, p);
+      if (!mark) return false;
+      await this.useProof(tx, 'MANAGE_RECOVERY', p.device_id, proof);
+      const result = await tx.query(`UPDATE im.users SET recovery_email_normalized=$3,recovery_email_verified_at=now()
+        WHERE app_id=$1 AND id=$2 AND recovery_email_verified_at IS NULL`, [app, p.user_id, mark.email_normalized]);
+      if (!result.rowCount) throw fail(409, 'STATE_CONFLICT', 'The recovery email has already been bound.');
+      await tx.query('UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND id=$2', [app, id]);
+      return true;
+    });
+    if (!accepted) throw badVerification();
+  }
+
+  async issueRecoveryCode(p: Principal, proof?: DeviceProof) {
+    this.fixtureMailCode();
+    const app = this.config.app;
+    const code = randomBytes(16).toString('base64url');
+    await this.db.mutate(async tx => {
+      await this.sessionPrincipal(tx, p.session_id);
+      const row = await required<{ bound: boolean }>(tx,
+        'SELECT recovery_email_verified_at IS NOT NULL AS bound FROM im.users WHERE app_id=$1 AND id=$2', [app, p.user_id]);
+      if (!row.bound) throw fail(409, 'STATE_CONFLICT', 'A verified recovery email is required.');
+      const { count } = await required<{ count: number }>(tx, `
+        SELECT count(*)::integer FROM im.account_recovery_codes WHERE app_id=$1 AND user_id=$2
+        AND issued_at>now()-interval '1 hour'`, [app, p.user_id]);
+      if (count >= 3) throw new ApiError(429, 'RATE_LIMITED', 'Retry later.', 3600);
+      await this.useProof(tx, 'MANAGE_RECOVERY', p.device_id, proof);
+      await tx.query('UPDATE im.account_recovery_codes SET retired_at=now() WHERE app_id=$1 AND user_id=$2 AND retired_at IS NULL',
+        [app, p.user_id]);
+      await tx.query('INSERT INTO im.account_recovery_codes(app_id,user_id,id,code_digest) VALUES($1,$2,$3,$4)',
+        [app, p.user_id, newId('rcode'), this.tokens.digest('recovery-code:' + p.user_id, code)]);
+    });
+    return { recovery_code: code };
+  }
+
+  async confirmPasswordReset(id: string, code: string, password: string) {
+    if (!identifier.test(id) || !smsPattern.test(code) || !validPassword(password)) throw invalid();
+    this.fixtureMailCode();
+    const app = this.config.app;
+    const accepted = await this.db.mutate(async tx => {
+      const mark = await this.checkRecoveryVerification(tx, 'RESET_PASSWORD', id, code);
+      if (!mark) return false;
+      const hash = await bcrypt.hash(passwordInput(password), 10);
+      const changed = await tx.query(`UPDATE im.users SET password_hash=$3 WHERE app_id=$1 AND id=$2
+        AND recovery_email_verified_at IS NOT NULL AND recovery_email_normalized=$4`,
+      [app, mark.user_id, hash, mark.email_normalized]);
+      if (!changed.rowCount) return false;
+      await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND user_id=$2
+        AND purpose IN ('BIND_RECOVERY_EMAIL','RESET_PASSWORD','RECOVER_ACCOUNT') AND consumed_at IS NULL`, [app, mark.user_id]);
+      await tx.query(`UPDATE im.auth_sessions s SET revoked_at=now() FROM im.user_devices d
+        WHERE s.app_id=$1 AND d.app_id=s.app_id AND d.id=s.device_id AND d.user_id=$2 AND s.revoked_at IS NULL`, [app, mark.user_id]);
+      await tx.query(`UPDATE im.device_push_registrations r SET disabled_at=now(),token_ciphertext=NULL FROM im.user_devices d
+        WHERE r.app_id=$1 AND d.app_id=r.app_id AND d.id=r.device_id AND d.user_id=$2 AND r.disabled_at IS NULL`, [app, mark.user_id]);
+      return true;
+    });
+    if (!accepted) throw badVerification();
+  }
+
   async login(phone: string, password: string, name: string, device: string, proof?: DeviceProof) {
     if (!phoneNumber.test(phone) || !validPassword(password)
       || !name.trim() || Buffer.byteLength(name) > 80 || Boolean(device) !== Boolean(proof)) throw invalid();
@@ -121,6 +257,9 @@ export class Identity {
     const id = newId('session');
     const refresh = newId('refresh');
     const { deviceId, status } = await this.db.mutate(async tx => {
+      const current = await first(tx, 'SELECT 1 FROM im.users WHERE app_id=$1 AND id=$2 AND password_hash=$3',
+        [app, user.id, user.password_hash]);
+      if (!current) throw unauthorized();
       const deviceId = device || newId('dev');
       let status = 'PENDING_VERIFICATION';
       if (!device) {
@@ -137,6 +276,8 @@ export class Identity {
       }
       await tx.query(`INSERT INTO im.auth_sessions(app_id,id,device_id,refresh_token_digest,expires_at)
         VALUES($1,$2,$3,$4,now()+interval '30 days')`, [app, id, deviceId, this.tokens.digest('refresh', refresh)]);
+      await tx.query(`UPDATE im.device_push_registrations SET disabled_at=now(),token_ciphertext=NULL
+        WHERE app_id=$1 AND device_id=$2 AND disabled_at IS NULL`, [app, deviceId]);
       return { deviceId, status };
     });
     return this.sessionResponse(id, deviceId, status, refresh);
@@ -162,12 +303,18 @@ export class Identity {
   }
 
   async logout(p: Principal) {
-    await this.db.mutate(tx => tx.query('UPDATE im.auth_sessions SET revoked_at=now() WHERE app_id=$1 AND id=$2 AND revoked_at IS NULL',
-      [this.config.app, p.session_id]));
+    const app = this.config.app;
+    await this.db.mutate(async tx => {
+      await tx.query('UPDATE im.auth_sessions SET revoked_at=now() WHERE app_id=$1 AND id=$2 AND revoked_at IS NULL',
+        [app, p.session_id]);
+      await tx.query(`UPDATE im.device_push_registrations SET disabled_at=now(),token_ciphertext=NULL
+        WHERE app_id=$1 AND device_id=$2 AND auth_session_id=$3 AND disabled_at IS NULL`,
+      [app, p.device_id, p.session_id]);
+    });
   }
 
   async challenge(purpose: string, device: string) {
-    if (!['LOGIN', 'REFRESH', 'REGISTER_DEVICE', 'APPROVE_DEVICE'].includes(purpose) || !identifier.test(device)) throw invalid();
+    if (!['LOGIN', 'REFRESH', 'REGISTER_DEVICE', 'APPROVE_DEVICE', 'MANAGE_RECOVERY'].includes(purpose) || !identifier.test(device)) throw invalid();
     const id = newId('challenge');
     const nonce = Buffer.from(newId('nonce'));
     const expires = later(2);
@@ -257,6 +404,8 @@ export class Identity {
       if (status === 'REVOKED') return;
       await tx.query("UPDATE im.user_devices SET status='REVOKED',revoked_at=now() WHERE app_id=$1 AND id=$2", [app, device]);
       await tx.query('UPDATE im.auth_sessions SET revoked_at=now() WHERE app_id=$1 AND device_id=$2 AND revoked_at IS NULL', [app, device]);
+      await tx.query(`UPDATE im.device_push_registrations SET disabled_at=now(),token_ciphertext=NULL
+        WHERE app_id=$1 AND device_id=$2 AND disabled_at IS NULL`, [app, device]);
       await this.bumpVersions(tx, p.user_id);
     });
   }

@@ -1,0 +1,145 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:black_hole_im/api/im_api.dart';
+import 'package:black_hole_im/api/realtime.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('authenticates the socket and restores a paginated snapshot after reconnect', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final sockets = <WebSocket>[];
+    final authFrames = <List<int>>[];
+    final cursors = <String>[];
+    final pages = <String?>[];
+    final received = <String>[];
+    final first = Completer<void>();
+    final second = Completer<void>();
+    var expiration = false;
+    var recovered = false;
+    server.listen((request) async {
+      if (request.uri.path == '/v1/ws') {
+        final socket = await WebSocketTransformer.upgrade(request);
+        sockets.add(socket);
+        socket.listen((value) {
+          final frame = value as List<int>;
+          if (frame.length < 2 ||
+              frame.sublist(frame.length - 2).join(',') == '90,0')
+            return;
+          authFrames.add(frame);
+          socket.add([8, 1, 82, 3, 16, 232, 7]);
+          socket.add([8, 1, 210, 1, 0]);
+        });
+        return;
+      }
+      final query = request.uri.queryParameters;
+      final response = request.response;
+      response.headers.contentType = ContentType.json;
+      Object payload;
+      if (request.uri.path == '/v1/sync/snapshot') {
+        final token = query['page_token'];
+        pages.add(token);
+        payload = {
+          'data': {
+            'items': [
+              {
+                'type': 'CONTACT',
+                'data': {'user_id': 'usr_1'},
+              },
+            ],
+            'sync_cursor': recovered ? 'fresh' : 'start',
+            'next_page_token': token == null && !recovered ? 'next' : null,
+          },
+        };
+      } else {
+        final cursor = query['cursor']!;
+        cursors.add(cursor);
+        if (expiration && !recovered && cursor == 'caught_up') {
+          recovered = true;
+          response.statusCode = 410;
+          payload = {
+            'error': {'code': 'CURSOR_EXPIRED'},
+          };
+        } else {
+          final items = cursor == 'start'
+              ? [
+                  {
+                    'event_id': 'event_1',
+                    'event': 'message.receive',
+                    'data': {'message_id': 'msg_1'},
+                  },
+                  {
+                    'event_id': 'event_1',
+                    'event': 'message.receive',
+                    'data': {'message_id': 'msg_1'},
+                  },
+                ]
+              : cursor == 'fresh'
+              ? [
+                  {
+                    'event_id': 'event_2',
+                    'event': 'message.view_deleted',
+                    'data': {'message_id': 'msg_2'},
+                  },
+                ]
+              : [];
+          payload = {
+            'data': {
+              'items': items,
+              'next_cursor': cursor == 'fresh'
+                  ? 'final'
+                  : cursor == 'start'
+                  ? 'caught_up'
+                  : cursor,
+              'has_more': false,
+            },
+          };
+        }
+      }
+      response.write(jsonEncode(payload));
+      await response.close();
+    });
+    final api = ImApi(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      allowFixture: true,
+    );
+    final realtime = RealtimeSession(
+      api,
+      const Session('sample-token', 'device', DeviceStatus.active),
+    );
+    final subscription = realtime.updates.listen((update) {
+      received.add(update.event);
+      if (update.event == 'message.receive' && !first.isCompleted)
+        first.complete();
+      if (update.event == 'message.view_deleted') second.complete();
+    });
+    try {
+      realtime.setForeground(true);
+      await first.future.timeout(const Duration(seconds: 5));
+      expect(sockets, hasLength(1));
+      expect(
+        utf8.decode(authFrames.single.sublist(authFrames.single.length - 12)),
+        'sample-token',
+      );
+      expect(received, ['snapshot', 'message.receive']);
+      expiration = true;
+      await sockets.first.close(WebSocketStatus.goingAway);
+      await second.future.timeout(const Duration(seconds: 5));
+      expect(sockets, hasLength(2));
+      expect(pages, [null, 'next', null]);
+      expect(cursors, containsAllInOrder(['start', 'caught_up', 'fresh']));
+      expect(received, [
+        'snapshot',
+        'message.receive',
+        'snapshot',
+        'message.view_deleted',
+      ]);
+    } finally {
+      realtime.close();
+      await subscription.cancel();
+      api.close();
+      await server.close(force: true);
+    }
+  });
+}

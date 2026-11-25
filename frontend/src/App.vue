@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue';
 import Icon from './Icon.vue';
+import ServiceConfiguration from './ServiceConfiguration.vue';
 import { describeError, liveApi } from './api.js';
 
 const statuses = [
@@ -19,6 +20,7 @@ let appLabels = {};
 let queueRequest;
 let detailRequest;
 let listScroll = 0;
+let reportsStarted = false;
 const session = ref(null);
 const appId = ref('');
 const rows = ref([]);
@@ -30,7 +32,12 @@ const detail = ref(null);
 const evidence = ref(null);
 const decision = ref('');
 const note = ref('');
-const screen = ref('queue');
+const screen = ref(new URLSearchParams(location.search).get('section') === 'services' ? 'services' : 'queue');
+const pageTitle = computed(() => ({ queue: '举报审核', permissions: '权限与会话', services: '服务配置' })[screen.value]);
+const modeHref = computed(() => '?' + new URLSearchParams({
+  mode: demo ? 'live' : 'demo',
+  ...(screen.value === 'services' ? { section: 'services' } : {}),
+}));
 const smallDetail = ref(false);
 const menu = ref(false);
 const connecting = ref(true);
@@ -214,15 +221,26 @@ async function signOut() {
 function show(page) {
   screen.value = page;
   menu.value = false;
+  const target = new URL(location.href);
+  if (page === 'services') target.searchParams.set('section', 'services');
+  else target.searchParams.delete('section');
+  history.replaceState(history.state, '', target);
+  if (page !== 'services') void initializeReports();
 }
 
-onMounted(async () => {
+async function initializeReports() {
+  if (reportsStarted) return;
+  reportsStarted = true;
   if (import.meta.env.DEV && demo) {
     const fixtures = await import('./demo.js');
     api = fixtures.createDemoApi();
     appLabels = fixtures.appLabels;
   }
   await connect();
+}
+
+onMounted(() => {
+  if (screen.value !== 'services') void initializeReports();
 });
 </script>
 
@@ -235,11 +253,11 @@ onMounted(async () => {
 
     <header class="topbar">
       <button class="icon-button menu-button" aria-label="导航菜单" :aria-expanded="menu" @click="menu = !menu"><Icon name="menu" /></button>
-      <span class="crumb">工作台 <Icon name="chevron" /> <strong>{{ screen === 'queue' ? '举报审核' : '权限与会话' }}</strong></span>
+      <span class="crumb">工作台 <Icon name="chevron" /> <strong>{{ pageTitle }}</strong></span>
       <div class="top-actions">
         <span v-if="demo" class="mode"><span></span>演示数据</span>
-        <a v-if="dev" class="quiet-link mode-link" :href="demo ? '?mode=live' : '?mode=demo'">{{ demo ? '查看接口模式' : '打开演示' }}<Icon name="arrow" /></a>
-        <button v-if="session && !demo" class="button" :disabled="saving" @click="signOut">退出</button>
+        <a v-if="dev" class="quiet-link mode-link" :href="modeHref">{{ demo ? '查看接口模式' : '打开演示' }}<Icon name="arrow" /></a>
+        <button v-if="screen !== 'services' && session && !demo" class="button" :disabled="saving" @click="signOut">退出</button>
       </div>
     </header>
 
@@ -248,10 +266,11 @@ onMounted(async () => {
         <span class="nav-label">审核工作</span>
         <button :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" />举报审核</button>
         <button :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" />权限与会话</button>
+        <button :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" />服务配置</button>
         <span class="nav-label tools-label">开发工具</span>
         <a href="/docs" target="_blank" rel="noopener"><Icon name="book" />接口文档<Icon class="external" name="arrow" /></a>
       </nav>
-      <div v-if="session" class="identity">
+      <div v-if="session && screen !== 'services'" class="identity">
         <span class="avatar" aria-hidden="true">{{ demo ? '审' : session.subject_id.slice(0, 1).toUpperCase() }}</span>
         <span><strong>{{ demo ? '演示审核员' : session.subject_id }}</strong><small>{{ activeApp }}</small></span>
       </div>
@@ -260,11 +279,11 @@ onMounted(async () => {
     <main class="sheet">
       <header class="page-heading">
         <div>
-          <h1>{{ screen === 'queue' ? '举报审核' : '权限与会话' }}</h1>
+          <h1>{{ pageTitle }}</h1>
           <p v-if="screen === 'queue' && session && appId">当前应用已加载 <strong>{{ counts.PENDING }}</strong> 条待处理举报。</p>
           <p v-else-if="screen === 'permissions' && session">查看运营身份和各应用的审核权限。</p>
         </div>
-        <div v-if="session && readable.length" class="page-actions">
+        <div v-if="screen !== 'services' && session && readable.length" class="page-actions">
           <label class="app-select"><span>应用空间</span><select v-model="appId" aria-label="应用空间" :disabled="saving" @change="status = 'ALL'; search = ''; loadQueue()">
             <option v-for="grant in readable" :key="grant.app_id" :value="grant.app_id">{{ appLabels[grant.app_id] || grant.app_id }}</option>
           </select></label>
@@ -272,7 +291,8 @@ onMounted(async () => {
         </div>
       </header>
 
-      <section v-if="!session" class="panel empty" aria-labelledby="connection-heading">
+      <ServiceConfiguration v-if="screen === 'services'" :demo="demo" />
+      <section v-else-if="!session" class="panel empty" aria-labelledby="connection-heading">
         <h2 id="connection-heading">运营会话</h2>
         <p v-if="connecting" role="status">正在连接审核服务…</p>
         <p v-else role="status">{{ connectionError }}</p>

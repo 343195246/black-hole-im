@@ -10,7 +10,7 @@ pwsh -File scripts/init-db.ps1
 
 脚本连接 `.env` 指定的数据库。目标库不存在时，尝试使用同一账号创建。账号没有 `CREATEDB` 权限时，由 PostgreSQL 管理员先创建空库。
 
-初始化脚本按文件名排序，在同一事务执行全部迁移，并在 `im.schema_migrations` 记录文件名与 SHA-256。使用同一组迁移重复执行会返回已初始化。若已有 `im` schema 且缺少这份记录，或数据库记录的迁移与本地文件不同，脚本会停止。该规则也适用于此前直接通过 Compose 或 `psql` 初始化的库。初始化事务失败后可重试，脚本创建的空数据库会保留。
+初始化脚本按文件名排序，并在 `im.schema_migrations` 记录文件名与 SHA-256。每次运行先核对已有迁移，再在同一事务内执行和记录追加的迁移。已执行文件的名称、顺序或摘要不一致时，脚本会停止。若已有 `im` schema 且缺少迁移记录，脚本也会停止，包括此前直接通过 Compose 或 `psql` 初始化的库。事务失败后可重试，脚本创建的空数据库会保留。
 
 ## 迁移顺序
 
@@ -21,6 +21,7 @@ pwsh -File scripts/init-db.ps1
 | [0003 同步密钥及举报](../../backend/migrations/0003_sync_keys_and_reports.sql) | 同步流和快照、Outbox、公开密钥、群更新、举报及审计 |
 | [0004 手机注册、账号恢复及附件版本](../../backend/migrations/0004_phone_recovery_and_attachment_versions.sql) | 已验证手机号、用途隔离的验证码、恢复码、身份代次和不可变对象版本 |
 | [0005 后台授权与移动通知](../../backend/migrations/0005_admin_access_and_notifications.sql) | OIDC 主体、独立会话、逐应用审核授权、令牌代次和异步投递 |
+| [0006 服务配置](../../backend/migrations/0006_service_configuration.sql) | 短信、SMTP、MinIO 的草稿、测试结果和启用版本 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

@@ -140,6 +140,26 @@ export function eventFrame(event: StreamEvent) {
         messageId: data.message_id, userId: data.user_id, deliveredAt: timestamp(data.delivered_at),
       } }, undefined, event);
     }
+    case 'contact.updated': {
+      const data = event.data as {
+        user_id: string; active: boolean; version: string;
+        profile?: { user_id: string; username: string; display_name: string; avatar_url?: string };
+      };
+      const profile = data.profile;
+      return frame({ contactUpdated: {
+        userId: data.user_id, active: data.active, version: data.version,
+        ...(profile && { profile: {
+          userId: profile.user_id, username: profile.username, displayName: profile.display_name,
+          ...(profile.avatar_url && { avatarUrl: profile.avatar_url }),
+        } }),
+      } }, undefined, event);
+    }
+    case 'block.updated': {
+      const data = event.data as { user_id: string; blocked: boolean; version: string };
+      return frame({ blockUpdated: {
+        userId: data.user_id, blocked: data.blocked, version: data.version,
+      } }, undefined, event);
+    }
     default:
       return frame({ syncRequired: { reason: 'DURABLE_EVENTS_AVAILABLE' } });
   }

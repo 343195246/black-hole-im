@@ -1,9 +1,10 @@
-const { app, BrowserWindow, dialog, ipcMain, net, protocol, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, Notification, protocol, session } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { mkdir, readFile, rename, stat, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
+const { Realtime } = require('./realtime.cjs');
 const { maxAttachmentSize, mediaType } = require('./attachments.cjs');
 const { desktopConfig } = require('./runtime-config.cjs');
 
@@ -109,11 +110,45 @@ app.whenReady().then(async () => {
     }
   } : undefined;
   const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), trace });
+  const notificationSettings = new Map();
+  function rememberConversation(data) {
+    if (data?.conversation_id) notificationSettings.set(data.conversation_id, {
+      ...notificationSettings.get(data.conversation_id), ...data,
+    });
+  }
+  const realtime = new Realtime(api, update => {
+    const contents = window?.webContents;
+    if (contents && !contents.isDestroyed()) contents.send('blackhole:realtime', update);
+    if (update.snapshot) {
+      notificationSettings.clear();
+      for (const item of update.snapshot) {
+        if (item.type === 'CONVERSATION') rememberConversation(item.data);
+      }
+    }
+    if (!update.events) return;
+    for (const event of update.events) {
+      if (event.event === 'conversation.updated') rememberConversation(event.data.conversation ?? event.data);
+    }
+    if (!window || window.isFocused() || !Notification.isSupported() || !update.liveEventIds?.length) return;
+    const events = new Set(update.liveEventIds);
+    if (update.events.some(event => {
+      if (!events.has(event.event_id) || event.event !== 'message.receive' || event.data.content_state === 'RECALLED') return false;
+      const conversation = notificationSettings.get(event.data.conversation_id);
+      return conversation?.peer_user_id === event.data.sender_user_id && conversation?.muted === false;
+    })) new Notification({ title: 'Black Hole IM', body: '你收到一条新消息。' }).show();
+  });
+  app.once('before-quit', () => realtime.stop());
   const methods = new Set([
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
     'loadInlineVideo', 'cancelInlineVideo', 'saveAttachment',
+    'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
+    'startRealtime',
+    'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember',
+    'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
+    'report', 'reportStatus',
+    'requestRecoveryEmail', 'bindRecoveryEmail', 'issueRecoveryCode', 'requestPasswordReset', 'confirmPasswordReset',
   ]);
 
   loadResources();
@@ -189,8 +224,25 @@ app.whenReady().then(async () => {
         return { ok: true, data: true };
       }
       if (command === 'logout') {
+        realtime.stop();
+        notificationSettings.clear();
         pickedAttachment = undefined;
         inlineTransfer?.controller.abort();
+      }
+      if (command === 'startRealtime') {
+        api.realtimeCredentials();
+        realtime.start();
+        return { ok: true };
+      }
+      if (command === 'conversationSettings') {
+        const data = await api.conversationSettings(args);
+        rememberConversation({ conversation_id: args.conversationId, ...data });
+        return { ok: true, data };
+      }
+      if (command === 'list' && args === 'conversations') {
+        const data = await api.list(args);
+        for (const conversation of data.items) rememberConversation(conversation);
+        return { ok: true, data };
       }
       return { ok: true, data: await api[command](args) };
     } catch (error) {

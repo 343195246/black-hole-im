@@ -1,0 +1,93 @@
+const assert = require('node:assert/strict');
+const { setTimeout: delay } = require('node:timers/promises');
+const { test } = require('node:test');
+const { Realtime, loadFrames } = require('../src/realtime.cjs');
+
+test('binary realtime authenticates, resumes through REST, deduplicates and resets stale cursors', async t => {
+  const frames = loadFrames();
+  const sockets = [];
+  class TestSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.commands = [];
+      sockets.push(this);
+    }
+    send(bytes) {
+      this.commands.push(frames.client.decode(bytes));
+    }
+    open() {
+      this.readyState = 1;
+      this.dispatchEvent(new Event('open'));
+    }
+    emit(payload) {
+      const bytes = frames.server.encode({ version: 1, ...payload }).finish();
+      this.dispatchEvent(new MessageEvent('message', { data: Uint8Array.from(bytes).buffer }));
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(new Event('close'));
+    }
+  }
+  let snapshotNumber = 0;
+  let expired = false;
+  let nextEvents = [];
+  const requests = [];
+  const updates = [];
+  const realtime = new Realtime({
+    realtimeCredentials: () => ({ url: 'ws://127.0.0.1:8080/v1/ws', token: 'local-token', device: 'dev_1' }),
+    async syncSnapshot(token) {
+      requests.push(['snapshot', token]);
+      if (!token) snapshotNumber++;
+      return {
+        items: [{ type: token ? 'CONTACT' : 'CONVERSATION' }],
+        sync_cursor: 'baseline-' + snapshotNumber,
+        next_page_token: token ? null : 'next-page',
+      };
+    },
+    async syncPage(cursor) {
+      requests.push(['sync', cursor]);
+      if (expired) {
+        expired = false;
+        throw Object.assign(new Error(), { status: 410 });
+      }
+      return { items: nextEvents.splice(0), next_cursor: cursor, has_more: false };
+    },
+  }, update => updates.push(update), { WebSocketType: TestSocket, frames });
+  t.after(() => realtime.stop());
+  async function until(predicate) {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      if (predicate()) return;
+      await delay(8);
+    }
+    assert.fail('Sync did not complete');
+  }
+  const event = id => ({ event_id: id, event: 'message.receive', data: { message_id: id } });
+
+  realtime.start();
+  assert.equal(sockets[0].url, 'ws://127.0.0.1:8080/v1/ws');
+  sockets[0].open();
+  assert.equal(sockets[0].commands[0].connectionAuth.accessToken, 'local-token');
+  sockets[0].emit({ connectionAuthenticated: { deviceId: 'dev_1', heartbeatIntervalMs: 25000 } });
+  await until(() => updates.some(update => update.ready));
+  assert.deepEqual(updates[0].snapshot, [{ type: 'CONVERSATION' }, { type: 'CONTACT' }]);
+  assert.deepEqual(requests.slice(0, 3), [
+    ['snapshot', undefined], ['snapshot', 'next-page'], ['sync', 'baseline-1'],
+  ]);
+
+  nextEvents.push(event('message-one'), event('message-one'));
+  sockets[0].emit({ eventId: 'message-one' });
+  await until(() => updates.some(update => update.events?.length));
+  assert.deepEqual(updates.find(update => update.events).liveEventIds, ['message-one']);
+  assert.deepEqual(updates.find(update => update.events).events, [event('message-one')]);
+
+  expired = true;
+  sockets[0].close();
+  await until(() => updates.some(update => update.reset));
+  await until(() => sockets.length === 2);
+  assert.ok(requests.some(([kind, cursor]) => kind === 'sync' && cursor === 'baseline-2'));
+  assert.ok(updates.some(update => update.ready === false));
+  realtime.stop();
+  assert.equal(sockets[1].readyState, 3);
+});

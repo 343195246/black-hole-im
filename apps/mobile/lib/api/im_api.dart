@@ -41,20 +41,27 @@ enum DeviceStatus {
 }
 
 class Session {
-  const Session(this.accessToken, this.deviceId, this.status);
+  const Session(
+    this.accessToken,
+    this.deviceId,
+    this.status, {
+    this.refreshToken,
+  });
 
   factory Session.fromJson(JsonObject value) => Session(
     stringField(value, 'access_token'),
     stringField(value, 'device_id'),
     DeviceStatus.fromJson(value['device_status']),
+    refreshToken: value['refresh_token'] as String?,
   );
 
   final String accessToken;
   final String deviceId;
   final DeviceStatus status;
+  final String? refreshToken;
 
   Session withStatus(DeviceStatus status) =>
-      Session(accessToken, deviceId, status);
+      Session(accessToken, deviceId, status, refreshToken: refreshToken);
 }
 
 class ImApiError implements Exception {
@@ -78,6 +85,7 @@ class ImApiError implements Exception {
     'ATTACHMENT_NOT_READY' => '附件校验失败或已不可用。',
     'RESOURCE_NOT_FOUND' => '附件或资源已不可用。',
     'STATE_CONFLICT' => '当前记录状态已变更，请刷新后重试。',
+    'RECALL_WINDOW_EXPIRED' => '已超过消息撤回时限。',
     'FIXTURE_REQUIRED' => '此操作需要服务端开启联调模式。',
     'NETWORK' => '无法连接服务，请检查网络后重试。',
     'CONFIGURATION' => '请配置 HTTPS 服务地址或本地调试地址。',
@@ -88,8 +96,12 @@ class ImApiError implements Exception {
 
 class ImApi {
   static final _phoneNumber = RegExp(r'^\+[1-9][0-9]{1,14}$');
-  ImApi({required this.baseUri, required this.allowFixture, HttpClient? client})
-    : _client = client ?? HttpClient() {
+  ImApi({
+    required this.baseUri,
+    required this.allowFixture,
+    this.enableRealtime = false,
+    HttpClient? client,
+  }) : _client = client ?? HttpClient() {
     if (baseUri.host.isEmpty ||
         baseUri.userInfo.isNotEmpty ||
         baseUri.hasQuery ||
@@ -108,8 +120,12 @@ class ImApi {
   static const _timeout = Duration(seconds: 12);
   final Uri baseUri;
   final bool allowFixture;
+  final bool enableRealtime;
   final HttpClient _client;
   final _fixtureDevices = <String, String>{};
+  Session? _rotatedSession;
+  String? _refreshFamily;
+  final _refreshing = <String, Future<void>>{};
 
   void close() => _client.close(force: true);
 
@@ -119,17 +135,16 @@ class ImApi {
     Map<String, String>? query,
     JsonObject? body,
     Session? session,
+    bool retry = true,
   }) async {
     try {
       final uri = baseUri.replace(path: path, queryParameters: query);
       final request = await _client.openUrl(method, uri).timeout(_timeout);
+      final bearer = session == null ? null : realtimeToken(session);
       request.followRedirects = false;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      if (session != null) {
-        request.headers.set(
-          HttpHeaders.authorizationHeader,
-          'Bearer ${session.accessToken}',
-        );
+      if (bearer != null) {
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearer');
       }
       if (body != null) {
         request.headers.contentType = ContentType.json;
@@ -153,6 +168,24 @@ class ImApi {
       }
       if (response.statusCode < 200 || response.statusCode > 299) {
         final error = decoded['error'];
+        if (retry &&
+            allowFixture &&
+            session != null &&
+            response.statusCode == HttpStatus.unauthorized &&
+            error is JsonObject &&
+            error['code'] == 'TOKEN_EXPIRED' &&
+            _effectiveSession(session).refreshToken != null) {
+          if (bearer == realtimeToken(session))
+            await _refreshFixtureSession(session);
+          return await _request(
+            method,
+            path,
+            body: body,
+            query: query,
+            session: session,
+            retry: false,
+          );
+        }
         throw ImApiError(
           error is JsonObject && error['code'] is String
               ? error['code'] as String
@@ -175,6 +208,36 @@ class ImApi {
     } on FormatException {
       throw const ImApiError('INVALID_RESPONSE');
     }
+  }
+
+  Session _effectiveSession(Session session) =>
+      _refreshFamily == session.accessToken
+      ? _rotatedSession ?? session
+      : session;
+
+  String realtimeToken(Session session) =>
+      _effectiveSession(session).accessToken;
+
+  Future<void> _refreshFixtureSession(Session original) {
+    if (_refreshFamily != original.accessToken) {
+      _refreshFamily = original.accessToken;
+      _rotatedSession = null;
+    }
+    final family = original.accessToken;
+    return _refreshing[family] ??= (() async {
+      final current = _effectiveSession(original);
+      final proof = await _fixtureProof('REFRESH', current.deviceId);
+      final data = await _request(
+        'POST',
+        '/v1/auth/refresh',
+        body: {'refresh_token': current.refreshToken, 'device_proof': proof},
+      );
+      final refreshed = Session.fromJson(data);
+      if (refreshed.deviceId != original.deviceId) {
+        throw const ImApiError('INVALID_RESPONSE');
+      }
+      if (_refreshFamily == original.accessToken) _rotatedSession = refreshed;
+    })().whenComplete(() => _refreshing.remove(family));
   }
 
   Future<({String id, int resendAfter})> requestSms(String phone) async {
@@ -234,8 +297,16 @@ class ImApi {
     }
   }
 
-  Future<void> logout(Session session) =>
-      _request('POST', '/v1/auth/logout', session: session);
+  Future<void> logout(Session session) async {
+    try {
+      await _request('POST', '/v1/auth/logout', session: session);
+    } finally {
+      if (_refreshFamily == session.accessToken) {
+        _refreshFamily = null;
+        _rotatedSession = null;
+      }
+    }
+  }
 
   String _devicePath(Session session) =>
       '/v1/devices/${session.deviceId}/verification';
@@ -249,6 +320,83 @@ class ImApi {
     if (health['fixture_mode'] != true)
       throw const ImApiError('FIXTURE_REQUIRED');
     return health;
+  }
+
+  Future<String> requestRecoveryEmail(Session session, String email) async {
+    await requireFixtureServer();
+    return stringField(
+      await _request(
+        'POST',
+        '/v1/auth/recovery-email/verifications',
+        session: session,
+        body: {'email': email},
+      ),
+      'verification_id',
+    );
+  }
+
+  Future<void> bindRecoveryEmail(
+    Session session,
+    String id,
+    String code,
+  ) async {
+    await requireFixtureServer();
+    final proof = await _fixtureProof('MANAGE_RECOVERY', session.deviceId);
+    await _request(
+      'PUT',
+      '/v1/auth/recovery-email',
+      session: session,
+      body: {
+        'verification_id': id,
+        'verification_code': code,
+        'device_proof': proof,
+      },
+    );
+  }
+
+  Future<String> issueRecoveryCode(Session session) async {
+    await requireFixtureServer();
+    final proof = await _fixtureProof('MANAGE_RECOVERY', session.deviceId);
+    return stringField(
+      await _request(
+        'POST',
+        '/v1/auth/recovery-codes',
+        session: session,
+        body: {'device_proof': proof},
+      ),
+      'recovery_code',
+    );
+  }
+
+  Future<String> requestPasswordReset(String phone) async {
+    if (!_phoneNumber.hasMatch(phone))
+      throw const ImApiError('REQUEST_INVALID');
+    await requireFixtureServer();
+    return stringField(
+      await _request(
+        'POST',
+        '/v1/auth/password-resets',
+        body: {'username_or_phone': phone},
+      ),
+      'verification_id',
+    );
+  }
+
+  Future<void> confirmPasswordReset(
+    String id,
+    String code,
+    String password,
+  ) async {
+    await requireFixtureServer();
+    await _request(
+      'POST',
+      '/v1/auth/password-resets/confirm',
+      body: {
+        'verification_id': id,
+        'verification_code': code,
+        'new_password': password,
+      },
+    );
   }
 
   Future<JsonObject> activateFixtureDevice(Session session) async {
@@ -312,6 +460,158 @@ class ImApi {
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
 
+  Future<void> removeContact(Session session, String user) => _request(
+    'DELETE',
+    '/v1/contacts/${Uri.encodeComponent(user)}',
+    session: session,
+  );
+
+  Future<JsonObject> blocks(Session session, {String? page}) =>
+      _request('GET', '/v1/blocks', session: session, query: _page(page));
+
+  Future<void> setBlocked(Session session, String user, bool blocked) =>
+      _request(
+        blocked ? 'PUT' : 'DELETE',
+        '/v1/blocks/${Uri.encodeComponent(user)}',
+        session: session,
+      );
+
+  Future<JsonObject> updateConversationSettings(
+    Session session,
+    String conversation, {
+    bool? pinned,
+    bool? muted,
+  }) => _request(
+    'PATCH',
+    '/v1/conversations/${Uri.encodeComponent(conversation)}/settings',
+    session: session,
+    body: {
+      if (pinned != null) 'pinned': pinned,
+      if (muted != null) 'muted': muted,
+    },
+  );
+
+  String _groupPath(String group) => '/v1/groups/${Uri.encodeComponent(group)}';
+
+  Future<JsonObject> createGroup(
+    Session session,
+    String name,
+    String description,
+  ) => _request(
+    'POST',
+    '/v1/groups',
+    session: session,
+    body: {'name': name, 'description': description},
+  );
+
+  Future<JsonObject> groupDetail(Session session, String group) =>
+      _request('GET', _groupPath(group), session: session);
+
+  Future<JsonObject> report(
+    Session session,
+    String targetType,
+    String targetId,
+    String reason, {
+    String? consentedEvidence,
+  }) => _request(
+    'POST',
+    '/v1/reports',
+    session: session,
+    body: {
+      'target_type': targetType,
+      'target_id': targetId,
+      'reason': reason,
+      if (consentedEvidence != null) ...{
+        'evidence_text': consentedEvidence,
+        'consent': true,
+      },
+    },
+  );
+
+  Future<JsonObject> reportStatus(Session session, String id) => _request(
+    'GET',
+    '/v1/reports/${Uri.encodeComponent(id)}',
+    session: session,
+  );
+
+  Future<JsonObject> groupMembers(Session session, String group) => _request(
+    'GET',
+    '${_groupPath(group)}/members',
+    session: session,
+    query: {'limit': '200'},
+  );
+
+  Future<JsonObject> inviteGroupMember(
+    Session session,
+    String group,
+    String user,
+  ) => _request(
+    'POST',
+    '${_groupPath(group)}/members',
+    session: session,
+    body: {'user_id': user},
+  );
+
+  Future<JsonObject> groupInvites(Session session, {String? page}) => _request(
+    'GET',
+    '/v1/group-invites',
+    session: session,
+    query: _page(page),
+  );
+
+  Future<JsonObject> decideGroupInvite(
+    Session session,
+    String invite,
+    bool accept,
+  ) => _request(
+    'POST',
+    '/v1/group-invites/${Uri.encodeComponent(invite)}/decision',
+    session: session,
+    body: {'decision': accept ? 'ACCEPT' : 'REJECT'},
+  );
+
+  Future<void> removeGroupMember(Session session, String group, String user) =>
+      _request(
+        'DELETE',
+        '${_groupPath(group)}/members/${Uri.encodeComponent(user)}',
+        session: session,
+      );
+
+  Future<JsonObject> setGroupMemberRole(
+    Session session,
+    String group,
+    String user,
+    String role,
+  ) => _request(
+    'PUT',
+    '${_groupPath(group)}/members/${Uri.encodeComponent(user)}/role',
+    session: session,
+    body: {'role': role},
+  );
+
+  Future<JsonObject> transferGroup(
+    Session session,
+    String group,
+    String user,
+  ) => _request(
+    'POST',
+    '${_groupPath(group)}/transfer',
+    session: session,
+    body: {'new_owner_user_id': user},
+  );
+
+  Future<JsonObject> recallMessage(Session session, String message) => _request(
+    'POST',
+    '/v1/messages/${Uri.encodeComponent(message)}/recall',
+    session: session,
+  );
+
+  Future<void> deleteMessageView(Session session, String message) => _request(
+    'DELETE',
+    '/v1/messages/${Uri.encodeComponent(message)}/view',
+    session: session,
+  );
+
   Future<JsonObject> searchUser(Session session, String account) => _request(
     'GET',
     '/v1/users/search',
@@ -361,6 +661,58 @@ class ImApi {
     session: session,
     query: {'limit': '50', if (before != null) 'before_seq': before},
   );
+
+  Future<JsonObject> syncEvents(Session session, String cursor) => _request(
+    'GET',
+    '/v1/sync',
+    session: session,
+    query: {'cursor': cursor, 'limit': '100'},
+  );
+
+  Future<JsonObject> syncSnapshot(Session session, {String? page}) => _request(
+    'GET',
+    '/v1/sync/snapshot',
+    session: session,
+    query: {'limit': '100', ..._page(page)},
+  );
+
+  Future<WebSocket> connectRealtime() async {
+    final random = Random.secure();
+    final key = base64Encode(List.generate(16, (_) => random.nextInt(256)));
+    final request = await _client.getUrl(baseUri.replace(path: '/v1/ws'));
+    request.followRedirects = false;
+    request.headers
+      ..set(HttpHeaders.connectionHeader, 'Upgrade')
+      ..set(HttpHeaders.upgradeHeader, 'websocket')
+      ..set('Sec-WebSocket-Version', '13')
+      ..set('Sec-WebSocket-Key', key);
+    final response = await request.close().timeout(
+      _timeout,
+      onTimeout: () {
+        request.abort();
+        throw TimeoutException('WebSocket handshake timed out');
+      },
+    );
+    final expectedAccept = base64Encode(
+      sha1
+          .convert(ascii.encode('${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11'))
+          .bytes,
+    );
+    if (response.statusCode != HttpStatus.switchingProtocols ||
+        response.headers.value(HttpHeaders.upgradeHeader)?.toLowerCase() !=
+            'websocket' ||
+        response.headers.value('Sec-WebSocket-Accept') != expectedAccept) {
+      await response.drain<void>().timeout(_timeout);
+      throw const ImApiError('NETWORK');
+    }
+    final socket = await response.detachSocket();
+    return WebSocket.fromUpgradedSocket(
+      socket,
+      serverSide: false,
+      compression: CompressionOptions.compressionOff,
+      maxPayloadLength: 262144,
+    );
+  }
 
   Future<void> markRead(Session session, String conversation, String seq) =>
       _request(

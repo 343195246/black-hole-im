@@ -16,7 +16,11 @@ import {
 import { Identity, IdentityModule } from './identity.js';
 import { boolean, bytes, fields, integer, optional, requestBody, string } from './input.js';
 import { Media, MediaModule } from './media.js';
+import { Groups, GroupsModule } from './groups.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
+import { PushModule, PushRegistration } from './push.js';
+import { Reports, ReportsModule } from './reports.js';
+import { ServiceConfigAdmin, ServiceConfigModule, serviceKind } from './service-config.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
 
@@ -108,6 +112,11 @@ const refreshInput = fields({ refresh_token: string, device_proof: proof });
 const challengeInput = fields({ purpose: string, device_id: string });
 const submitInput = fields({ public_identity: bytes, device_proof: proof });
 const approveInput = fields({ verification_id: string, approval_proof: proof });
+const recoveryEmailInput = fields({ email: string });
+const recoveryBindingInput = fields({ verification_id: string, verification_code: string, device_proof: proof });
+const recoveryCodeInput = fields({ device_proof: proof });
+const passwordResetInput = fields({ username_or_phone: string });
+const confirmResetInput = fields({ verification_id: string, verification_code: string, new_password: string });
 
 @Controller('v1/auth')
 class AuthController {
@@ -141,6 +150,67 @@ class AuthController {
   @Post('logout') @HttpCode(204) @Access('pending')
   logout(@User() p: Principal) {
     return this.identity.logout(p);
+  }
+
+  @Post('recovery-email/verifications') @HttpCode(202) @Access('active')
+  recoveryEmail(@User() p: Principal, @JsonBody(recoveryEmailInput) req: ReturnType<typeof recoveryEmailInput>) {
+    return this.identity.requestRecoveryEmail(p, req.email);
+  }
+
+  @Put('recovery-email') @HttpCode(204) @Access('active')
+  bindRecoveryEmail(@User() p: Principal, @JsonBody(recoveryBindingInput) req: ReturnType<typeof recoveryBindingInput>) {
+    return this.identity.bindRecoveryEmail(p, req.verification_id, req.verification_code, req.device_proof);
+  }
+
+  @Post('recovery-codes') @Access('active')
+  recoveryCode(@User() p: Principal, @JsonBody(recoveryCodeInput) req: ReturnType<typeof recoveryCodeInput>) {
+    return this.identity.issueRecoveryCode(p, req.device_proof);
+  }
+
+  @Post('password-resets') @HttpCode(202)
+  passwordReset(@JsonBody(passwordResetInput) req: ReturnType<typeof passwordResetInput>) {
+    return this.identity.requestPasswordReset(req.username_or_phone);
+  }
+
+  @Post('password-resets/confirm') @HttpCode(204)
+  confirmPasswordReset(@JsonBody(confirmResetInput) req: ReturnType<typeof confirmResetInput>) {
+    return this.identity.confirmPasswordReset(req.verification_id, req.verification_code, req.new_password);
+  }
+}
+
+const pushInput = fields({ platform: string, provider: string, token: string });
+
+const reportInput = fields({ target_type: string, target_id: string, reason: string, evidence_text: optional(string), consent: optional(boolean) });
+
+@Controller('v1/reports')
+@Access('active')
+class ReportsController {
+  constructor(private readonly reports: Reports) {}
+
+  @Post()
+  create(@User() p: Principal, @JsonBody(reportInput) req: ReturnType<typeof reportInput>) {
+    return this.reports.create(p, req);
+  }
+
+  @Get(':id')
+  status(@User() p: Principal, @Param('id') id: string) {
+    return this.reports.status(p, id);
+  }
+}
+
+@Controller('v1/devices/me/push-registration')
+@Access('active')
+class PushRegistrationController {
+  constructor(private readonly push: PushRegistration) {}
+
+  @Put()
+  register(@User() p: Principal, @JsonBody(pushInput) req: ReturnType<typeof pushInput>) {
+    return this.push.register(p, req);
+  }
+
+  @Delete() @HttpCode(204)
+  remove(@User() p: Principal) {
+    return this.push.remove(p);
   }
 }
 
@@ -240,6 +310,67 @@ class SocialController {
   @Delete('blocks/:user_id') @HttpCode(204)
   unblock(@User() p: Principal, @Param('user_id') user: string) {
     return this.social.unblock(p, user);
+  }
+}
+
+const groupInput = fields({ name: string, description: string });
+const memberInput = fields({ user_id: string });
+const roleInput = fields({ role: string });
+const transferInput = fields({ new_owner_user_id: string });
+
+@Controller('v1')
+@Access('active')
+class GroupsController {
+  constructor(private readonly groups: Groups, private readonly tokens: Tokens) {}
+
+  @Post('groups')
+  create(@User() p: Principal, @JsonBody(groupInput) req: ReturnType<typeof groupInput>) {
+    return this.groups.create(p, req.name, req.description);
+  }
+
+  @Get('groups/:id')
+  group(@User() p: Principal, @Param('id') id: string) {
+    return this.groups.detail(p, id);
+  }
+
+  @Get('groups/:id/members')
+  async members(@User() p: Principal, @Param('id') id: string, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    return this.tokens.list(query, path, p, await this.groups.members(p, id, after, limit + 1), limit, 'user_id');
+  }
+
+  @Post('groups/:id/members')
+  async invite(@User() p: Principal, @Param('id') id: string, @JsonBody(memberInput) req: ReturnType<typeof memberInput>,
+    @Res({ passthrough: true }) res: Response) {
+    const { created, value } = await this.groups.invite(p, id, req.user_id);
+    res.status(created ? 201 : 200);
+    return value;
+  }
+
+  @Get('group-invites')
+  async invites(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    return this.tokens.list(query, path, p, await this.groups.invites(p, query.get('state') ?? '', after, limit + 1), limit, 'invite_id');
+  }
+
+  @Post('group-invites/:id/decision') @HttpCode(200)
+  decide(@User() p: Principal, @Param('id') id: string, @JsonBody(decisionInput) req: ReturnType<typeof decisionInput>) {
+    return this.groups.decide(p, id, req.decision);
+  }
+
+  @Delete('groups/:id/members/:user_id') @HttpCode(204)
+  remove(@User() p: Principal, @Param('id') id: string, @Param('user_id') user: string) {
+    return this.groups.remove(p, id, user);
+  }
+
+  @Put('groups/:id/members/:user_id/role')
+  role(@User() p: Principal, @Param('id') id: string, @Param('user_id') user: string, @JsonBody(roleInput) req: ReturnType<typeof roleInput>) {
+    return this.groups.role(p, id, user, req.role);
+  }
+
+  @Post('groups/:id/transfer') @HttpCode(200)
+  transfer(@User() p: Principal, @Param('id') id: string, @JsonBody(transferInput) req: ReturnType<typeof transferInput>) {
+    return this.groups.transfer(p, id, req.new_owner_user_id);
   }
 }
 
@@ -412,6 +543,45 @@ class MediaController {
   }
 }
 
+const configLoginInput = fields({ username: string, password: string });
+const configSaveInput = fields({ revision: integer, settings: value => value, credential: string });
+const configTestInput = fields({ revision: integer, recipient: string });
+const configEnableInput = fields({ revision: integer });
+
+@Controller('v1/admin/service-configuration')
+class ServiceConfigController {
+  constructor(private readonly service: ServiceConfigAdmin) {}
+
+  @Get('session')
+  session(@Req() req: Request) { return this.service.session(req); }
+
+  @Post('session') @HttpCode(200)
+  login(@Req() req: Request, @Res({ passthrough: true }) res: Response, @JsonBody(configLoginInput) body: ReturnType<typeof configLoginInput>) {
+    return this.service.login(req, res, body.username, body.password);
+  }
+
+  @Delete('session') @HttpCode(204)
+  logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) { this.service.logout(req, res); }
+
+  @Get()
+  list(@Req() req: Request) { return this.service.list(req); }
+
+  @Put(':kind')
+  save(@Req() req: Request, @Param('kind') kind: string, @JsonBody(configSaveInput) body: ReturnType<typeof configSaveInput>) {
+    return this.service.save(req, serviceKind(kind), body.revision, body.settings, body.credential);
+  }
+
+  @Post(':kind/test') @HttpCode(200)
+  test(@Req() req: Request, @Param('kind') kind: string, @JsonBody(configTestInput) body: ReturnType<typeof configTestInput>) {
+    return this.service.test(req, serviceKind(kind), body.revision, body.recipient);
+  }
+
+  @Post(':kind/enable') @HttpCode(200)
+  enable(@Req() req: Request, @Param('kind') kind: string, @JsonBody(configEnableInput) body: ReturnType<typeof configEnableInput>) {
+    return this.service.enable(req, serviceKind(kind), body.revision);
+  }
+}
+
 @Controller()
 class StatusController {
   constructor(private readonly config: FixtureConfig, private readonly db: Database) {}
@@ -442,8 +612,8 @@ class StatusController {
 }
 
 @Module({
-  imports: [IdentityModule, SocialModule, MessagesModule, SyncModule, MediaModule],
-  controllers: [AuthController, DeviceController, SocialController, MessagesController, SyncController, DocsController, MediaController, StatusController],
+  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule],
+  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, StatusController],
   providers: [
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },
