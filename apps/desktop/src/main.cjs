@@ -1,18 +1,21 @@
-const { app, BrowserWindow, ipcMain, net, protocol, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, session } = require('electron');
 const { randomUUID } = require('node:crypto');
-const { mkdir, readFile, rename, writeFile } = require('node:fs/promises');
+const { mkdir, readFile, rename, stat, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
+const { maxAttachmentSize, mediaType } = require('./attachments.cjs');
 const { desktopConfig } = require('./runtime-config.cjs');
 
 const page = 'blackhole://desktop/index.html';
 const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'blackhole', privileges: { standard: true, secure: true } },
+  { scheme: 'blackhole', privileges: { standard: true, secure: true, stream: true } },
 ]);
 
 let window;
+let pickedAttachment;
+let inlineTransfer;
 
 function localDevices() {
   const directory = join(app.getPath('userData'), 'fixture-devices');
@@ -44,9 +47,15 @@ function loadResources() {
   ]);
   protocol.handle('blackhole', request => {
     const url = new URL(request.url);
-    if (request.method !== 'GET' || url.host !== 'desktop' || url.search || url.hash || !assets.has(url.pathname)) {
+    if (request.method !== 'GET' || url.host !== 'desktop' || url.search || url.hash) {
       return new Response(null, { status: 404 });
     }
+    if (pickedAttachment?.videoPath === url.pathname) {
+      const range = request.headers.get('range');
+      return net.fetch(pathToFileURL(pickedAttachment.filename).href,
+        range ? { headers: { range } } : undefined);
+    }
+    if (!assets.has(url.pathname)) return new Response(null, { status: 404 });
     return net.fetch(pathToFileURL(assets.get(url.pathname)).href);
   });
 }
@@ -59,6 +68,7 @@ function createWindow() {
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
       devTools,
+      autoplayPolicy: 'no-user-gesture-required',
       sandbox: true, contextIsolation: true, nodeIntegration: false,
     },
   });
@@ -72,7 +82,10 @@ function createWindow() {
       window.webContents.openDevTools({ mode: 'bottom' });
     });
   }
-  window.on('closed', () => { window = undefined; });
+  window.on('closed', () => {
+    pickedAttachment = window = undefined;
+    inlineTransfer?.controller.abort();
+  });
   void window.loadURL(page);
 }
 
@@ -99,6 +112,8 @@ app.whenReady().then(async () => {
   const methods = new Set([
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
+    'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
+    'loadInlineVideo', 'cancelInlineVideo', 'saveAttachment',
   ]);
 
   loadResources();
@@ -110,6 +125,73 @@ app.whenReady().then(async () => {
       return { ok: false, error: 'FORBIDDEN' };
     }
     try {
+      const progress = (direction, id = args) => detail => {
+        if (event.sender.isDestroyed()) return;
+        try {
+          event.sender.send('blackhole:attachment-progress', { ...detail, direction, id });
+        } catch {
+          // Closing the window should not interrupt an in-flight transfer.
+        }
+      };
+      if (command === 'pickAttachment') {
+        if (!fixtures) throw new DesktopError('FIXTURE_SERVER_REQUIRED');
+        if (api.pendingAttachment(args)) return { ok: true, data: { pending: true } };
+        if (api.pending(args)) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
+        pickedAttachment = undefined;
+        const picked = await dialog.showOpenDialog(window, { properties: ['openFile'], title: '选择媒体或文件' });
+        if (picked.canceled) return { ok: true, data: null };
+        const filename = picked.filePaths[0];
+        if ((await stat(filename)).size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+        const token = randomUUID();
+        const videoPath = mediaType(filename)?.startsWith('video/') ? '/picked-video/' + token : undefined;
+        pickedAttachment = { conversationId: args, token, filename, videoPath };
+        return { ok: true, data: { token, ...(videoPath ? { videoUrl: 'blackhole://desktop' + videoPath } : {}) } };
+      }
+      if (command === 'sendAttachment') {
+        const { conversationId, token, poster } = args ?? {};
+        const emit = progress('upload', conversationId);
+        if (api.pendingAttachment(conversationId)) {
+          return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit) };
+        }
+        const picked = pickedAttachment;
+        if (!picked || picked.conversationId !== conversationId || picked.token !== token) {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        pickedAttachment = undefined;
+        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster) };
+      }
+      if (command === 'previewAttachment') {
+        return { ok: true, data: await api.previewAttachment(args, progress('preview')) };
+      }
+      if (command === 'thumbnailAttachment') {
+        return { ok: true, data: await api.previewAttachment(args, undefined, true) };
+      }
+      if (command === 'loadInlineVideo') {
+        const { id, requestId } = args ?? {};
+        if (!Number.isSafeInteger(requestId)) throw new DesktopError('REQUEST_INVALID');
+        inlineTransfer?.controller.abort();
+        const transfer = { requestId, controller: new AbortController() };
+        inlineTransfer = transfer;
+        try {
+          return { ok: true, data: await api.previewAttachment(id, undefined, true, transfer.controller.signal) };
+        } finally {
+          if (inlineTransfer === transfer) inlineTransfer = undefined;
+        }
+      }
+      if (command === 'cancelInlineVideo') {
+        if (inlineTransfer?.requestId === args) inlineTransfer.controller.abort();
+        return { ok: true };
+      }
+      if (command === 'saveAttachment') {
+        const picked = await dialog.showSaveDialog(window, { defaultPath: api.attachmentName(args) });
+        if (picked.canceled) return { ok: true, data: false };
+        await api.saveAttachment(args, picked.filePath, progress('download'));
+        return { ok: true, data: true };
+      }
+      if (command === 'logout') {
+        pickedAttachment = undefined;
+        inlineTransfer?.controller.abort();
+      }
       return { ok: true, data: await api[command](args) };
     } catch (error) {
       if (!(error instanceof DesktopError)) return { ok: false, error: 'REQUEST_FAILED' };

@@ -1,0 +1,45 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { marker, pack, unpack, parseAttachment, canPreview, canLoadInline } = require('../src/attachments.cjs');
+
+test('attachment metadata is bound to a message and object bytes authenticate', () => {
+  const plain = Buffer.from('fixture');
+  const packed = pack(plain, 'picture.png');
+  const descriptor = marker + JSON.stringify({ ...packed.metadata, id: 'att_fixture' });
+  assert.equal(parseAttachment(descriptor, ['other']), null);
+  const attachment = parseAttachment(descriptor, ['att_fixture']);
+  assert.equal(attachment.type, 'image/png');
+  assert.deepEqual(unpack(packed.bytes, attachment), plain);
+  packed.bytes[0] ^= 1;
+  assert.throws(() => unpack(packed.bytes, attachment));
+});
+
+test('existing video attachments are playable by extension and only raster images are offered as images', () => {
+  const describe = (name, type, size) => parseAttachment(marker + JSON.stringify({
+    id: 'att_fixture', name, type, size,
+    key: Buffer.alloc(32).toString('base64'), nonce: Buffer.alloc(12).toString('base64'),
+  }), ['att_fixture']);
+  const clip = describe('clip.MP4', null, 25_000_000);
+  assert.equal(clip.type, 'video/mp4');
+  assert.equal(canPreview(clip.type, clip.size), true);
+  assert.equal(canLoadInline(clip.type, clip.size), true);
+  assert.equal(canLoadInline(clip.type, 100_000_001), false);
+  const file = describe('report.svg', 'image/png', 20);
+  assert.equal(file.type, null);
+  assert.equal(canPreview(file.type, file.size), false);
+  assert.equal(canPreview('image/png', 8_000_001), false);
+  assert.equal(canLoadInline('image/png', 512_000), true);
+  assert.equal(canLoadInline('image/png', 512_001), false);
+});
+
+test('the optional first frame is bounded and only accepted for a video descriptor', () => {
+  const frame = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString('base64');
+  const descriptor = pack(Buffer.from('video'), 'clip.webm', frame).metadata;
+  assert.equal(descriptor.poster, frame);
+  const parse = metadata => parseAttachment(marker + JSON.stringify({ ...metadata, id: 'att_clip' }), ['att_clip']);
+  assert.equal(parse(descriptor).poster, frame);
+  assert.equal(parse({ ...descriptor, poster: '<svg/>' }).poster, undefined);
+  assert.equal(parse({ ...descriptor, poster: frame.repeat(401) }).poster, undefined);
+  assert.equal(parse({ ...descriptor, name: 'clip.txt' }).poster, undefined);
+  assert.equal(parse(pack(Buffer.from('old video'), 'old.mp4').metadata).poster, undefined);
+});

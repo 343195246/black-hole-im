@@ -21,6 +21,9 @@ const errors = {
   DEVICE_SET_STALE: '接收设备已变化，请重新发送。',
   RETRY_PREVIOUS_MESSAGE: '请先按原内容重试上一条待确认消息。',
   SEND_IN_PROGRESS: '正在等待发送结果。',
+  PAYLOAD_TOO_LARGE: '图片或文件不能超过 100 MB。',
+  ATTACHMENT_NOT_READY: '附件校验失败或已不可用。',
+  RESOURCE_NOT_FOUND: '附件或资源已不可用。',
   STATE_CONFLICT: '状态已变化，请刷新后重试。',
 };
 const state = {
@@ -29,7 +32,9 @@ const state = {
   latestRead: null, verification: null, searchQuery: '', retryDraft: null,
 };
 let sendingAllowed = false;
-let historyInFlight = false;
+const historyRequests = new Map();
+let viewer;
+let viewerVersion = 0;
 const smsCooldowns = new Map();
 let smsPending = false;
 let smsTimer;
@@ -297,6 +302,8 @@ function paintDirectoryItem(section, item, list) {
 }
 
 async function openThread(conversation, label) {
+  closeMediaViewer();
+  element('attachment-upload-progress').hidden = true;
   state.selected = conversation;
   state.messages.clear();
   state.before = state.latestRead = null;
@@ -305,7 +312,7 @@ async function openThread(conversation, label) {
   element('thread-title').textContent = label;
   element('thread-meta').textContent = conversation.type === 'DIRECT' ? '单聊' : '群聊';
   element('workspace').dataset.thread = 'true';
-  element('timeline').replaceChildren(node('p', 'empty', '加载消息…'));
+  resetTimeline('加载消息…');
   element('history-more').hidden = true;
   element('composer').hidden = !state.mode.fixtures || conversation.type !== 'DIRECT';
   sendingAllowed = !element('composer').hidden;
@@ -317,29 +324,48 @@ async function openThread(conversation, label) {
   await refreshHistory();
 }
 
-async function refreshHistory(older = false, background = false) {
-  if (!state.selected || (background && historyInFlight)) return;
+function refreshHistory(older = false, background = false) {
+  if (!state.selected || (older && !state.before)) return;
+  const key = state.historyView + ':' + (older ? 'older' : 'latest');
+  if (historyRequests.has(key)) return historyRequests.get(key);
+  const request = loadHistory(older, background).finally(() => historyRequests.delete(key));
+  historyRequests.set(key, request);
+  return request;
+}
+
+async function loadHistory(older, background) {
   const generation = state.historyView;
   const conversationId = state.selected.conversation_id;
-  historyInFlight = true;
+  const before = older ? state.before : null;
   const timeline = element('timeline');
-  const oldHeight = timeline.scrollHeight;
-  const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
   try {
-    const result = await call('history', { conversationId, before: older ? state.before : null });
-    if (generation !== state.historyView) return;
+    const result = await call('history', { conversationId, before });
+    if (generation !== state.historyView || (older && before !== state.before)) return;
+    const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+    if (!older && state.messages.size && result.items.length &&
+        !result.items.some(item => state.messages.has(item.message_id))) {
+      if (background && !atBottom) return;
+      state.messages.clear();
+      rowHeights.clear();
+    }
     if (older || !state.messages.size) state.before = result.next_before_seq;
-    for (const item of result.items) state.messages.set(item.message_id, item);
+    let changed = false;
+    for (const item of result.items) {
+      const previous = state.messages.get(item.message_id);
+      if (previous?.content_state !== item.content_state || previous?.fixture_text !== item.fixture_text ||
+          previous?.fixture_attachment?.id !== item.fixture_attachment?.id || !previous) {
+        state.messages.set(item.message_id, item);
+        changed = true;
+      }
+    }
     if (state.retryDraft && !(await call('pending', conversationId)) && generation === state.historyView) {
       if (element('message').value.trim() === state.retryDraft) element('message').value = '';
       state.retryDraft = null;
       feedback('thread-feedback');
     }
     if (generation !== state.historyView) return;
-    paintHistory();
+    if (changed || !state.messages.size || !background) paintHistory(!older && (atBottom || !background));
     element('history-more').hidden = !state.before;
-    if (older) timeline.scrollTop += timeline.scrollHeight - oldHeight;
-    else if (atBottom || !background) timeline.scrollTop = timeline.scrollHeight;
     if (document.hasFocus() && !older && result.items.length) {
       const seq = result.items[0].seq;
       if (seq !== state.latestRead) {
@@ -349,36 +375,699 @@ async function refreshHistory(older = false, background = false) {
     }
   } catch (error) {
     if (generation !== state.historyView) return;
-    if (!state.messages.size) timeline.replaceChildren(node('p', 'empty', errors[error.message] ?? '无法加载消息。'));
+    if (!state.messages.size) resetTimeline(errors[error.message] ?? '无法加载消息。');
     if (!background) feedback('thread-feedback', errors[error.message] ?? '无法加载消息。', true);
-  } finally {
-    historyInFlight = false;
   }
 }
 
-function paintHistory() {
-  const timeline = element('timeline');
-  timeline.replaceChildren();
-  if (!state.messages.size) {
-    timeline.append(node('p', 'empty', '还没有消息。'));
-    return;
+function formatBytes(size) {
+  if (size < 1000) return size + ' B';
+  return size < 1000000 ? (size / 1000).toFixed(1) + ' KB' : (size / 1000000).toFixed(1) + ' MB';
+}
+
+function releaseViewer() {
+  viewerVersion++;
+  const surface = element('viewer-media');
+  surface.querySelector('video')?.pause();
+  surface.replaceChildren();
+  surface.classList.remove('is-zoomed');
+  const zoom = element('zoom-viewer-image');
+  zoom.hidden = true;
+  zoom.textContent = '放大图片';
+  zoom.setAttribute('aria-pressed', 'false');
+  element('viewer-progress').hidden = true;
+  feedback('viewer-feedback');
+  if (viewer?.url) URL.revokeObjectURL(viewer.url);
+  viewer = undefined;
+}
+
+function closeMediaViewer() {
+  const dialog = element('attachment-preview');
+  if (dialog.open) dialog.close();
+  releaseViewer();
+  updateInlinePlayback();
+}
+
+function gallery() {
+  return timelineRows
+    .filter(row => row.content_state !== 'RECALLED' && row.fixture_attachment?.preview)
+    .map(row => row.fixture_attachment);
+}
+
+function galleryOffset(delta) {
+  const entries = gallery();
+  const index = entries.findIndex(entry => entry.id === viewer?.id);
+  return index < 0 ? undefined : entries[index + delta];
+}
+
+function updateViewerNavigation() {
+  const focused = document.activeElement;
+  element('previous-media').disabled = !galleryOffset(-1);
+  element('next-media').disabled = !galleryOffset(1);
+  if (focused?.disabled) element('close-attachment-preview').focus();
+}
+
+async function openMedia(attachment) {
+  releaseViewer();
+  const version = viewerVersion;
+  viewer = { id: attachment.id };
+  const dialog = element('attachment-preview');
+  const surface = element('viewer-media');
+  element('attachment-preview-title').textContent = attachment.name;
+  const poster = posterUrl(attachment.poster || recentVideoPosters.get(attachment.id));
+  if (poster) {
+    const image = node('img');
+    image.src = poster;
+    image.alt = attachment.name;
+    surface.replaceChildren(image);
+  } else {
+    surface.textContent = '正在加载媒体…';
   }
-  const sorted = Array.from(state.messages.values()).sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1));
-  for (const entry of sorted) {
-    const item = node('article', 'message-row');
-    item.dataset.mine = entry.sender_device_id === state.account?.device_id ||
-      (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id);
-    const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
-    const meta = node('p', 'meta');
-    const date = new Date(entry.committed_at);
-    const time = Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat('zh-CN', {
-      hour: '2-digit', minute: '2-digit', hour12: false,
-    }).format(date);
-    meta.append(document.createTextNode(time ? time + ' · ' : ''), node('span', 'seq', '#' + entry.seq));
-    item.append(node('p', 'message-bubble', content), meta);
-    timeline.append(item);
+  if (!dialog.open) dialog.showModal();
+  updateInlinePlayback();
+  updateViewerNavigation();
+  try {
+    const preview = await call('previewAttachment', attachment.id);
+    if (version !== viewerVersion || !dialog.open) return;
+    const video = preview.type.startsWith('video/');
+    const player = node(video ? 'video' : 'img');
+    viewer.url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
+    player.addEventListener('error', () => {
+      if (version === viewerVersion) surface.textContent = '无法打开此媒体，可下载后查看。';
+    }, { once: true });
+    if (video) {
+      player.controls = true;
+      player.playsInline = true;
+      if (poster) player.poster = poster;
+      player.setAttribute('aria-label', attachment.name);
+    } else {
+      player.alt = attachment.name;
+      player.addEventListener('load', () => {
+        if (version === viewerVersion) element('zoom-viewer-image').hidden = false;
+      }, { once: true });
+    }
+    player.src = viewer.url;
+    surface.replaceChildren(player);
+    if (video) void player.play().catch(() => {});
+  } catch {
+    if (version === viewerVersion) surface.textContent = '媒体加载失败，请关闭后重试。';
+  } finally {
+    if (version === viewerVersion) element('viewer-progress').hidden = true;
   }
 }
+
+function toggleViewerZoom() {
+  const surface = element('viewer-media');
+  const photo = surface.querySelector('img');
+  if (!photo?.naturalWidth) return;
+  const zoom = element('zoom-viewer-image');
+  if (surface.classList.contains('is-zoomed')) {
+    surface.classList.remove('is-zoomed');
+    photo.style.removeProperty('width');
+    photo.style.removeProperty('height');
+    zoom.textContent = '放大图片';
+    zoom.setAttribute('aria-pressed', 'false');
+    return;
+  }
+  const fit = Math.min(surface.clientWidth / photo.naturalWidth, surface.clientHeight / photo.naturalHeight);
+  photo.style.width = Math.round(photo.naturalWidth * fit * 2) + 'px';
+  photo.style.height = Math.round(photo.naturalHeight * fit * 2) + 'px';
+  surface.classList.add('is-zoomed');
+  surface.scrollLeft = (surface.scrollWidth - surface.clientWidth) / 2;
+  surface.scrollTop = (surface.scrollHeight - surface.clientHeight) / 2;
+  zoom.textContent = '还原大小';
+  zoom.setAttribute('aria-pressed', 'true');
+}
+
+const visibleVideos = new Map();
+const inlinePositions = new Map();
+const recentVideoPosters = new Map();
+const pendingThumbnails = new Set();
+let thumbnailRequests = 0;
+let nextInlineRequestId = 0;
+let loadingInline;
+let playingInline;
+let wantedInline;
+
+function posterUrl(poster) {
+  return poster ? 'data:image/jpeg;base64,' + poster : '';
+}
+
+function captureVideoFrame(video) {
+  if (!video.videoWidth || !video.videoHeight) return;
+  const canvas = node('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) return;
+  try {
+    for (const size of [160, 112, 80, 56]) {
+      const scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const jpeg = canvas.toDataURL('image/jpeg', 0.63).split(',')[1];
+      if (jpeg?.length <= 2400) return jpeg;
+    }
+  } catch {
+    // Some video formats cannot be captured by the current decoder.
+  }
+}
+
+function extractPickedPoster(url) {
+  if (!url) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    const video = node('video');
+    video.preload = 'auto';
+    video.defaultMuted = true;
+    const finish = poster => {
+      clearTimeout(timeout);
+      video.removeAttribute('src');
+      video.load();
+      resolve(poster);
+    };
+    const timeout = setTimeout(() => finish(), 3000);
+    video.addEventListener('loadeddata', () => finish(captureVideoFrame(video)), { once: true });
+    video.addEventListener('error', () => finish(), { once: true });
+    video.src = url;
+  });
+}
+
+function showVideoPoster(cover, poster) {
+  if (!poster || cover.querySelector('.video-poster')) return;
+  const image = node('img', 'media-thumbnail video-poster');
+  image.alt = '';
+  image.setAttribute('aria-hidden', 'true');
+  image.src = posterUrl(poster);
+  cover.prepend(image);
+}
+
+const thumbnailObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const cover = entry.target;
+    if (cover.dataset.video === 'true') {
+      if (entry.intersectionRatio > 0) visibleVideos.set(cover, entry.intersectionRatio);
+      else {
+        visibleVideos.delete(cover);
+        if (cover.dataset.videoFailed === 'download') delete cover.dataset.videoFailed;
+      }
+    } else if (entry.isIntersecting && !cover.dataset.thumbnailUrl) {
+      pendingThumbnails.add(cover);
+    } else {
+      pendingThumbnails.delete(cover);
+    }
+  }
+  updateInlinePlayback();
+  loadThumbnails();
+}, { root: element('timeline'), threshold: [0, 0.01, 0.25, 0.5, 0.75, 1] });
+
+function loadThumbnails() {
+  while (thumbnailRequests < 2 && pendingThumbnails.size) {
+    const cover = pendingThumbnails.values().next().value;
+    pendingThumbnails.delete(cover);
+    thumbnailObserver.unobserve(cover);
+    thumbnailRequests++;
+    void loadThumbnail(cover).finally(() => {
+      thumbnailRequests--;
+      loadThumbnails();
+    });
+  }
+}
+
+async function loadThumbnail(cover) {
+  try {
+    const preview = await call('thumbnailAttachment', cover.dataset.thumbnail);
+    if (!cover.isConnected) return;
+    const thumbnail = node('img', 'media-thumbnail');
+    thumbnail.alt = '';
+    thumbnail.setAttribute('aria-hidden', 'true');
+    const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
+    cover.dataset.thumbnailUrl = url;
+    thumbnail.addEventListener('error', () => {
+      thumbnail.remove();
+      URL.revokeObjectURL(url);
+      delete cover.dataset.thumbnailUrl;
+    }, { once: true });
+    thumbnail.src = url;
+    cover.prepend(thumbnail);
+  } catch {
+    // Keep the tap-to-open cover when a thumbnail cannot be loaded.
+  }
+}
+
+function releaseInlineVideo() {
+  if (!playingInline) return;
+  const { cover, video, url } = playingInline;
+  playingInline = undefined;
+  cover.classList.remove('is-playing', 'has-video-frame');
+  video.pause();
+  video.remove();
+  if (video.currentTime) {
+    const id = cover.dataset.thumbnail;
+    inlinePositions.delete(id);
+    inlinePositions.set(id, video.currentTime);
+    if (inlinePositions.size > 16) inlinePositions.delete(inlinePositions.keys().next().value);
+  }
+  video.removeAttribute('src');
+  video.load();
+  URL.revokeObjectURL(url);
+}
+
+function updateInlinePlayback() {
+  let best = 0;
+  const previous = wantedInline;
+  wantedInline = undefined;
+  if (!document.hidden && !element('attachment-preview').open) {
+    for (const [cover, ratio] of visibleVideos) {
+      if (!cover.isConnected || cover.dataset.videoFailed) continue;
+      if (ratio > best || (ratio === best && cover === playingInline?.cover)) {
+        best = ratio;
+        wantedInline = cover;
+      }
+    }
+  }
+  if (loadingInline && loadingInline.cover !== wantedInline) {
+    const { id } = loadingInline;
+    loadingInline = undefined;
+    void call('cancelInlineVideo', id).catch(() => {});
+  }
+  if (wantedInline === playingInline?.cover) {
+    if (playingInline && (!playingInline.video.ended || previous !== wantedInline)) {
+      playInline(playingInline);
+    }
+    return;
+  }
+  playingInline?.video.pause();
+  if (!wantedInline || loadingInline) return;
+  releaseInlineVideo();
+  const request = { cover: wantedInline, id: ++nextInlineRequestId };
+  loadingInline = request;
+  void loadInlineVideo(request).finally(() => {
+    if (loadingInline !== request) return;
+    loadingInline = undefined;
+    updateInlinePlayback();
+  });
+}
+
+function playInline(player) {
+  const { video, cover } = player;
+  if (!video.paused || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+      player.pendingPlay || player.blocked) return;
+  let aborted = false;
+  player.pendingPlay = video.play().catch(error => {
+    aborted = error.name === 'AbortError';
+    if (playingInline === player && wantedInline === cover && !aborted) {
+      player.blocked = true;
+      console.warn('[媒体] 小窗视频自动播放失败', error.name);
+    }
+  }).finally(() => {
+    player.pendingPlay = undefined;
+    if (aborted && !player.retrying && playingInline === player && wantedInline === cover) {
+      player.retrying = true;
+      playInline(player);
+    } else {
+      player.retrying = false;
+    }
+  });
+}
+
+async function loadInlineVideo(request) {
+  const { cover, id } = request;
+  try {
+    const preview = await call('loadInlineVideo', { id: cover.dataset.thumbnail, requestId: id });
+    if (loadingInline !== request || wantedInline !== cover || !cover.isConnected) return;
+    const video = node('video', 'media-thumbnail inline-video');
+    video.preload = 'auto';
+    video.defaultMuted = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('aria-hidden', 'true');
+    const existingPoster = cover.querySelector('.video-poster');
+    if (existingPoster) video.poster = existingPoster.src;
+    const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
+    video.addEventListener('playing', () => {
+      if (playingInline?.video === video && wantedInline === cover) cover.classList.add('is-playing', 'has-video-frame');
+    });
+    video.addEventListener('pause', () => cover.classList.remove('is-playing'));
+    video.addEventListener('ended', () => cover.classList.remove('is-playing'));
+    video.addEventListener('loadeddata', () => {
+      if (playingInline?.video !== video) return;
+      const id = cover.dataset.thumbnail;
+      if (!cover.querySelector('.video-poster')) {
+        const poster = captureVideoFrame(video);
+        if (poster) {
+          recentVideoPosters.set(id, poster);
+          if (recentVideoPosters.size > 16) recentVideoPosters.delete(recentVideoPosters.keys().next().value);
+          showVideoPoster(cover, poster);
+          video.poster = posterUrl(poster);
+        }
+      }
+      const position = inlinePositions.get(id);
+      if (position > 0 && position < video.duration) video.currentTime = position;
+      updateInlinePlayback();
+    }, { once: true });
+    video.addEventListener('seeked', updateInlinePlayback);
+    video.addEventListener('canplay', () => {
+      if (!video.ended) updateInlinePlayback();
+    });
+    video.addEventListener('error', () => {
+      if (playingInline?.video !== video) return;
+      cover.dataset.videoFailed = 'decode';
+      console.warn('[媒体] 小窗视频解码失败', video.error?.code);
+      releaseInlineVideo();
+      updateInlinePlayback();
+    }, { once: true });
+    playingInline = { cover, video, url };
+    video.src = url;
+    cover.insertBefore(video, cover.querySelector('.media-play'));
+  } catch {
+    if (loadingInline === request) cover.dataset.videoFailed = 'download';
+  }
+}
+
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const removed of record.removedNodes) {
+      if (removed.isConnected || !(removed instanceof Element)) continue;
+      for (const cover of removed.querySelectorAll('[data-thumbnail]')) {
+        thumbnailObserver.unobserve(cover);
+        pendingThumbnails.delete(cover);
+        visibleVideos.delete(cover);
+        if (playingInline?.cover === cover) releaseInlineVideo();
+        if (cover.dataset.thumbnailUrl) URL.revokeObjectURL(cover.dataset.thumbnailUrl);
+      }
+    }
+  }
+  updateInlinePlayback();
+}).observe(element('timeline'), { childList: true });
+document.addEventListener('visibilitychange', updateInlinePlayback);
+document.addEventListener('pointerdown', () => {
+  if (playingInline?.blocked && playingInline.cover === wantedInline) {
+    playingInline.blocked = false;
+    playInline(playingInline);
+  }
+});
+
+function showTransfer(box, { kind, direction, phase, percent }) {
+  const type = kind === 'video' ? '视频' : kind === 'image' ? '图片' : '文件';
+  const action = direction === 'upload' ? '上传' : '下载';
+  const message = phase === 'prepare' ? '准备' + action + type :
+    phase === 'confirm' ? (direction === 'upload' ? '正在确认' + type : '正在解密' + type) :
+    action + type + ' ' + percent + '%';
+  box.hidden = false;
+  box.dataset.kind = kind;
+  box.firstElementChild.textContent = message;
+  const meter = box.lastElementChild;
+  meter.setAttribute('aria-label', message);
+  if (percent === null) meter.removeAttribute('value');
+  else meter.value = percent;
+}
+
+const attachmentDownloads = new Map();
+
+function syncDownloadRow(id, row = timeline.querySelector(`[data-attachment-id="${CSS.escape(id)}"]`)) {
+  if (!row) return;
+  const download = attachmentDownloads.get(id);
+  row.querySelector('.attachment-actions button').disabled = Boolean(download);
+  const progress = row.querySelector('.transfer-progress');
+  if (download?.progress) showTransfer(progress, download.progress);
+  else progress.hidden = true;
+}
+
+async function downloadAttachment(id) {
+  if (attachmentDownloads.has(id)) return false;
+  attachmentDownloads.set(id, {});
+  syncDownloadRow(id);
+  try {
+    return await call('saveAttachment', id);
+  } finally {
+    attachmentDownloads.delete(id);
+    syncDownloadRow(id);
+  }
+}
+
+window.blackhole?.onAttachmentProgress?.(event => {
+  if (event.direction === 'upload') {
+    if (event.id === state.selected?.conversation_id) showTransfer(element('attachment-upload-progress'), event);
+  } else if (event.direction === 'preview') {
+    if (event.id === viewer?.id && element('attachment-preview').open) showTransfer(element('viewer-progress'), event);
+  } else {
+    const download = attachmentDownloads.get(event.id);
+    if (!download) return;
+    download.progress = event;
+    if (viewer?.saving === event.id && element('attachment-preview').open) showTransfer(element('viewer-progress'), event);
+    else syncDownloadRow(event.id);
+  }
+});
+
+function addAttachment(item, attachment) {
+  const video = attachment.type?.startsWith('video/');
+  const image = attachment.type?.startsWith('image/');
+  const media = video || image;
+  const extension = attachment.name.includes('.') ? attachment.name.split('.').at(-1).toUpperCase().slice(0, 6) : 'FILE';
+  const card = node('div', 'attachment-card');
+  card.dataset.kind = media ? 'media' : 'file';
+  const detail = node('div', 'attachment-detail');
+  const fileGlyph = ({
+    PDF: '▤', ZIP: '▣', RAR: '▣', '7Z': '▣', TAR: '▣', XLS: '▦', XLSX: '▦', CSV: '▦',
+    DOC: '≡', DOCX: '≡', TXT: '≡', MD: '≡', MP3: '♪', WAV: '♪', FLAC: '♪',
+  })[extension] ?? '▱';
+  const badge = node('span', 'attachment-format');
+  badge.append(node('span', 'attachment-glyph', video ? '▶' : image ? '▧' : fileGlyph));
+  if (!media) badge.append(node('span', '', extension));
+  badge.setAttribute('aria-hidden', 'true');
+  const caption = node('div', 'attachment-caption');
+  caption.append(node('p', 'row-title', attachment.name),
+    node('p', 'meta', (video ? '视频' : image ? '图片' : extension) + ' · ' + formatBytes(attachment.size)));
+  detail.append(badge, caption);
+  const controls = node('div', 'attachment-actions');
+  const progress = node('div', 'transfer-progress');
+  progress.hidden = true;
+  const meter = node('progress');
+  meter.max = 100;
+  progress.append(node('span'), meter);
+  item.dataset.attachmentId = attachment.id;
+  if (media) {
+    const cover = node('button', 'media-cover');
+    cover.type = 'button';
+    cover.addEventListener('click', () => void openMedia(attachment));
+    cover.disabled = !attachment.preview;
+    const title = (video ? '播放视频' : '查看图片') + '：' + attachment.name;
+    cover.setAttribute('aria-label', title);
+    cover.title = title;
+    cover.append(node('span', 'media-play', video ? '▶' : '▧'),
+      node('span', 'media-overlay-info', (video ? '视频' : '图片') + ' · ' + formatBytes(attachment.size)));
+    if (video) showVideoPoster(cover, attachment.poster || recentVideoPosters.get(attachment.id));
+    card.prepend(cover);
+    if (attachment.inline) {
+      cover.dataset.video = String(Boolean(video));
+      cover.dataset.thumbnail = attachment.id;
+      thumbnailObserver.observe(cover);
+    }
+  }
+  const label = media ? '下载媒体' : '下载文件';
+  const download = makeButton('', async () => {
+    if (await downloadAttachment(attachment.id)) feedback('thread-feedback', label + '完成。');
+  }, 'thread-feedback');
+  const icon = node('span', 'attachment-download-icon', media ? '⇩' : '↓');
+  icon.setAttribute('aria-hidden', 'true');
+  download.append(icon);
+  if (media) {
+    download.setAttribute('aria-label', label);
+    download.title = label;
+  } else {
+    download.append(document.createTextNode(label));
+  }
+  controls.append(download);
+  if (!media) card.append(detail);
+  card.append(controls, progress);
+  item.append(card);
+  syncDownloadRow(attachment.id, item);
+}
+
+const timeline = element('timeline');
+const messageTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit', minute: '2-digit', hour12: false,
+});
+const beforeRows = node('div', 'timeline-spacer');
+const afterRows = node('div', 'timeline-spacer');
+beforeRows.setAttribute('aria-hidden', 'true');
+afterRows.setAttribute('aria-hidden', 'true');
+const rowHeights = new Map();
+let timelineRows = [];
+let rowIndices = new Map();
+let rowOffsets = [16];
+let timelineWidth = 0;
+let timelineFrame = 0;
+let refreshMeasurements = false;
+let lastScrollTop = 0;
+
+function resetTimeline(message) {
+  timelineRows = [];
+  rowIndices.clear();
+  rowHeights.clear();
+  rowOffsets = [16];
+  for (const row of timeline.querySelectorAll('.message-row')) rowMeasurements.unobserve(row);
+  timeline.replaceChildren(node('p', 'empty', message));
+  lastScrollTop = 0;
+}
+
+function rebuildOffsets() {
+  rowOffsets = [16];
+  for (const entry of timelineRows) {
+    const attachment = entry.fixture_attachment;
+    const media = attachment?.type?.startsWith('image/') || attachment?.type?.startsWith('video/');
+    const estimated = media ? Math.min(380, Math.max(0, timelineWidth - 40)) * 10 / 16 + 41
+      : attachment ? 140 : 62;
+    rowOffsets.push(rowOffsets.at(-1) + (rowHeights.get(entry.message_id) ?? estimated));
+  }
+}
+
+function rowAt(offset) {
+  let low = 0;
+  let high = timelineRows.length - 1;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rowOffsets[middle + 1] <= offset) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function timelineAnchor() {
+  const viewport = timeline.getBoundingClientRect();
+  for (const row of timeline.querySelectorAll('.message-row')) {
+    const bounds = row.getBoundingClientRect();
+    if (bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
+      return { id: row.dataset.messageId, offset: viewport.top - bounds.top };
+    }
+  }
+  const index = rowAt(timeline.scrollTop);
+  return { id: timelineRows[index]?.message_id, offset: timeline.scrollTop - rowOffsets[index] };
+}
+
+function anchorScrollTop(anchor) {
+  const index = rowIndices.get(anchor.id);
+  return index === undefined ? timeline.scrollTop : rowOffsets[index] + anchor.offset;
+}
+
+function renderTimeline(scrollTop, followLatest = false, anchor = null) {
+  if (!timelineRows.length) return;
+  const total = rowOffsets.at(-1) + 16;
+  const top = Math.max(0, Math.min(scrollTop, total - timeline.clientHeight));
+  const start = rowAt(top - 600);
+  const end = rowAt(top + timeline.clientHeight + 600) + 1;
+  beforeRows.style.height = rowOffsets[start] + 'px';
+  afterRows.style.height = (total - rowOffsets[end]) + 'px';
+  if (!beforeRows.isConnected) timeline.replaceChildren(beforeRows, afterRows);
+  const existing = new Map(Array.from(timeline.querySelectorAll('.message-row')).map(item => [item.dataset.messageId, item]));
+  let previous = null;
+  let anchorRow = null;
+  for (let index = start; index < end; index++) {
+    const entry = timelineRows[index];
+    const attachment = entry.fixture_attachment;
+    const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
+    const presentation = JSON.stringify([content, attachment]);
+    let item = existing.get(entry.message_id);
+    const position = previous ? previous.nextElementSibling : beforeRows.nextElementSibling;
+    if (item?.dataset.presentation !== presentation) {
+      item = node('article', 'message-row');
+      item.dataset.messageId = entry.message_id;
+      item.dataset.presentation = presentation;
+      item.dataset.mine = entry.sender_device_id === state.account?.device_id ||
+        (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id);
+      const meta = node('p', 'meta');
+      const date = new Date(entry.committed_at);
+      const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
+      meta.append(document.createTextNode(time ? time + ' · ' : ''), node('span', 'seq', '#' + entry.seq));
+      if (attachment) addAttachment(item, attachment);
+      else item.append(node('p', 'message-bubble', content));
+      item.append(meta);
+      rowMeasurements.observe(item);
+    }
+    if (item !== position) timeline.insertBefore(item, position);
+    if (existing.get(entry.message_id) === item) existing.delete(entry.message_id);
+    if (entry.message_id === anchor?.id) anchorRow = item;
+    previous = item;
+  }
+  for (const item of existing.values()) {
+    rowMeasurements.unobserve(item);
+    item.remove();
+  }
+  let destination = top;
+  if (followLatest) destination = timeline.scrollHeight;
+  else if (anchorRow) destination = timeline.scrollTop + anchorRow.getBoundingClientRect().top
+    - timeline.getBoundingClientRect().top + anchor.offset;
+  if (timeline.scrollTop !== destination) timeline.scrollTop = destination;
+  lastScrollTop = timeline.scrollTop;
+}
+
+function paintHistory(followLatest) {
+  if (!state.messages.size) {
+    closeMediaViewer();
+    resetTimeline('还没有消息。');
+    return;
+  }
+  const anchor = timelineAnchor();
+  timelineRows = Array.from(state.messages.values()).sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1));
+  rowIndices = new Map(timelineRows.map((entry, index) => [entry.message_id, index]));
+  rebuildOffsets();
+  renderTimeline(followLatest ? rowOffsets.at(-1) + 16 : anchorScrollTop(anchor), followLatest, anchor);
+  if (viewer) {
+    if (gallery().some(attachment => attachment.id === viewer.id)) updateViewerNavigation();
+    else closeMediaViewer();
+  }
+}
+
+function scheduleTimeline(measure = false) {
+  refreshMeasurements ||= measure;
+  if (timelineFrame) return;
+  timelineFrame = requestAnimationFrame(() => {
+    timelineFrame = 0;
+    if (!timelineRows.length) return;
+    if (!refreshMeasurements) {
+      renderTimeline(timeline.scrollTop, false, timelineAnchor());
+      return;
+    }
+    refreshMeasurements = false;
+    const anchor = timelineAnchor();
+    const followLatest = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+    rebuildOffsets();
+    renderTimeline(followLatest ? rowOffsets.at(-1) + 16 : anchorScrollTop(anchor), followLatest, anchor);
+  });
+}
+
+const rowMeasurements = new ResizeObserver(entries => {
+  let changed = false;
+  for (const { target, borderBoxSize } of entries) {
+    if (!target.isConnected) continue;
+    if (target === timeline) {
+      if (timeline.clientWidth !== timelineWidth) {
+        timelineWidth = timeline.clientWidth;
+        rowHeights.clear();
+        for (const row of timeline.querySelectorAll('.message-row')) {
+          rowHeights.set(row.dataset.messageId, row.getBoundingClientRect().height);
+        }
+      }
+      changed = true;
+      continue;
+    }
+    const height = borderBoxSize[0].blockSize;
+    const id = target.dataset.messageId;
+    if (height > 0 && height !== rowHeights.get(id)) {
+      rowHeights.set(id, height);
+      changed = true;
+    }
+  }
+  if (changed) scheduleTimeline(true);
+});
+rowMeasurements.observe(timeline);
+timeline.addEventListener('scroll', () => {
+  if (timeline.scrollTop < 160 && timeline.scrollTop < lastScrollTop) void refreshHistory(true);
+  lastScrollTop = timeline.scrollTop;
+  scheduleTimeline();
+});
+timeline.addEventListener('wheel', event => {
+  if (event.deltaY < 0 && timeline.scrollTop < 160) void refreshHistory(true);
+}, { passive: true });
 
 submit('login-form', 'auth-feedback', async fields => {
   const session = await call('login', { phone: phoneAccount(fields), password: fields.password });
@@ -455,6 +1144,7 @@ click('toggle-auth', 'auth-feedback', async () => setAuth(element('register-form
 click('activate-device', 'auth-feedback', async () => showAccount(await call('activate')));
 click('check-device', 'auth-feedback', async () => showAccount(await call('verification')));
 click('logout', 'auth-feedback', async () => {
+  closeMediaViewer();
   try {
     await call('logout');
   } finally {
@@ -464,7 +1154,7 @@ click('logout', 'auth-feedback', async () => {
     state.contacts.clear();
     state.messages.clear();
     element('directory-list').replaceChildren();
-    element('timeline').replaceChildren(node('p', 'empty', '选择会话以查看消息，或从联系人发起聊天。'));
+    resetTimeline('选择会话以查看消息，或从联系人发起聊天。');
     element('composer').hidden = true;
     element('thread-title').textContent = '会话详情';
     element('thread-meta').textContent = '';
@@ -477,6 +1167,7 @@ buttons.forEach(button => button.addEventListener('click', () => { void selectSe
 click('refresh-directory', 'directory-feedback', refreshSection);
 click('history-more', 'thread-feedback', async () => refreshHistory(true));
 click('back', 'thread-feedback', async () => {
+  closeMediaViewer();
   element('workspace').dataset.thread = 'false';
   element('directory-title').scrollIntoView({ block: 'nearest' });
 });
@@ -504,6 +1195,55 @@ submit('composer', 'thread-feedback', async () => {
     state.retryDraft = null;
     input.value = '';
     await refreshHistory();
+  }
+});
+
+click('send-attachment', 'thread-feedback', async () => {
+  if (!state.selected || !sendingAllowed) return;
+  const conversation = state.selected.conversation_id;
+  try {
+    const picked = await call('pickAttachment', conversation);
+    if (!picked) return;
+    const poster = await extractPickedPoster(picked.videoUrl);
+    if (await call('sendAttachment', { conversationId: conversation, token: picked.token, poster }) &&
+        state.selected?.conversation_id === conversation) await refreshHistory();
+  } finally {
+    if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;
+  }
+});
+element('close-attachment-preview').addEventListener('click', () => element('attachment-preview').close());
+element('zoom-viewer-image').addEventListener('click', toggleViewerZoom);
+element('attachment-preview').addEventListener('close', event => {
+  if (!event.currentTarget.open) {
+    releaseViewer();
+    updateInlinePlayback();
+  }
+});
+for (const [id, delta] of [['previous-media', -1], ['next-media', 1]]) {
+  element(id).addEventListener('click', () => {
+    const attachment = galleryOffset(delta);
+    if (attachment) void openMedia(attachment);
+  });
+}
+element('attachment-preview').addEventListener('keydown', event => {
+  if (event.target.tagName === 'VIDEO') return;
+  const delta = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+  const attachment = delta && galleryOffset(delta);
+  if (!attachment) return;
+  event.preventDefault();
+  void openMedia(attachment);
+});
+click('save-viewer-media', 'viewer-feedback', async () => {
+  if (!viewer) return;
+  const current = viewer;
+  current.saving = current.id;
+  try {
+    if (await downloadAttachment(current.id) && current === viewer) feedback('viewer-feedback', '媒体已保存。');
+  } finally {
+    if (current === viewer) {
+      delete current.saving;
+      element('viewer-progress').hidden = true;
+    }
   }
 });
 

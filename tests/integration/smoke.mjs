@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import protobuf from 'protobufjs';
+import desktop from '../../apps/desktop/src/api.cjs';
 
 let localSettings = {};
 try {
@@ -173,6 +177,7 @@ async function retryUsingWebSocket(token, message) {
               conversationId: message.conversation_id,
               encryptionMode: 'E2EE',
               protocolVersion: message.protocol_version,
+              attachmentIds: message.attachment_ids,
               direct: {
                 deviceSetVersion: message.device_set_version,
                 envelopes: message.envelopes.map(e => ({ recipientDeviceId: e.recipient_device_id, ciphertext: e.ciphertext }))
@@ -250,8 +255,89 @@ await request('/v1/conversations/' + opened.conversation_id + '/read-cursor', {
 });
 const conversations = await request('/v1/conversations', { token: recipient.token });
 assert.equal(conversations.items.find(item => item.conversation_id === opened.conversation_id).read_through_seq, sent.seq);
+
+const attachment = randomBytes(64);
+const upload = await request('/v1/media/uploads', { method: 'POST', token: sender.token, status: 201, body: {
+  conversation_id: opened.conversation_id, ciphertext_size: attachment.length,
+  ciphertext_sha256: createHash('sha256').update(attachment).digest('hex'),
+} });
+const transfer = body => fetch(upload.upload_url, {
+  method: 'PUT', body, headers: upload.required_headers, signal: AbortSignal.timeout(5000),
+});
+const invalidUpload = await transfer(Buffer.alloc(attachment.length));
+assert.equal(invalidUpload.status, 400);
+await invalidUpload.arrayBuffer();
+const transferred = await transfer(attachment);
+assert.equal(transferred.status, 200);
+const version = transferred.headers.get('x-amz-version-id');
+assert.ok(version);
+const complete = '/v1/media/uploads/' + upload.attachment_id + '/complete';
+await request(complete, { method: 'POST', token: sender.token, status: 409,
+  body: { object_version_id: 'invalid-version' } });
+await request(complete, { method: 'POST', token: sender.token, body: { object_version_id: version } });
+const download = '/v1/media/attachments/' + upload.attachment_id + '/download';
+await request(download, { token: recipient.token, status: 404 });
+const withAttachment = {
+  ...message, client_message_id: randomUUID(), attachment_ids: [upload.attachment_id],
+  envelopes: [...message.envelopes, { recipient_device_id: sender.deviceId, ciphertext: 'AAEC' }],
+};
+const mediaAck = await request('/v1/messages', { method: 'POST', token: sender.token, body: withAttachment, status: 201 });
+assert.deepEqual(await request('/v1/messages', { method: 'POST', token: sender.token, body: withAttachment }), mediaAck);
+if (viaSocket) assert.equal((await retryUsingWebSocket(sender.token, withAttachment)).messageId, mediaAck.message_id);
+const mediaHistory = await request('/v1/conversations/' + opened.conversation_id + '/messages', { token: recipient.token });
+assert.deepEqual(mediaHistory.items.find(row => row.message_id === mediaAck.message_id).attachment_ids, [upload.attachment_id]);
+const downloaded = await request(download, { token: recipient.token });
+const blob = await fetch(downloaded.download_url, { signal: AbortSignal.timeout(5000) });
+assert.equal(blob.status, 200);
+assert.deepEqual(Buffer.from(await blob.arrayBuffer()), attachment);
+await request('/v1/messages/' + mediaAck.message_id + '/recall', { method: 'POST', token: sender.token });
+await request(download, { token: recipient.token, status: 404 });
+const staleDownload = await fetch(downloaded.download_url, { signal: AbortSignal.timeout(5000) });
+assert.equal(staleDownload.status, 404);
+await staleDownload.arrayBuffer();
+
+const desktopFor = async user => {
+  const client = new desktop.DesktopApi({
+    url: base.origin, fixtures: true, deviceStore: { get: async () => user.deviceId },
+  });
+  const login = await client.login({ phone: user.phone, password: user.password });
+  assert.equal(login.device_id, user.deviceId);
+  return client;
+};
+const directory = await mkdtemp(join(tmpdir(), 'black-hole-attachment-smoke-'));
+const imagePath = join(directory, 'source.png');
+const savedPath = join(directory, 'saved.png');
+try {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=', 'base64');
+  await writeFile(imagePath, png);
+  const desktopSender = await desktopFor(sender);
+  const desktopReceiver = await desktopFor(recipient);
+  const uploadProgress = [];
+  const imageAck = await desktopSender.sendAttachment(opened.conversation_id, imagePath, event => uploadProgress.push(event));
+  assert.ok(uploadProgress.some(event => event.kind === 'image' && event.percent === 100));
+  const { items } = await desktopReceiver.history({ conversationId: opened.conversation_id });
+  const image = items.find(row => row.message_id === imageAck.message_id).fixture_attachment;
+  assert.equal(image.name, 'source.png');
+  assert.equal(image.preview, true);
+  const downloadProgress = [];
+  const preview = await desktopReceiver.previewAttachment(image.id, event => downloadProgress.push(event));
+  assert.ok(downloadProgress.some(event => event.kind === 'image' && event.percent === 100));
+  assert.equal(preview.type, 'image/png');
+  assert.deepEqual(preview.bytes, png);
+  await desktopReceiver.saveAttachment(image.id, savedPath);
+  assert.deepEqual(await readFile(savedPath), png);
+  const senderAfterRestart = await desktopFor(sender);
+  const own = await senderAfterRestart.history({ conversationId: opened.conversation_id });
+  assert.equal(own.items.find(row => row.message_id === imageAck.message_id).fixture_attachment?.name, 'source.png');
+} finally {
+  for (const filename of [imagePath, savedPath]) {
+    await unlink(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+  await rmdir(directory);
+}
+
 await request('/v1/devices/' + secondDevice.deviceId, { method: 'DELETE', token: recipient.token, status: 204 });
 await request('/v1/conversations', { token: secondDevice.token, status: 403, errorCode: 'DEVICE_REVOKED' });
 await request('/v1/devices/' + recipient.deviceId, { method: 'DELETE', token: recipient.token, status: 204 });
 await request('/v1/conversations', { token: recipient.token, status: 403, errorCode: 'DEVICE_REVOKED' });
-console.log('Passed: SMS fixture registration, device authorization and revocation, friends, direct send, idempotency, history, offline sync, multi-device read cursor' + (viaSocket ? ', and binary WebSocket retry.' : '.'));
+console.log('Passed: SMS fixture registration, device authorization and revocation, friends, direct send, idempotency, history, offline sync, multi-device read cursor, and attachment upload, version binding, download and recall' + (viaSocket ? ', including binary WebSocket replay.' : '.'));

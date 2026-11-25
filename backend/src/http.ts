@@ -6,6 +6,7 @@ import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core'
 import type { Request, Response } from 'express';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
 import readRawBody from 'raw-body';
 import { map } from 'rxjs';
 import {
@@ -13,7 +14,8 @@ import {
   sqlState, unauthorized, unavailable, type Principal,
 } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
-import { boolean, bytes, fields, optional, requestBody, string } from './input.js';
+import { boolean, bytes, fields, integer, optional, requestBody, string } from './input.js';
+import { Media, MediaModule } from './media.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
@@ -365,6 +367,51 @@ export class DocsController {
   }
 }
 
+const uploadInput = fields({ conversation_id: string, ciphertext_size: integer, ciphertext_sha256: string });
+const completeInput = fields({ object_version_id: string });
+
+function mediaOrigin(req: Request) {
+  const host = req.get('host');
+  if (!host || !/^(?:localhost|127\.[0-9.]+|10\.0\.2\.2|\[::1\])(?::[0-9]+)?$/i.test(host)) throw invalid();
+  return 'http://' + host;
+}
+
+@Controller('v1/media')
+class MediaController {
+  constructor(private readonly media: Media) {}
+
+  @Post('uploads') @Access('active')
+  create(@User() p: Principal, @Req() req: Request, @JsonBody(uploadInput) input: ReturnType<typeof uploadInput>) {
+    return this.media.create(p, mediaOrigin(req), input.conversation_id, input.ciphertext_size, input.ciphertext_sha256);
+  }
+
+  @Post('uploads/:id/complete') @HttpCode(200) @Access('active')
+  complete(@User() p: Principal, @Param('id') id: string, @JsonBody(completeInput) input: ReturnType<typeof completeInput>) {
+    return this.media.complete(p, id, input.object_version_id);
+  }
+
+  @Get('attachments/:id/download') @Access('active')
+  download(@User() p: Principal, @Req() req: Request, @Param('id') id: string) {
+    return this.media.download(p, mediaOrigin(req), id);
+  }
+
+  @Put('blob/upload/:token')
+  async upload(@Param('token') token: string, @Req() req: Request, @Res() res: Response) {
+    const version = await this.media.upload(token, req);
+    res.set('x-amz-version-id', version).status(200).end();
+  }
+
+  @Get('blob/download/:token')
+  async read(@Param('token') token: string, @Res() res: Response) {
+    const { stream, size } = await this.media.read(token);
+    res.set({
+      'Content-Type': 'application/octet-stream', 'Content-Length': size,
+      'Content-Disposition': 'attachment', 'X-Content-Type-Options': 'nosniff',
+    });
+    await pipeline(stream, res);
+  }
+}
+
 @Controller()
 class StatusController {
   constructor(private readonly config: FixtureConfig, private readonly db: Database) {}
@@ -395,8 +442,8 @@ class StatusController {
 }
 
 @Module({
-  imports: [IdentityModule, SocialModule, MessagesModule, SyncModule],
-  controllers: [AuthController, DeviceController, SocialController, MessagesController, SyncController, DocsController, StatusController],
+  imports: [IdentityModule, SocialModule, MessagesModule, SyncModule, MediaModule],
+  controllers: [AuthController, DeviceController, SocialController, MessagesController, SyncController, DocsController, MediaController, StatusController],
   providers: [
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data: blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
   <title>Black Hole IM</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
@@ -98,11 +98,32 @@
         <div class="compose-controls">
           <label class="visually-hidden" for="message">测试消息</label>
           <textarea id="message" placeholder="输入测试消息" rows="2" maxlength="4000" required></textarea>
+          <button type="button" id="send-attachment">媒体或文件</button>
           <button type="submit" class="primary">发送</button>
+        </div>
+        <div id="attachment-upload-progress" class="transfer-progress" hidden>
+          <label for="attachment-upload-meter"></label><progress id="attachment-upload-meter" max="100"></progress>
         </div>
         <p id="thread-feedback" class="feedback" role="status"></p>
       </form>
     </section>
   </main>
+  <dialog id="attachment-preview" aria-labelledby="attachment-preview-title">
+    <div class="viewer-toolbar">
+      <p id="attachment-preview-title"></p>
+      <button type="button" id="zoom-viewer-image" aria-pressed="false" hidden>放大图片</button>
+      <button type="button" id="save-viewer-media" aria-label="下载当前媒体" title="下载当前媒体">⇩</button>
+      <button type="button" id="close-attachment-preview" autofocus>关闭</button>
+    </div>
+    <div class="viewer-body">
+      <button type="button" id="previous-media" aria-label="上一个媒体">‹</button>
+      <div id="viewer-media" aria-live="polite"></div>
+      <button type="button" id="next-media" aria-label="下一个媒体">›</button>
+    </div>
+    <div>
+      <div id="viewer-progress" class="transfer-progress" hidden><span></span><progress max="100"></progress></div>
+      <p id="viewer-feedback" class="feedback" role="status"></p>
+    </div>
+  </dialog>
 </body>
 </html>

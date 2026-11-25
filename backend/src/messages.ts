@@ -27,7 +27,9 @@ export type SendMessage = ReturnType<typeof sendInput>;
 
 export function canonicalDirect(req: SendMessage) {
   const clientId = uuid(req.client_message_id);
-  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || req.attachment_ids.length) throw invalid();
+  const attachments = req.attachment_ids;
+  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || attachments.length > 10
+    || new Set(attachments).size !== attachments.length || attachments.some(id => !identifier.test(id))) throw invalid();
   if (req.protocol_version !== 1) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Unsupported protocol version.');
   const version = counter(req.device_set_version);
   if (!req.envelopes.length || req.envelopes.length > 64) throw invalid();
@@ -37,7 +39,7 @@ export function canonicalDirect(req: SendMessage) {
     recipients.add(recipient_device_id);
     return [recipient_device_id, ciphertext.toString('base64')];
   }).sort(([a], [b]) => a < b ? -1 : 1);
-  const canonical = JSON.stringify([clientId, req.conversation_id, 'E2EE', 1, [], ['DIRECT', version.toString(), envelopes]]);
+  const canonical = JSON.stringify([clientId, req.conversation_id, 'E2EE', 1, attachments, ['DIRECT', version.toString(), envelopes]]);
   return { clientId, version, fingerprint: createHash('sha256').update(canonical).digest(), recipients };
 }
 
@@ -150,7 +152,9 @@ export class Messages {
       await this.social.assertFriends(tx, p.user_id, peer(d, p.user_id));
       if (version !== BigInt(d.device_set_version)) throw fail(409, 'DEVICE_SET_STALE', 'Refresh the device set.');
       const expected = await this.keys(tx, d, p);
-      if (expected.length !== recipients.size || expected.some(k => !recipients.has(k.device_id))) {
+      const ownAttachmentEnvelope = req.attachment_ids.length && recipients.has(p.device_id);
+      if (expected.length !== recipients.size - Number(Boolean(ownAttachmentEnvelope))
+        || expected.some(k => !recipients.has(k.device_id))) {
         throw fail(409, 'DEVICE_SET_STALE', 'Envelope recipients differ from the device set.');
       }
       const id = newId('msg');
@@ -163,6 +167,13 @@ export class Messages {
       for (const envelope of req.envelopes) {
         await tx.query('INSERT INTO im.message_envelopes(app_id,message_id,recipient_device_id,ciphertext) VALUES($1,$2,$3,$4)',
           [app, id, envelope.recipient_device_id, envelope.ciphertext]);
+      }
+      if (req.attachment_ids.length) {
+        const bound = await tx.query(`UPDATE im.message_attachments SET message_id=$5
+          WHERE app_id=$1 AND conversation_id=$2 AND uploader_device_id=$3 AND id=ANY($4::text[])
+          AND state='READY' AND object_version_id=id AND message_id IS NULL AND expires_at>now()`,
+        [app, d.id, p.device_id, req.attachment_ids, id]);
+        if (bound.rowCount !== req.attachment_ids.length) throw fail(409, 'ATTACHMENT_NOT_READY', 'Attachment unavailable.');
       }
       await this.sync.emit(tx, 'message.receive', id, {}, d.user_low_id, d.user_high_id);
       return { created: true, value: { client_message_id: clientId, message_id: id, conversation_id: d.id, seq, committed_at } };

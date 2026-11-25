@@ -1,0 +1,59 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:black_hole_im/api/fixture_attachment.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test(
+    'opens the same attachment format as Electron and rejects tampering',
+    () async {
+      final descriptor =
+          attachmentMarker +
+          jsonEncode({
+            'id': 'att_fixture',
+            'name': 'fixture.txt',
+            'size': 7,
+            'type': null,
+            'key': base64Encode(Uint8List(32)),
+            'nonce': base64Encode(Uint8List(12)),
+          });
+      final media = FixtureAttachment.fromPayload(descriptor, ['att_fixture'])!;
+      final bytes = base64Decode('qM44STgSDn4i9KY29W29P7VM6WhUhmA=');
+      expect(utf8.decode(await media.open(bytes)), 'fixture');
+      bytes[0] ^= 1;
+      await expectLater(
+        media.open(bytes),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      expect(FixtureAttachment.fromPayload(descriptor, ['other']), isNull);
+    },
+  );
+
+  test('new images carry a preview type and can be decrypted', () async {
+    final contents = Uint8List.fromList([1, 2, 3]);
+    final sealed = await sealFixtureAttachment(contents, 'example.png');
+    final descriptor =
+        attachmentMarker +
+        jsonEncode({...sealed.metadata, 'id': 'att_fixture'});
+    final media = FixtureAttachment.fromPayload(descriptor, ['att_fixture'])!;
+    expect(media.canPreview, isTrue);
+    expect(await media.open(sealed.bytes), contents);
+  });
+
+  test('video preparation carries an optional bounded poster', () async {
+    final video = Uint8List.fromList([1, 2, 3]);
+    final jpeg = Uint8List.fromList([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
+    final result = await sealFixtureAttachment(video, 'clip.mp4', poster: jpeg);
+    expect(result.metadata['poster'], base64Encode(jpeg));
+    final old = await sealFixtureAttachment(video, 'clip.mp4');
+    expect(old.metadata.containsKey('poster'), isFalse);
+    final invalid = await sealFixtureAttachment(
+      video,
+      'clip.mp4',
+      poster: Uint8List(maxVideoPosterSize + 1),
+    );
+    expect(invalid.metadata.containsKey('poster'), isFalse);
+  });
+}

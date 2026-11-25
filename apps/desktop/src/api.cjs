@@ -1,4 +1,6 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { readFile, stat, writeFile } = require('node:fs/promises');
+const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline } = require('./attachments.cjs');
 
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const ids = /^[A-Za-z0-9_-]{1,128}$/;
@@ -7,7 +9,7 @@ const phoneNumber = /^\+[1-9][0-9]{1,14}$/;
 
 function traceRoute(path) {
   return path.split('?', 1)[0].replace(
-    /^(\/v1\/(?:devices|conversations|friend-requests)\/)[^/]+/,
+    /^(\/v1\/(?:devices|conversations|friend-requests|media\/uploads|media\/attachments)\/)[^/]+/,
     '$1:id',
   );
 }
@@ -49,6 +51,25 @@ function validPassword(value) {
   return value;
 }
 
+function transferProgress(callback, type, size) {
+  let last;
+  const kind = type?.startsWith('video/') ? 'video' : type?.startsWith('image/') ? 'image' : 'file';
+  return (loaded, phase = 'transfer') => {
+    const percent = phase === 'transfer' ? Math.min(100, Math.floor(loaded * 100 / (size + 16))) : null;
+    if (phase === 'transfer' && percent === last) return;
+    last = percent;
+    callback?.({ kind, percent, phase });
+  };
+}
+
+async function* uploadChunks(bytes, progress) {
+  for (let start = 0; start < bytes.length; start += 65536) {
+    const chunk = bytes.subarray(start, start + 65536);
+    yield chunk;
+    progress(start + chunk.length);
+  }
+}
+
 class DesktopApi {
   #origin;
   #fixtures;
@@ -60,6 +81,7 @@ class DesktopApi {
   #sending = new Set();
   #pending = new Map();
   #local = new Map();
+  #attachments = new Map();
 
   constructor({ url, fixtures, deviceStore, trace }) {
     this.#origin = endpoint(url, fixtures);
@@ -230,6 +252,7 @@ class DesktopApi {
       this.#session = this.#loginPhone = undefined;
       this.#pending.clear();
       this.#local.clear();
+      this.#attachments.clear();
     }
   }
 
@@ -286,7 +309,17 @@ class DesktopApi {
             this.#pending.delete(conversation);
           }
         }
-        return { ...row, fixture_text };
+        const attachment = parseAttachment(fixture_text, row.attachment_ids);
+        if (attachment) {
+          this.#attachments.set(attachment.id, attachment);
+          return { ...row, fixture_attachment: {
+            id: attachment.id, name: attachment.name, size: attachment.size,
+            type: attachment.type, preview: canPreview(attachment.type, attachment.size),
+            inline: canLoadInline(attachment.type, attachment.size),
+            ...(attachment.poster ? { poster: attachment.poster } : {}),
+          } };
+        }
+        return { ...row, fixture_text: fixture_text?.startsWith(marker) ? '附件详情不可用' : fixture_text };
       }),
     };
   }
@@ -299,7 +332,106 @@ class DesktopApi {
   }
 
   pending(conversationId) {
-    return this.#pending.get(id(conversationId))?.text ?? null;
+    const draft = this.#pending.get(id(conversationId));
+    return draft && !draft.attachment ? draft.text : null;
+  }
+
+  pendingAttachment(conversationId) {
+    return Boolean(this.#pending.get(id(conversationId))?.attachment);
+  }
+
+  #blobUrl(value, transfer) {
+    const url = new URL(value);
+    if (url.origin !== this.#origin || url.username || url.password || url.search || url.hash
+      || !url.pathname.startsWith('/v1/media/blob/' + transfer + '/')) throw new DesktopError('REQUEST_FAILED');
+    return url;
+  }
+
+  async sendAttachment(conversationId, filename, onProgress, poster) {
+    const conversation = id(conversationId);
+    if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
+    this.#sending.add(conversation);
+    try {
+      await this.#fixtureEndpoint();
+      const pending = this.#pending.get(conversation);
+      if (pending) {
+        if (!pending.attachment) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
+        transferProgress(onProgress, pending.attachmentType, 0)(0, 'confirm');
+        return await this.#commitDraft(conversation, pending);
+      }
+      const { size } = await stat(filename);
+      if (size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+      const progress = transferProgress(onProgress, mediaType(filename), size);
+      progress(0, 'prepare');
+      const source = await readFile(filename);
+      if (source.length > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+      const { bytes, metadata } = pack(source, filename, poster);
+      const upload = await this.#request('/v1/media/uploads', { method: 'POST', auth: true, body: {
+        conversation_id: conversation, ciphertext_size: bytes.length,
+        ciphertext_sha256: createHash('sha256').update(bytes).digest('hex'),
+      } });
+      const response = await fetch(this.#blobUrl(upload.upload_url, 'upload'), {
+        method: 'PUT', body: uploadChunks(bytes, progress), duplex: 'half',
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
+        redirect: 'error', signal: AbortSignal.timeout(120000),
+      }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
+      const version = response.headers.get('x-amz-version-id');
+      if (!response.ok || !version) throw new DesktopError('ATTACHMENT_NOT_READY', response.status);
+      progress(bytes.length, 'confirm');
+      await this.#request('/v1/media/uploads/' + id(upload.attachment_id) + '/complete', {
+        method: 'POST', auth: true, body: { object_version_id: version },
+      });
+      const draft = await this.#createDraft(conversation,
+        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id);
+      draft.attachmentType = metadata.type;
+      return await this.#commitDraft(conversation, draft);
+    } finally {
+      this.#sending.delete(conversation);
+    }
+  }
+
+  attachmentName(attachmentId) {
+    return this.#attachments.get(id(attachmentId))?.name ?? 'attachment';
+  }
+
+  async #attachmentBytes(attachmentId, preview, onProgress, inline = false, signal) {
+    await this.#fixtureEndpoint();
+    const entry = this.#attachments.get(id(attachmentId));
+    if (!entry || (inline && !canLoadInline(entry.type, entry.size)) ||
+        (preview && !canPreview(entry.type, entry.size))) throw new DesktopError('RESOURCE_NOT_FOUND');
+    const progress = transferProgress(onProgress, entry.type, entry.size);
+    progress(0, 'prepare');
+    const location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+    const timeout = AbortSignal.timeout(120000);
+    const response = await fetch(this.#blobUrl(location.download_url, 'download'), {
+      redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
+    if (!response.ok) throw new DesktopError('RESOURCE_NOT_FOUND', response.status);
+    try {
+      if (response.headers.get('content-length') !== String(entry.size + 16)) throw new Error('Invalid length');
+      const chunks = [];
+      let length = 0;
+      for await (const chunk of response.body) {
+        length += chunk.byteLength;
+        if (length > entry.size + 16) throw new Error('Invalid length');
+        chunks.push(chunk);
+        progress(length);
+      }
+      progress(length, 'confirm');
+      return { entry, bytes: unpack(Buffer.concat(chunks, length), entry) };
+    } catch {
+      throw new DesktopError('ATTACHMENT_NOT_READY');
+    }
+  }
+
+  async previewAttachment(id, onProgress, inline, signal) {
+    const { entry, bytes } = await this.#attachmentBytes(id, true, onProgress, inline, signal);
+    return { name: entry.name, type: entry.type, bytes };
+  }
+
+  async saveAttachment(id, filename, onProgress) {
+    const { bytes } = await this.#attachmentBytes(id, false, onProgress);
+    await writeFile(filename, bytes);
   }
 
   async send({ conversationId, message }) {
@@ -317,25 +449,34 @@ class DesktopApi {
     await this.#fixtureEndpoint();
     message = text(message, 1, 4000).trim();
     if (!message) throw new DesktopError('REQUEST_INVALID');
-    let draft = this.#pending.get(conversation);
+    const draft = this.#pending.get(conversation);
     if (draft && draft.text !== message) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
-    if (!draft) {
-      const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
-        conversation_id: conversation, claim_id: randomUUID(),
-      } });
-      if (!claim.bundles?.length) throw new DesktopError('KEY_PACKAGE_UNAVAILABLE');
-      const ciphertext = Buffer.from(message, 'utf8').toString('base64');
-      draft = { text: message, body: {
-        conversation_id: conversation, client_message_id: randomUUID(),
-        encryption_mode: 'E2EE', protocol_version: 1, device_set_version: claim.device_set_version,
-        envelopes: claim.bundles.map(bundle => ({ recipient_device_id: bundle.device_id, ciphertext })),
-      } };
-      this.#pending.set(conversation, draft);
-    }
+    return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message));
+  }
+
+  async #createDraft(conversation, message, attachment) {
+    const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
+      conversation_id: conversation, claim_id: randomUUID(),
+    } });
+    if (!claim.bundles?.length) throw new DesktopError('KEY_PACKAGE_UNAVAILABLE');
+    const ciphertext = Buffer.from(message, 'utf8').toString('base64');
+    const recipients = claim.bundles.map(bundle => bundle.device_id);
+    if (attachment) recipients.push(this.#session.device_id);
+    const draft = { text: message, attachment, body: {
+      conversation_id: conversation, client_message_id: randomUUID(),
+      encryption_mode: 'E2EE', protocol_version: 1, device_set_version: claim.device_set_version,
+      envelopes: recipients.map(recipient_device_id => ({ recipient_device_id, ciphertext })),
+      ...(attachment && { attachment_ids: [attachment] }),
+    } };
+    this.#pending.set(conversation, draft);
+    return draft;
+  }
+
+  async #commitDraft(conversation, draft) {
     try {
       const ack = await this.#request('/v1/messages', { method: 'POST', auth: true, body: draft.body });
       this.#pending.delete(conversation);
-      this.#local.set(ack.message_id, message);
+      this.#local.set(ack.message_id, draft.text);
       return ack;
     } catch (error) {
       if (error.status >= 400 && error.status < 500 && error.status !== 429) this.#pending.delete(conversation);

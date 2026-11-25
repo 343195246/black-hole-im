@@ -2,8 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart'
+    show SecretBoxAuthenticationError;
+
+import 'fixture_attachment.dart';
 
 typedef JsonObject = Map<String, dynamic>;
+typedef AttachmentProgress = void Function(int loaded, int total);
 
 String stringField(JsonObject value, String key) {
   final field = value[key];
@@ -66,6 +74,9 @@ class ImApiError implements Exception {
     'REGISTRATION_UNAVAILABLE' => '此手机号或用户名暂时无法注册。',
     'CONTACT_REQUIRED' => '请先添加对方为联系人。',
     'REQUEST_INVALID' => '请求字段有误，请检查后重试。',
+    'PAYLOAD_TOO_LARGE' => '图片或文件不能超过 100 MB。',
+    'ATTACHMENT_NOT_READY' => '附件校验失败或已不可用。',
+    'RESOURCE_NOT_FOUND' => '附件或资源已不可用。',
     'STATE_CONFLICT' => '当前记录状态已变更，请刷新后重试。',
     'FIXTURE_REQUIRED' => '此操作需要服务端开启联调模式。',
     'NETWORK' => '无法连接服务，请检查网络后重试。',
@@ -348,7 +359,7 @@ class ImApi {
     'GET',
     '/v1/conversations/${Uri.encodeComponent(conversation)}/messages',
     session: session,
-    query: {if (before != null) 'before_seq': before},
+    query: {'limit': '50', if (before != null) 'before_seq': before},
   );
 
   Future<void> markRead(Session session, String conversation, String seq) =>
@@ -362,8 +373,9 @@ class ImApi {
   Future<JsonObject> fixtureMessage(
     Session session,
     String conversation,
-    String text,
-  ) async {
+    String text, {
+    String? attachmentId,
+  }) async {
     await requireFixtureServer();
     final keys = await _request(
       'POST',
@@ -384,6 +396,7 @@ class ImApi {
       'encryption_mode': 'E2EE',
       'protocol_version': 1,
       'device_set_version': stringField(keys, 'device_set_version'),
+      if (attachmentId != null) 'attachment_ids': [attachmentId],
       'envelopes': [
         for (final device in devices.cast<JsonObject>())
           if (device['device_id'] != session.deviceId)
@@ -391,8 +404,154 @@ class ImApi {
               'recipient_device_id': stringField(device, 'device_id'),
               'ciphertext': payload,
             },
+        if (attachmentId != null)
+          {'recipient_device_id': session.deviceId, 'ciphertext': payload},
       ],
     };
+  }
+
+  static const _transferTimeout = Duration(minutes: 2);
+
+  Future<HttpClientResponse> _transfer(
+    String method,
+    String link, {
+    Uint8List? bytes,
+    AttachmentProgress? onProgress,
+  }) async {
+    final url = Uri.tryParse(link);
+    final operation = method == 'PUT' ? 'upload' : 'download';
+    if (url == null ||
+        !url.hasAuthority ||
+        url.scheme != baseUri.scheme ||
+        url.origin != baseUri.origin ||
+        url.userInfo.isNotEmpty ||
+        url.hasQuery ||
+        url.hasFragment ||
+        !url.path.startsWith('/v1/media/blob/$operation/')) {
+      throw const ImApiError('INVALID_RESPONSE');
+    }
+    try {
+      final request = await _client.openUrl(method, url).timeout(_timeout);
+      request.followRedirects = false;
+      if (bytes != null) {
+        request.headers.contentType = ContentType.binary;
+        request.contentLength = bytes.length;
+        Future<void> write() async {
+          await request.addStream(() async* {
+            for (var offset = 0; offset < bytes.length; offset += 65536) {
+              final end = min(offset + 65536, bytes.length);
+              yield Uint8List.sublistView(bytes, offset, end);
+              onProgress?.call(end, bytes.length);
+            }
+          }());
+        }
+
+        await write().timeout(
+          _transferTimeout,
+          onTimeout: () {
+            request.abort();
+            throw const ImApiError('NETWORK');
+          },
+        );
+      }
+      return await request.close().timeout(
+        _transferTimeout,
+        onTimeout: () {
+          request.abort();
+          throw const ImApiError('NETWORK');
+        },
+      );
+    } on IOException {
+      throw const ImApiError('NETWORK');
+    } on TimeoutException {
+      throw const ImApiError('NETWORK');
+    }
+  }
+
+  Future<JsonObject> prepareFixtureAttachment(
+    Session session,
+    String conversation,
+    Uint8List plain,
+    String filename, {
+    AttachmentProgress? onProgress,
+    Uint8List? poster,
+  }) async {
+    await requireFixtureServer();
+    if (plain.length > maxAttachmentSize)
+      throw const ImApiError('PAYLOAD_TOO_LARGE');
+    final attachment = await sealFixtureAttachment(
+      plain,
+      filename,
+      poster: poster,
+    );
+    final upload = await _request(
+      'POST',
+      '/v1/media/uploads',
+      session: session,
+      body: {
+        'conversation_id': conversation,
+        'ciphertext_size': attachment.bytes.length,
+        'ciphertext_sha256': sha256.convert(attachment.bytes).toString(),
+      },
+    );
+    final response = await _transfer(
+      'PUT',
+      stringField(upload, 'upload_url'),
+      bytes: attachment.bytes,
+      onProgress: onProgress,
+    );
+    final version = response.headers.value('x-amz-version-id');
+    await response.drain<void>().timeout(_timeout);
+    if (response.statusCode != 200 || version == null) {
+      throw ImApiError('ATTACHMENT_NOT_READY', status: response.statusCode);
+    }
+    final id = stringField(upload, 'attachment_id');
+    await _request(
+      'POST',
+      '/v1/media/uploads/${Uri.encodeComponent(id)}/complete',
+      session: session,
+      body: {'object_version_id': version},
+    );
+    final payload =
+        attachmentMarker + jsonEncode({...attachment.metadata, 'id': id});
+    return fixtureMessage(session, conversation, payload, attachmentId: id);
+  }
+
+  Future<Uint8List> downloadFixtureAttachment(
+    Session session,
+    FixtureAttachment attachment, {
+    AttachmentProgress? onProgress,
+  }) async {
+    await requireFixtureServer();
+    final data = await _request(
+      'GET',
+      '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
+      session: session,
+    );
+    final response = await _transfer('GET', stringField(data, 'download_url'));
+    final expected = attachment.size + 16;
+    if (response.statusCode != 200) {
+      await response.drain<void>().timeout(_timeout);
+      throw ImApiError('RESOURCE_NOT_FOUND', status: response.statusCode);
+    }
+    try {
+      final buffer = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(_timeout)) {
+        if (buffer.length + chunk.length > expected)
+          throw const FormatException();
+        buffer.add(chunk);
+        onProgress?.call(buffer.length, expected);
+      }
+      return await attachment.open(buffer.takeBytes());
+    } on FormatException {
+      throw const ImApiError('ATTACHMENT_NOT_READY');
+    } on SecretBoxAuthenticationError {
+      throw const ImApiError('ATTACHMENT_NOT_READY');
+    } on IOException {
+      throw const ImApiError('NETWORK');
+    } on TimeoutException {
+      throw const ImApiError('NETWORK');
+    }
   }
 
   Future<JsonObject> sendFixture(Session session, JsonObject body) async {

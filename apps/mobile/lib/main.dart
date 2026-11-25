@@ -4,9 +4,12 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'api/im_api.dart';
+import 'api/fixture_attachment.dart';
+import 'attachment_message.dart';
 
 const _ground = Color(0xfffbf7f8);
 const _ink = Color(0xff111827);
@@ -15,6 +18,18 @@ const _border = Color(0xffe5e7eb);
 const _accent = Color(0xffb8336a);
 const _accentSoft = Color(0xfffdf2f7);
 const _accentInk = Color(0xff6b1d3e);
+const _videoPosterChannel = MethodChannel('blackhole/video-poster');
+
+Future<Uint8List?> _videoPoster(String? path) async {
+  if (path == null) return null;
+  try {
+    return await _videoPosterChannel
+        .invokeMethod<Uint8List>('firstFrame', path)
+        .timeout(const Duration(seconds: 3));
+  } on Exception {
+    return null;
+  }
+}
 
 void main() {
   const fixture = !kReleaseMode && bool.fromEnvironment('IM_DEV_FIXTURES');
@@ -1136,19 +1151,41 @@ class _Conversation extends StatefulWidget {
   State<_Conversation> createState() => _ConversationState();
 }
 
-class _ConversationState extends State<_Conversation> {
+class _ConversationState extends State<_Conversation>
+    with WidgetsBindingObserver {
   final _composer = TextEditingController();
   final _ownMessages = <String, String>{};
+  final _inlinePlayback = InlineVideoPlayback();
+  final _messageIndex = <String, JsonObject>{};
+  var _messages = <JsonObject>[];
+  var _messagePositions = <Object, int>{};
+  String? _before;
+  String? _historyError;
+  String? _olderError;
+  bool _historyLoaded = false;
+  bool _loadingHistory = false;
+  bool _loadingOlder = false;
   JsonObject? _pending;
   bool _sending = false;
+  String? _uploadKind;
+  int? _uploadPercent;
   bool _fixture = false;
-  late Future<JsonObject> _history = _load();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_refresh());
     if (widget.api.allowFixture) unawaited(_checkFixture());
   }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _inlinePlayback.setForeground(state == AppLifecycleState.resumed);
+  }
+
+  @override
+  void didChangeMetrics() => _inlinePlayback.viewportChanged();
 
   Future<void> _checkFixture() async {
     try {
@@ -1161,38 +1198,131 @@ class _ConversationState extends State<_Conversation> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _inlinePlayback.dispose();
     _composer.dispose();
     super.dispose();
   }
 
-  Future<JsonObject> _load() async {
-    final page = await widget.api.history(widget.session, widget.id);
-    final items = resultItems(page);
-    if (items.isNotEmpty && items.first['seq'] is String) {
-      unawaited(
-        widget.api
-            .markRead(widget.session, widget.id, items.first['seq'] as String)
-            .catchError((Object _) {}),
-      );
-    }
-    return page;
-  }
+  Future<void> _refresh() => _loadHistory(older: false);
 
-  Future<void> _refresh() async {
-    final result = _load();
-    setState(() => _history = result);
+  Future<void> _loadHistory({required bool older}) async {
+    final before = older ? _before : null;
+    if (older ? _loadingOlder || before == null : _loadingHistory) return;
+    setState(() {
+      if (older) {
+        _loadingOlder = true;
+        _olderError = null;
+      } else {
+        _loadingHistory = true;
+        _historyError = null;
+      }
+    });
     try {
-      await result;
-    } on ImApiError {
-      // The message list owns the error display.
+      final page = await widget.api.history(
+        widget.session,
+        widget.id,
+        before: before,
+      );
+      if (!mounted || (older && _before != before)) return;
+      final items = resultItems(page);
+      setState(() {
+        // A disjoint latest page starts a new contiguous history window.
+        if (!older &&
+            _messageIndex.isNotEmpty &&
+            items.isNotEmpty &&
+            !items.any((row) => _messageIndex.containsKey(row['message_id']))) {
+          _messageIndex.clear();
+        }
+        if (older || _messageIndex.isEmpty) {
+          _before = page['next_before_seq'] as String?;
+          _olderError = null;
+        }
+        for (final row in items) {
+          if (row['message_id'] case final String id) _messageIndex[id] = row;
+        }
+        _messages = _messageIndex.values.toList()
+          ..sort((a, b) => _sequence(b).compareTo(_sequence(a)));
+        _messagePositions = {
+          for (final (index, row) in _messages.indexed)
+            row['message_id']!: index,
+        };
+        _historyLoaded = true;
+      });
+      if (!older && items.isNotEmpty && items.first['seq'] is String) {
+        final seq = items.first['seq'] as String;
+        unawaited(
+          widget.api
+              .markRead(widget.session, widget.id, seq)
+              .catchError((Object _) {}),
+        );
+      }
+    } on Exception catch (error) {
+      if (!mounted) return;
+      final message = error is ImApiError ? error.message : '无法加载，请刷新重试。';
+      setState(() {
+        if (older) {
+          _olderError = message;
+        } else {
+          _historyError = message;
+        }
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          if (older) {
+            _loadingOlder = false;
+          } else {
+            _loadingHistory = false;
+          }
+        });
+      }
     }
   }
 
-  Future<void> _send() async {
+  BigInt _sequence(JsonObject row) =>
+      BigInt.tryParse('${row['seq']}') ?? BigInt.zero;
+
+  Future<void> _send({FileType? pick}) async {
     final message = _composer.text.trim();
-    if (!_fixture || _sending || (_pending == null && message.isEmpty)) return;
+    if (!_fixture ||
+        _sending ||
+        (_pending == null && message.isEmpty && pick == null))
+      return;
     setState(() => _sending = true);
     try {
+      if (_pending == null && pick != null) {
+        final file = await FilePicker.pickFile(type: pick);
+        if (file == null || !mounted) return;
+        final type = attachmentMediaType(file.name);
+        setState(() {
+          _uploadKind = type?.startsWith('image/') == true
+              ? '图片'
+              : type?.startsWith('video/') == true
+              ? '视频'
+              : '文件';
+          _uploadPercent = null;
+        });
+        final size = await file.length();
+        if (size != null && size > maxAttachmentSize)
+          throw const ImApiError('PAYLOAD_TOO_LARGE');
+        final poster = type?.startsWith('video/') == true
+            ? await _videoPoster(file.path)
+            : null;
+        final bytes = await file.readAsBytes();
+        _pending = await widget.api.prepareFixtureAttachment(
+          widget.session,
+          widget.id,
+          bytes,
+          file.name,
+          poster: poster,
+          onProgress: (loaded, total) {
+            final percent = loaded * 100 ~/ total;
+            if (mounted && _uploadPercent != percent)
+              setState(() => _uploadPercent = percent);
+          },
+        );
+      }
       _pending ??= await widget.api.fixtureMessage(
         widget.session,
         widget.id,
@@ -1201,10 +1331,11 @@ class _ConversationState extends State<_Conversation> {
       final body = _pending!;
       final ack = await widget.api.sendFixture(widget.session, body);
       if (!mounted) return;
-      _ownMessages[stringField(ack, 'message_id')] = message;
+      if (body['attachment_ids'] == null)
+        _ownMessages[stringField(ack, 'message_id')] = message;
       setState(() {
         _pending = null;
-        _composer.clear();
+        if (body['attachment_ids'] == null) _composer.clear();
       });
       await _refresh();
     } on ImApiError catch (error) {
@@ -1216,9 +1347,84 @@ class _ConversationState extends State<_Conversation> {
       }
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(error.message)));
+    } on Exception {
+      if (mounted) _attachmentNotice('无法读取或上传所选文件。');
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted)
+        setState(() {
+          _sending = false;
+          _uploadKind = null;
+          _uploadPercent = null;
+        });
     }
+  }
+
+  void _attachmentNotice(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Widget _messageTile(JsonObject row) {
+    final content = _message(row);
+    final attachment = _fixture
+        ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
+        : null;
+    if (attachment != null) {
+      return AttachmentMessage(
+        key: ValueKey(attachment.id),
+        attachment: attachment,
+        api: widget.api,
+        session: widget.session,
+        inlinePlayback: _inlinePlayback,
+      );
+    }
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 2),
+      title: Text(content.startsWith(attachmentMarker) ? '附件详情不可用' : content),
+      subtitle: Text(
+        '${row['sender_user_id'] ?? ''}',
+        style: const TextStyle(color: _muted),
+      ),
+    );
+  }
+
+  Widget _historyList() {
+    if (!_historyLoaded) {
+      return SliverToBoxAdapter(
+        child: _historyError == null
+            ? const LinearProgressIndicator()
+            : _Status(_historyError!, error: true),
+      );
+    }
+    if (_messages.isEmpty) {
+      return const SliverToBoxAdapter(child: Text('暂无消息'));
+    }
+    return SliverList.builder(
+      itemCount: _messages.length + (_before != null ? 1 : 0),
+      findChildIndexCallback: (key) =>
+          key is ValueKey ? _messagePositions[key.value] : null,
+      itemBuilder: (context, index) {
+        if (index == _messages.length) {
+          return Column(
+            children: [
+              if (_olderError case final error?) _Status(error, error: true),
+              if (_loadingOlder)
+                const LinearProgressIndicator()
+              else
+                TextButton(
+                  onPressed: () => _loadHistory(older: true),
+                  child: Text(_olderError == null ? '加载更早消息' : '重试加载更早消息'),
+                ),
+            ],
+          );
+        }
+        final row = _messages[index];
+        return Column(
+          key: ValueKey(row['message_id']),
+          children: [_messageTile(row), const Divider(height: 1)],
+        );
+      },
+    );
   }
 
   String _message(JsonObject row) {
@@ -1258,29 +1464,65 @@ class _ConversationState extends State<_Conversation> {
     body: Column(
       children: [
         Expanded(
-          child: RefreshIndicator(
-            onRefresh: _refresh,
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.all(20),
-              children: [
-                if (_fixture) const _FixtureNotice(),
-                _Rows(
-                  rows: _history,
-                  empty: '暂无消息',
-                  builder: (row) => ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 2),
-                    title: Text(_message(row)),
-                    subtitle: Text(
-                      '${row['sender_user_id'] ?? ''}',
-                      style: const TextStyle(color: _muted),
+          child: NotificationListener<ScrollEndNotification>(
+            onNotification: (event) {
+              if (event.depth == 0 &&
+                  event.metrics.pixels > 0 &&
+                  event.metrics.extentAfter < 180 &&
+                  _olderError == null) {
+                scheduleMicrotask(() {
+                  if (mounted) unawaited(_loadHistory(older: true));
+                });
+              }
+              return false;
+            },
+            child: RefreshIndicator(
+              onRefresh: _refresh,
+              child: CustomScrollView(
+                reverse: true,
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
                     ),
+                    sliver: _historyList(),
                   ),
+                  if (_fixture)
+                    const SliverPadding(
+                      padding: EdgeInsets.fromLTRB(20, 20, 20, 0),
+                      sliver: SliverToBoxAdapter(child: _FixtureNotice()),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (_historyLoaded && _historyError != null)
+          _Status(_historyError!, error: true),
+        if (_uploadKind case final kind?)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _uploadPercent == null
+                      ? '准备上传$kind…'
+                      : _uploadPercent == 100
+                      ? '正在确认$kind…'
+                      : '上传$kind $_uploadPercent%',
+                ),
+                LinearProgressIndicator(
+                  value: _uploadPercent == null ? null : _uploadPercent! / 100,
+                  color: kind == '文件'
+                      ? Theme.of(context).colorScheme.onSurfaceVariant
+                      : _accent,
                 ),
               ],
             ),
           ),
-        ),
         if (_fixture && !widget.group)
           SafeArea(
             top: false,
@@ -1288,6 +1530,17 @@ class _ConversationState extends State<_Conversation> {
               padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
+                  PopupMenuButton<FileType>(
+                    tooltip: '添加媒体或文件',
+                    enabled: !_sending && _pending == null,
+                    icon: const Icon(Icons.attach_file),
+                    onSelected: (type) => _send(pick: type),
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(value: FileType.image, child: Text('图片')),
+                      PopupMenuItem(value: FileType.video, child: Text('视频')),
+                      PopupMenuItem(value: FileType.any, child: Text('文件')),
+                    ],
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _composer,
@@ -1301,7 +1554,7 @@ class _ConversationState extends State<_Conversation> {
                   ),
                   const SizedBox(width: 8),
                   FilledButton(
-                    onPressed: _sending ? null : _send,
+                    onPressed: _sending ? null : () => _send(),
                     child: Text(
                       _sending
                           ? '发送中…'

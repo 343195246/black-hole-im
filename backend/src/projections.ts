@@ -17,25 +17,28 @@ export type MessageView = Ack & {
 
 type MessageRow = Ack & {
   sender_user_id: string; sender_device_id: string; protocol_version: number;
-  recalled_at: Date | null; ciphertext: Buffer | null;
+  recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[];
 };
 
 const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
-  m.sender_user_id,m.sender_device_id,m.protocol_version,m.recalled_at,en.ciphertext FROM im.messages m
+  m.sender_user_id,m.sender_device_id,m.protocol_version,m.recalled_at,en.ciphertext,
+  ARRAY(SELECT a.id FROM im.message_attachments a WHERE a.app_id=m.app_id AND a.message_id=m.id ORDER BY a.id) AS attachment_ids
+  FROM im.messages m
   JOIN im.conversations c ON c.app_id=m.app_id AND c.id=m.conversation_id AND c.kind='DIRECT'
   LEFT JOIN im.message_envelopes en ON en.app_id=m.app_id AND en.message_id=m.id AND en.recipient_device_id=$3
   WHERE m.app_id=$1 AND (c.user_low_id=$2 OR c.user_high_id=$2)
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
 function messageView(row: MessageRow, p: Principal): MessageView {
-  const { ciphertext, recalled_at, ...fields } = row;
+  const { ciphertext, recalled_at, attachment_ids, ...fields } = row;
   const message = { ...fields, encryption_mode: 'E2EE' as const };
   if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
   if (ciphertext?.length) return {
-    ...message, content_state: 'AVAILABLE', attachment_ids: [],
+    ...message, content_state: 'AVAILABLE', attachment_ids,
     envelope: { recipient_device_id: p.device_id, ciphertext: ciphertext.toString('base64') },
   };
-  return { ...message, content_state: row.sender_device_id === p.device_id ? 'LOCAL_ONLY' : 'KEY_UNAVAILABLE' };
+  if (row.sender_device_id === p.device_id) return { ...message, content_state: 'LOCAL_ONLY', ...(attachment_ids.length ? { attachment_ids } : {}) };
+  return { ...message, content_state: 'KEY_UNAVAILABLE' };
 }
 
 export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false) {

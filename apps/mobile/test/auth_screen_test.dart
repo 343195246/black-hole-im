@@ -1,16 +1,22 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/main.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _PhoneApi extends ImApi {
-  _PhoneApi({this.profile})
+  _PhoneApi({this.profile, this.includeHistory = false})
     : super(
         baseUri: Uri.parse('https://test.invalid'),
         allowFixture: profile != null,
       );
 
   final String? profile;
+  final bool includeHistory;
+  final historyCursors = <String?>[];
+  final olderPage = Completer<void>();
   int activations = 0;
   String? phone;
   String? registeredWith;
@@ -58,17 +64,53 @@ class _PhoneApi extends ImApi {
 
   @override
   Future<JsonObject> conversations(Session session, {String? page}) async => {
-    'items': <JsonObject>[],
+    'items': <JsonObject>[
+      if (includeHistory)
+        {'conversation_id': 'fixture_chat', 'title': '测试会话', 'type': 'DIRECT'},
+    ],
   };
+
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+  }) async {
+    historyCursors.add(before);
+    if (before != null) await olderPage.future;
+    final newest = before == null ? 100 : int.parse(before) - 1;
+    return {
+      'next_before_seq': before == null ? '51' : null,
+      'items': List.generate(50, (index) {
+        final seq = newest - index;
+        return {
+          'message_id': 'message_$seq',
+          'seq': '$seq',
+          'envelope': {'ciphertext': base64Encode(utf8.encode('消息 $seq'))},
+        };
+      }),
+    };
+  }
+
+  @override
+  Future<void> markRead(
+    Session session,
+    String conversation,
+    String seq,
+  ) async {}
 }
 
 void main() {
-  Future<_PhoneApi> openAuth(WidgetTester tester, {String? profile}) async {
+  Future<_PhoneApi> openAuth(
+    WidgetTester tester, {
+    String? profile,
+    bool includeHistory = false,
+  }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final api = _PhoneApi(profile: profile);
+    final api = _PhoneApi(profile: profile, includeHistory: includeHistory);
     await tester.pumpWidget(BlackHoleApp(api: api));
     await tester.pumpAndSettle();
     return api;
@@ -239,4 +281,51 @@ void main() {
     expect(find.text('请输入有效的手机号'), findsOneWidget);
     expect(api.loginAccount, '+15551234567');
   });
+
+  testWidgets(
+    'chat starts at the latest page and keeps its position on older paging',
+    (tester) async {
+      final api = await openAuth(
+        tester,
+        profile: 'development',
+        includeHistory: true,
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('测试会话'));
+      await tester.pumpAndSettle();
+      expect(api.historyCursors, [null]);
+      expect(find.text('消息 100'), findsOneWidget);
+      expect(find.text('消息 51'), findsNothing);
+      expect(find.text('消息 50'), findsNothing);
+      final list = find.byType(CustomScrollView);
+      final position = tester
+          .state<ScrollableState>(
+            find.descendant(of: list, matching: find.byType(Scrollable)),
+          )
+          .position;
+      for (var step = 0; step < 12 && api.historyCursors.length == 1; step++) {
+        await tester.drag(list, const Offset(0, 400));
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+      expect(api.historyCursors, [null, '51']);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      final oldest = find.text('消息 51');
+      final pinned = tester.getTopLeft(oldest).dy;
+      api.olderPage.complete();
+      await tester.pumpAndSettle();
+      expect(api.historyCursors, [null, '51']);
+      expect(tester.getTopLeft(oldest).dy, closeTo(pinned, 1));
+      expect(position.maxScrollExtent, greaterThan(position.pixels + 500));
+    },
+  );
 }

@@ -1,0 +1,217 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:black_hole_im/api/fixture_attachment.dart';
+import 'package:black_hole_im/api/im_api.dart';
+import 'package:black_hole_im/attachment_message.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _PreviewApi extends ImApi {
+  _PreviewApi()
+    : super(baseUri: Uri.parse('https://fixture.invalid'), allowFixture: false);
+
+  final complete = Completer<Uint8List>();
+  final downloads = <String>[];
+
+  @override
+  Future<Uint8List> downloadFixtureAttachment(
+    Session session,
+    FixtureAttachment attachment, {
+    AttachmentProgress? onProgress,
+  }) {
+    downloads.add(attachment.id);
+    onProgress?.call(25, 100);
+    return complete.future;
+  }
+}
+
+void main() {
+  const session = Session('token', 'dev', DeviceStatus.active);
+  final png = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=',
+  );
+  testWidgets(
+    'media reports progress and opens an image viewer with pinch and swipe',
+    (tester) async {
+      final api = _PreviewApi();
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AttachmentMessage(
+              attachment: const FixtureAttachment(
+                'att',
+                'image.png',
+                820000,
+                'image/png',
+                [],
+                [],
+              ),
+              api: api,
+              session: session,
+            ),
+          ),
+        ),
+      );
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pump();
+        await tester.tap(find.bySemanticsLabel('查看图片'));
+      } finally {
+        semantics.dispose();
+      }
+      await tester.pump();
+      expect(find.text('下载图片 25%'), findsOneWidget);
+      api.complete.complete(png);
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsOneWidget);
+      final viewer = find.byType(InteractiveViewer);
+      expect(viewer, findsOneWidget);
+      expect(find.byTooltip('关闭媒体查看器'), findsOneWidget);
+      final center = tester.getCenter(viewer);
+      final left = await tester.startGesture(center - const Offset(40, 0));
+      final right = await tester.startGesture(center + const Offset(40, 0));
+      await left.moveBy(const Offset(-80, 0));
+      await right.moveBy(const Offset(80, 0));
+      await left.up();
+      await right.up();
+      await tester.pumpAndSettle();
+      final transform = tester
+          .widget<InteractiveViewer>(viewer)
+          .transformationController!;
+      expect(transform.value.getMaxScaleOnAxis(), greaterThan(1));
+      await tester.drag(viewer, const Offset(0, 150));
+      await tester.pumpAndSettle();
+      expect(viewer, findsOneWidget);
+      transform.value = transform.value.clone()..setIdentity();
+      await tester.pump();
+      await tester.drag(viewer, const Offset(0, 150));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('关闭媒体查看器'), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byTooltip('下载媒体'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'small images load into the message cover without opening a route',
+    (tester) async {
+      final api = _PreviewApi();
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AttachmentMessage(
+              attachment: const FixtureAttachment(
+                'att',
+                'image.png',
+                820,
+                'image/png',
+                [],
+                [],
+              ),
+              api: api,
+              session: session,
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(Image), findsNothing);
+      api.complete.complete(png);
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'only an eligible video crossing the viewport threshold starts loading',
+    (tester) async {
+      final api = _PreviewApi();
+      final playback = InlineVideoPlayback();
+      final scroll = ScrollController();
+      addTearDown(api.close);
+      addTearDown(playback.dispose);
+      addTearDown(scroll.dispose);
+      Widget video(String id, int size) => AttachmentMessage(
+        attachment: FixtureAttachment(id, '$id.mp4', size, 'video/mp4', [], []),
+        api: api,
+        session: session,
+        inlinePlayback: playback,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              height: 300,
+              child: ListView(
+                controller: scroll,
+                children: [
+                  const SizedBox(height: 340),
+                  video('small', 2000000),
+                  const SizedBox(height: 260),
+                  video('large', 9000000),
+                  const SizedBox(height: 400),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(api.downloads, isEmpty);
+      scroll.jumpTo(80);
+      await tester.pump();
+      expect(api.downloads, isEmpty);
+      scroll.jumpTo(220);
+      await tester.pump();
+      expect(api.downloads, ['small']);
+      expect(playback.value, isNotNull);
+      playback.setForeground(false);
+      expect(playback.value, isNull);
+      playback.setForeground(true);
+      expect(playback.value, isNotNull);
+      scroll.jumpTo(720);
+      await tester.pump();
+      expect(playback.value, isNull);
+      expect(api.downloads, ['small']);
+      api.complete.complete(Uint8List(0));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'documents show a format icon and formatted size without preview',
+    (tester) async {
+      final api = _PreviewApi();
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AttachmentMessage(
+              attachment: const FixtureAttachment(
+                'att',
+                'report.pdf',
+                1200,
+                null,
+                [],
+                [],
+              ),
+              api: api,
+              session: session,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('report.pdf'), findsOneWidget);
+      expect(find.text('PDF · 1.2 KB'), findsOneWidget);
+      expect(find.byIcon(Icons.picture_as_pdf_outlined), findsOneWidget);
+      expect(find.byTooltip('下载文件'), findsOneWidget);
+      expect(find.text('查看图片'), findsNothing);
+    },
+  );
+}
