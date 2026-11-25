@@ -28,13 +28,33 @@ const services = {
     ],
     defaults: { region: 'us-east-1' },
   },
+  apns: {
+    title: 'iOS APNs', provider: 'Apple Push Notification service',
+    credential: 'APNs 私钥文件', recipient: '测试设备令牌', file: '.p8', maxBytes: 4096,
+    fields: [
+      ['team_id', 'Team ID'], ['key_id', 'Key ID'],
+      ['bundle_id', 'Bundle ID'], ['environment', 'APNs 环境', 'environment'],
+    ],
+    defaults: { environment: 'sandbox' },
+  },
+  fcm: {
+    title: 'Android FCM', provider: 'Firebase Cloud Messaging',
+    credential: '服务账号 JSON 密钥', recipient: '测试设备令牌', file: '.json', maxBytes: 16384,
+    fields: [['project_id', 'Firebase 目标项目 ID']],
+    defaults: {},
+  },
 };
 const kinds = Object.keys(services);
+const pushKinds = ['apns', 'fcm'];
+const sections = ['sms', 'smtp', 'minio', 'push'];
 const kind = ref('sms');
+const lastPush = ref('apns');
 const rows = ref(kinds.map(kind => ({ kind, active: null, draft: null })));
 const selected = computed(() => rows.value.find(row => row.kind === kind.value));
 const current = computed(() => selected.value?.draft || selected.value?.active);
 const service = computed(() => services[kind.value]);
+const isPush = computed(() => pushKinds.includes(kind.value));
+const section = computed(() => isPush.value ? 'push' : kind.value);
 const values = ref({});
 const credential = ref('');
 const recipient = ref('');
@@ -67,15 +87,41 @@ function stateLabel(row) {
   return row.active ? '已启用' : '未配置';
 }
 
+function sectionState(id) {
+  if (id !== 'push') return stateLabel(rows.value.find(row => row.kind === id));
+  const lanes = rows.value.filter(row => pushKinds.includes(row.kind));
+  const active = lanes.filter(row => row.active).length;
+  if (active === 2) return '双端已启用';
+  if (active === 1) return '单端已启用';
+  return lanes.some(row => row.draft) ? '有待处理草稿' : '未配置';
+}
+
 function resetForm() {
   values.value = savedValues();
   credential.value = recipient.value = '';
 }
 
 function select(next) {
-  kind.value = next;
+  kind.value = next === 'push' ? lastPush.value : next;
+  if (isPush.value) lastPush.value = kind.value;
   error.value = notice.value = '';
   resetForm();
+}
+
+function importCredential(event) {
+  const input = event.currentTarget;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  void run('credential', async () => {
+    credential.value = '';
+    if (!file.size || file.size > service.value.maxBytes) {
+      error.value = '凭证文件为空或过大，请选择原始密钥文件。';
+      return;
+    }
+    credential.value = (await file.text()).trim();
+    if (!credential.value) error.value = '凭证文件为空。';
+  });
 }
 
 function reportError(cause, signingIn = false) {
@@ -113,7 +159,10 @@ async function run(action, work) {
 }
 
 async function reload() {
-  rows.value = await api.list();
+  const currentRows = await api.list();
+  rows.value = kinds.map(kind => currentRows.find(row => row.kind === kind) ?? {
+    kind, active: null, draft: null, missing: true,
+  });
   resetForm();
 }
 
@@ -159,11 +208,19 @@ function save() {
 function testDraft() {
   const body = { revision: selected.value.draft.revision, recipient: recipient.value.trim() };
   void run('test', async () => {
+    if (isPush.value) recipient.value = '';
     const result = demo ? { ...selected.value.draft, tested_at: new Date().toISOString(), test_passed: true }
       : await api.test(kind.value, body, session.value.csrf_token);
     selected.value.draft = result;
-    if (!result.test_passed) error.value = '连接测试未通过。请核对地址、权限和凭证。';
-    else notice.value = demo ? '演示测试通过。' : '连接测试通过。';
+    if (!result.test_passed) {
+      error.value = isPush.value
+        ? '推送测试未通过。请核对设备令牌、密钥及项目或环境。'
+        : '连接测试未通过。请核对地址、权限和凭证。';
+    } else if (demo) {
+      notice.value = '演示测试通过。';
+    } else {
+      notice.value = isPush.value ? '供应商已接受测试推送，请在设备上确认。' : '连接测试通过。';
+    }
   });
 }
 
@@ -207,50 +264,66 @@ onMounted(() => {
     </div>
     <div class="service-layout">
       <div class="panel service-list" aria-label="连接服务">
-        <button v-for="row in rows" :key="row.kind" type="button" :disabled="!!busy" :aria-pressed="row.kind === kind" @click="select(row.kind)">
-          <span><strong>{{ services[row.kind].title }}</strong><small>{{ services[row.kind].provider }}</small></span>
-          <span class="service-state" :data-active="stateLabel(row) === '已启用'">{{ stateLabel(row) }}</span>
+        <button v-for="id in sections" :key="id" type="button" :disabled="!!busy" :aria-pressed="id === section" @click="select(id)">
+          <span><strong>{{ id === 'push' ? '消息推送' : services[id].title }}</strong><small>{{ id === 'push' ? 'APNs / FCM' : services[id].provider }}</small></span>
+          <span class="service-state" :data-active="sectionState(id).endsWith('已启用')">{{ sectionState(id) }}</span>
         </button>
       </div>
       <section class="panel service-editor" aria-labelledby="service-editor-heading">
         <header class="service-editor-head">
-          <div><h2 id="service-editor-heading">{{ service.title }}</h2><p class="service-muted">{{ service.provider }}</p></div>
+          <div><h2 id="service-editor-heading">{{ isPush ? '消息推送' : service.title }}</h2><p class="service-muted">{{ service.provider }}</p></div>
           <span class="service-state" :data-active="stateLabel(selected) === '已启用'">{{ stateLabel(selected) }}</span>
         </header>
-        <dl class="service-versions">
-          <div><dt>已启用版本</dt><dd>{{ selected.active ? 'v' + selected.active.revision : '—' }}</dd></div>
-          <div><dt>草稿版本</dt><dd>{{ selected.draft ? 'v' + selected.draft.revision : '—' }}</dd></div>
-          <div><dt>最近测试</dt><dd>{{ current?.tested_at ? date.format(new Date(current.tested_at)) : '—' }}</dd></div>
-        </dl>
-        <form class="service-settings" @submit.prevent="save">
-          <label v-for="[name, label, type] in service.fields" :key="name" :class="{ 'service-full': type === 'textarea' }">
-            <span>{{ label }}</span>
-            <select v-if="type === 'security'" v-model="values[name]" :disabled="!!busy">
-              <option value="starttls">STARTTLS</option><option value="tls">TLS</option>
-            </select>
-            <textarea v-else-if="type === 'textarea'" v-model="values[name]" rows="2" maxlength="512" :disabled="!!busy"></textarea>
-            <input v-else v-model="values[name]" :type="type === 'port' ? 'text' : (type || 'text')" :inputmode="type === 'port' ? 'numeric' : undefined" maxlength="512" :disabled="!!busy">
-            <small v-if="name === 'template'">用 <code>{code}</code> 表示验证码位置。</small>
-          </label>
-          <label class="service-full">
-            <span>{{ service.credential }}</span>
-            <input v-model="credential" type="password" autocomplete="new-password" maxlength="4096" :disabled="!!busy"
-              :placeholder="current?.credential_set ? '已设置，留空沿用' : '填写访问凭证'">
-          </label>
-          <div class="service-form-actions"><button class="button primary" :disabled="!!busy || !changed">{{ busy === 'save' ? '保存中…' : '保存草稿' }}</button></div>
-        </form>
-        <form class="service-test" @submit.prevent="testDraft">
-          <label v-if="service.recipient"><span>{{ service.recipient }}</span>
-            <input v-model="recipient" :type="kind === 'sms' ? 'tel' : 'email'" required :disabled="!!busy" :placeholder="kind === 'sms' ? '+8613800000000' : 'team@example.org'">
-          </label>
-          <div v-else class="service-muted">通过版本化桶写入并清理测试对象。</div>
-          <div class="service-form-actions">
-            <button class="button" :disabled="!!busy || !canTest">{{ busy === 'test' ? '测试中…' : '测试连接' }}</button>
-            <button class="button" type="button" :disabled="!!busy || !canEnable" @click="enable">{{ busy === 'enable' ? '启用中…' : '启用版本' }}</button>
-          </div>
-        </form>
-        <p v-if="notice" class="service-result" role="status">{{ notice }}</p>
-        <p v-if="error" class="service-result inline-error" role="alert">{{ error }}</p>
+        <div v-if="isPush" class="service-provider-options" role="group" aria-label="推送渠道">
+          <button v-for="provider in pushKinds" :key="provider" class="button" type="button" :disabled="!!busy"
+            :aria-pressed="provider === kind" @click="select(provider)">
+            {{ services[provider].title }} <small>{{ stateLabel(rows.find(row => row.kind === provider)) }}</small>
+          </button>
+        </div>
+        <p v-if="selected.missing" class="service-result service-muted">请更新后端后再配置此渠道。</p>
+        <template v-else>
+          <dl class="service-versions">
+            <div><dt>已启用版本</dt><dd>{{ selected.active ? 'v' + selected.active.revision : '—' }}</dd></div>
+            <div><dt>草稿版本</dt><dd>{{ selected.draft ? 'v' + selected.draft.revision : '—' }}</dd></div>
+            <div><dt>最近测试</dt><dd>{{ current?.tested_at ? date.format(new Date(current.tested_at)) : '—' }}</dd></div>
+          </dl>
+          <form class="service-settings" @submit.prevent="save">
+            <label v-for="[name, label, type] in service.fields" :key="name" :class="{ 'service-full': type === 'textarea' }">
+              <span>{{ label }}</span>
+              <select v-if="type === 'security'" v-model="values[name]" :disabled="!!busy">
+                <option value="starttls">STARTTLS</option><option value="tls">TLS</option>
+              </select>
+              <select v-else-if="type === 'environment'" v-model="values[name]" :disabled="!!busy">
+                <option value="sandbox">沙盒</option><option value="production">生产</option>
+              </select>
+              <textarea v-else-if="type === 'textarea'" v-model="values[name]" rows="2" maxlength="512" :disabled="!!busy"></textarea>
+              <input v-else v-model="values[name]" :type="type === 'port' ? 'text' : (type || 'text')" :inputmode="type === 'port' ? 'numeric' : undefined" maxlength="512" :disabled="!!busy">
+              <small v-if="name === 'template'">用 <code>{code}</code> 表示验证码位置。</small>
+            </label>
+            <label :key="kind" class="service-full">
+              <span>{{ service.credential }}</span>
+              <input v-if="service.file" type="file" :accept="service.file" :disabled="!!busy" @change="importCredential">
+              <input v-else v-model="credential" type="password" autocomplete="new-password" maxlength="4096" :disabled="!!busy"
+                :placeholder="current?.credential_set ? '已设置，留空沿用' : '填写访问凭证'">
+              <small v-if="service.file">{{ credential ? '已选择凭证文件，保存草稿后生效。'
+                : current?.credential_set ? '已设置凭证，选择新文件可替换。' : '请选择 ' + service.file + ' 密钥文件。' }}</small>
+            </label>
+            <div class="service-form-actions"><button class="button primary" :disabled="!!busy || !changed">{{ busy === 'save' ? '保存中…' : '保存草稿' }}</button></div>
+          </form>
+          <form class="service-test" @submit.prevent="testDraft">
+            <label v-if="service.recipient"><span>{{ service.recipient }}</span>
+              <input v-model="recipient" :type="isPush ? 'password' : kind === 'sms' ? 'tel' : 'email'"
+                autocomplete="off" required :disabled="!!busy" :placeholder="isPush ? '填写当前渠道的设备令牌' : kind === 'sms' ? '+8613800000000' : 'team@example.org'">
+            </label>
+            <div v-else class="service-muted">通过版本化桶写入并清理测试对象。</div>
+            <div class="service-form-actions">
+              <button class="button" :disabled="!!busy || !canTest">{{ busy === 'test' ? '测试中…' : isPush ? '发送测试推送' : '测试连接' }}</button>
+              <button class="button" type="button" :disabled="!!busy || !canEnable" @click="enable">{{ busy === 'enable' ? '启用中…' : '启用版本' }}</button>
+            </div>
+          </form>
+          <p v-if="notice" class="service-result" role="status">{{ notice }}</p>
+          <p v-if="error" class="service-result inline-error" role="alert">{{ error }}</p>
+        </template>
       </section>
     </div>
   </section>

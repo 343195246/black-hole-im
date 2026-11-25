@@ -2,14 +2,17 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { S3Client, DeleteObjectCommand, GetBucketVersioningCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import nodemailer from 'nodemailer';
 import { fail, invalid } from './core.js';
+import { prepareApnsProbe, prepareFcmProbe } from './push-probes.js';
 
-export const serviceKinds = ['sms', 'smtp', 'minio'] as const;
+export const serviceKinds = ['sms', 'smtp', 'minio', 'apns', 'fcm'] as const;
 export type ServiceKind = typeof serviceKinds[number];
 export type Settings = Record<string, string>;
 export const settingNames: Record<ServiceKind, string[]> = {
   sms: ['account_sid', 'sender', 'template'],
   smtp: ['host', 'port', 'security', 'sender', 'username'],
   minio: ['endpoint', 'bucket', 'region', 'access_key_id'],
+  apns: ['team_id', 'key_id', 'bundle_id', 'environment'],
+  fcm: ['project_id'],
 };
 
 const phone = /^\+[1-9][0-9]{1,14}$/;
@@ -38,6 +41,8 @@ function destination(host: string, port: number) {
 
 export function prepareProbe(kind: ServiceKind, values: Settings, credential: string, recipient: string) {
   if (!credential) throw invalid();
+  if (kind === 'apns') return prepareApnsProbe(values, credential, recipient);
+  if (kind === 'fcm') return prepareFcmProbe(values, credential, recipient);
   if (kind === 'sms') {
     if (!/^AC[0-9a-f]{32}$/i.test(values.account_sid) || !phone.test(values.sender) ||
         !phone.test(recipient) || !values.template.includes('{code}')) throw invalid();

@@ -22,6 +22,7 @@ pwsh -File scripts/init-db.ps1
 | [0004 手机注册、账号恢复及附件版本](../../backend/migrations/0004_phone_recovery_and_attachment_versions.sql) | 已验证手机号、用途隔离的验证码、恢复码、身份代次和不可变对象版本 |
 | [0005 后台授权与移动通知](../../backend/migrations/0005_admin_access_and_notifications.sql) | OIDC 主体、独立会话、逐应用审核授权、令牌代次和异步投递 |
 | [0006 服务配置](../../backend/migrations/0006_service_configuration.sql) | 短信、SMTP、MinIO 的草稿、测试结果和启用版本 |
+| [0007 消息推送配置](../../backend/migrations/0007_push_service_configuration.sql) | 将 APNs 和 FCM 纳入服务配置版本管理 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

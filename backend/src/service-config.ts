@@ -159,7 +159,8 @@ export class ServiceConfigAdmin {
   save(req: Request, kind: ServiceKind, previous: number, raw: unknown, secret: string) {
     const actor = this.session(req, true).subject_id;
     const settings = normalizeSettings(kind, raw);
-    if (previous < 0 || Buffer.byteLength(secret) > 4096) throw invalid();
+    const credentialLimit = kind === 'fcm' ? 16384 : 4096;
+    if (previous < 0 || Buffer.byteLength(secret) > credentialLimit) throw invalid();
     return this.db.mutate(async tx => {
       const latest = await this.latest(tx, kind);
       if (previous !== (latest?.revision ?? 0)) throw this.conflict();

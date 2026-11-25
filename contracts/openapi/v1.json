@@ -2450,11 +2450,11 @@
       "get": {
         "operationId":"listServiceConfiguration","summary":"读取草稿和启用版本摘要","tags":["服务配置"],
         "security":[{"serviceConfigSession":[]}],
-        "responses":{"200":{"description":"短信、SMTP 和 MinIO 的配置摘要。只返回凭证是否已设置。"},"401":{"$ref":"#/components/responses/Unauthorized"}}
+        "responses":{"200":{"description":"短信、SMTP、MinIO、APNs 和 FCM 的配置摘要。只返回凭证是否已设置。"},"401":{"$ref":"#/components/responses/Unauthorized"}}
       }
     },
     "/v1/admin/service-configuration/{kind}": {
-      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio","apns","fcm"]}}],
       "put": {
         "operationId":"saveServiceConfiguration","summary":"保存新的配置草稿","tags":["服务配置"],
         "security":[{"serviceConfigSession":[]}],
@@ -2464,7 +2464,7 @@
       }
     },
     "/v1/admin/service-configuration/{kind}/test": {
-      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio","apns","fcm"]}}],
       "post": {
         "operationId":"testServiceConfiguration","summary":"测试当前配置草稿","tags":["服务配置"],
         "security":[{"serviceConfigSession":[]}],
@@ -2474,7 +2474,7 @@
       }
     },
     "/v1/admin/service-configuration/{kind}/enable": {
-      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio"]}}],
+      "parameters":[{"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":["sms","smtp","minio","apns","fcm"]}}],
       "post": {
         "operationId":"enableServiceConfiguration","summary":"启用通过测试的草稿版本","tags":["服务配置"],
         "security":[{"serviceConfigSession":[]}],
