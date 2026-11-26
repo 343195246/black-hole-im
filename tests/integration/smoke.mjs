@@ -319,7 +319,8 @@ const membersPath = groupPath + '/members';
 const ownerGroup = await request(groupPath, { token: sender.token });
 assert.equal(ownerGroup.role, 'OWNER');
 assert.equal(ownerGroup.self_user_id, sender.userId);
-assert.deepEqual((await request(membersPath, { token: sender.token })).items, [{ user_id: sender.userId, role: 'OWNER' }]);
+assert.deepEqual((await request(membersPath, { token: sender.token })).items,
+  [{ user_id: sender.userId, role: 'OWNER', username: sender.username }]);
 assert.ok((await request('/v1/conversations', { token: sender.token })).items
   .some(item => item.conversation_id === group.conversation_id && item.group_id === group.group_id &&
     item.type === 'GROUP' && item.group_name === 'Fixture group'));
@@ -636,6 +637,74 @@ try {
   await rmdir(cloudDirectory);
 }
 console.log('Passed: default cloud history on a newly authorized device, separate E2EE history, and recalled cloud content.');
+
+{
+  const create = (type, name) => request('/v1/groups', { method: 'POST', token: sender.token, status: 201,
+    body: { type, name, description: '', encryption_mode: 'CLOUD' } });
+  const room = await create('GROUP', 'Cloud group ' + suffix);
+  const channel = await create('CHANNEL', 'Channel ' + suffix);
+  const groupApi = '/v1/groups/' + room.group_id;
+  const channelApi = '/v1/groups/' + channel.group_id;
+  const history = conversationId => '/v1/conversations/' + conversationId + '/messages';
+  const send = (token, conversation, content, extra = {}, status = 201) => request('/v1/messages', { method: 'POST', token, status,
+    body: { conversation_id: conversation, client_message_id: randomUUID(), encryption_mode: 'CLOUD', protocol_version: 1, cloud_content: content, ...extra } });
+  await send(sender.token, room.conversation_id, 'Before joining');
+  await request(groupApi + '/settings', { method: 'PATCH', token: sender.token, status: 204, body: { join_approval: true } });
+  const link = await request(groupApi + '/links', { method: 'POST', token: sender.token, status: 201, body: { hours: 24 } });
+  const linkPath = '/v1/room-links/' + link.token;
+  assert.equal((await request(linkPath, { token: recipient.token })).join_approval, true);
+  assert.equal((await request(linkPath + '/join', { method: 'POST', token: recipient.token })).pending, true);
+  await request(history(room.conversation_id), { token: recipient.token, status: 404 });
+  const pending = await request(groupApi + '/requests', { token: sender.token });
+  assert.equal(pending.items[0].user_id, recipient.userId);
+  await request(groupApi + '/requests/' + recipient.userId + '/decision', { method: 'POST', token: sender.token, status: 204, body: { decision: 'ACCEPT' } });
+  await request(groupApi + '/links', { method: 'DELETE', token: sender.token, status: 204 });
+  await request(linkPath, { token: recipient.token, status: 404 });
+  assert.deepEqual((await request(history(room.conversation_id), { token: recipient.token })).items, []);
+  const topic = await request(groupApi + '/topics', { method: 'POST', token: sender.token, status: 201, body: { name: 'Releases' } });
+  const topicMessage = await send(recipient.token, room.conversation_id, 'Topic message', { topic_id: topic.topic_id });
+  await send(sender.token, room.conversation_id, 'Group reply', { topic_id: topic.topic_id, reply_message_id: topicMessage.message_id });
+  const topicHistory = await request(history(room.conversation_id) + '?topic_id=' + topic.topic_id, { token: recipient.token });
+  assert.deepEqual(topicHistory.items.map(item => item.cloud_content), ['Group reply', 'Topic message']);
+  const sameRoomOnAnotherDevice = await request(history(room.conversation_id), { token: laterDevice.token });
+  assert.deepEqual(sameRoomOnAnotherDevice.items.map(item => item.cloud_content), ['Group reply', 'Topic message']);
+  await request(groupApi + '/settings', { method: 'PATCH', token: sender.token, status: 204, body: { slow_seconds: 60 } });
+  await send(recipient.token, room.conversation_id, 'Slow mode blocked', {}, 429);
+  await request(groupApi + '/settings', { method: 'PATCH', token: sender.token, status: 204, body: { slow_seconds: 0 } });
+
+  const post = await send(sender.token, channel.conversation_id, 'An announcement');
+  const publicName = 'news_' + suffix;
+  await request(channelApi + '/settings', { method: 'PATCH', token: sender.token, status: 204,
+    body: { public_name: publicName, discussion_group_id: room.group_id } });
+  const found = await request('/v1/room-directory?q=' + publicName, { token: recipient.token });
+  assert.equal(found.items[0].group_id, channel.group_id);
+  await request(channelApi + '/join', { method: 'POST', token: recipient.token });
+  const postHistory = await request(history(channel.conversation_id), { token: recipient.token });
+  assert.equal(postHistory.items[0].cloud_content, 'An announcement');
+  assert.equal(postHistory.items[0].sender_user_id, channel.group_id);
+  assert.deepEqual((await request(channelApi + '/members', { token: recipient.token })).items, []);
+  await send(recipient.token, channel.conversation_id, 'Forbidden post', {}, 403);
+  const attachDenied = { conversation_id: channel.conversation_id, ciphertext_size: 8, ciphertext_sha256: '0'.repeat(64) };
+  await request('/v1/media/uploads', { method: 'POST', token: recipient.token, status: 403, body: attachDenied });
+  const rolePath = channelApi + '/members/' + recipient.userId + '/role';
+  await request(rolePath, { method: 'PUT', token: sender.token, body: { role: 'ADMIN' } });
+  await send(recipient.token, channel.conversation_id, 'Authorized administrator post');
+  await request(rolePath, { method: 'PUT', token: sender.token, body: { role: 'MEMBER' } });
+  await send(recipient.token, channel.conversation_id, 'Forbidden after demotion', {}, 403);
+  await request('/v1/messages/' + post.message_id + '/post', { method: 'PATCH', token: sender.token, body: { content: 'Edited announcement' } });
+  await request(channelApi + '/pin', { method: 'PUT', token: sender.token, status: 204, body: { message_id: post.message_id } });
+  assert.equal((await request(channelApi, { token: recipient.token })).pinned_message_id, post.message_id);
+  const discussion = await request('/v1/messages/' + post.message_id + '/discussion', { token: recipient.token });
+  assert.equal(discussion.conversation_id, room.conversation_id);
+  const comment = await send(recipient.token, room.conversation_id, 'A comment', { reply_message_id: post.message_id });
+  const thread = await request(history(room.conversation_id) + '?reply_to=' + post.message_id, { token: recipient.token });
+  assert.deepEqual(thread.items.map(item => item.message_id), [comment.message_id]);
+  assert.ok((await request(history(room.conversation_id), { token: sender.token })).items.some(item => item.message_id === comment.message_id));
+  await request(groupApi + '/members/' + recipient.userId, { method: 'DELETE', token: sender.token, status: 204 });
+  await request(history(room.conversation_id), { token: recipient.token, status: 404 });
+  await request('/v1/messages/' + post.message_id + '/discussion', { token: recipient.token, status: 404 });
+  console.log('Passed: cloud group membership and history, topics, public channel publishing, moderation, and linked comments.');
+}
 
 const settingsPath = '/v1/conversations/' + opened.conversation_id + '/settings';
 assert.deepEqual(await request(settingsPath, { method: 'PATCH', token: recipient.token,

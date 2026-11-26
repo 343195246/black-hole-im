@@ -1,7 +1,7 @@
 import { Injectable, Module } from '@nestjs/common';
 import { createHash, createHmac } from 'node:crypto';
 import {
-  Database, FixtureConfig, counter, fail, first, identifier, invalid, missing, newId, pageLimit, required, sortedPair, uuid,
+  ApiError, Database, FixtureConfig, counter, fail, first, identifier, invalid, missing, newId, pageLimit, required, sortedPair, uuid,
   type Principal, type Queryable,
 } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
@@ -10,6 +10,7 @@ import { conversationList, loadMessage, messageHistory, type Ack } from './proje
 import { cloudMessageKey, sealText } from './sealed-text.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
+import { assertRoomPublisher, conversationAccess, counterpart, roomRecipients } from './room-access.js';
 
 type Direct = { id: string; user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string; encryption_mode: 'CLOUD' | 'E2EE' };
 type PublicKey = { device_id: string; public_identity: Buffer; fingerprint: string; protocol_version: number; identity_generation: string };
@@ -24,13 +25,16 @@ export const sendInput = fields({
   device_set_version: string, attachment_ids: array(string),
   envelopes: array(fields({ recipient_device_id: string, ciphertext: bytes })),
   cloud_content: optional(string),
+  reply_message_id: optional(string),
+  topic_id: optional(string),
 });
-export type SendMessage = Omit<ReturnType<typeof sendInput>, 'cloud_content'> & { cloud_content?: string };
+export type SendMessage = Partial<Pick<ReturnType<typeof sendInput>, 'cloud_content' | 'reply_message_id' | 'topic_id'>> &
+  Omit<ReturnType<typeof sendInput>, 'cloud_content' | 'reply_message_id' | 'topic_id'>;
 
 export function canonicalDirect(req: SendMessage) {
   const clientId = uuid(req.client_message_id);
   const attachments = req.attachment_ids;
-  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || req.cloud_content !== undefined || attachments.length > 10
+  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || req.cloud_content !== undefined || req.reply_message_id !== undefined || req.topic_id !== undefined || attachments.length > 10
     || new Set(attachments).size !== attachments.length || attachments.some(id => !identifier.test(id))) throw invalid();
   if (req.protocol_version !== 1) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Unsupported protocol version.');
   const version = counter(req.device_set_version);
@@ -51,11 +55,14 @@ function canonicalCloud(req: SendMessage, key?: Buffer) {
   const attachments = req.attachment_ids;
   if (!identifier.test(req.conversation_id) || !content?.trim() || Buffer.byteLength(content) > 64 * 1024 ||
       req.device_set_version || req.envelopes.length || attachments.length > 10 ||
+      (req.reply_message_id !== undefined && !identifier.test(req.reply_message_id)) ||
+      (req.topic_id !== undefined && !identifier.test(req.topic_id)) ||
       new Set(attachments).size !== attachments.length || attachments.some(id => !identifier.test(id))) throw invalid();
   if (req.protocol_version !== 1) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Unsupported protocol version.');
   if (!key) throw fail(503, 'CLOUD_KEY_UNAVAILABLE', 'Cloud message storage is unavailable.');
   const fingerprint = createHmac('sha256', key).update('cloud-request-v1\0')
-    .update(JSON.stringify([clientId, req.conversation_id, 'CLOUD', 1, attachments, content])).digest();
+    .update(JSON.stringify([clientId, req.conversation_id, 'CLOUD', 1, attachments, content,
+      ...(req.reply_message_id || req.topic_id ? [req.reply_message_id ?? null, req.topic_id ?? null] : [])])).digest();
   return { clientId, fingerprint, cloudContent: content, key };
 }
 
@@ -176,9 +183,25 @@ export class Messages {
         if (!request_fingerprint.equals(fingerprint)) throw fail(409, 'IDEMPOTENCY_CONFLICT', 'Message identifier already used.');
         return { created: false, value: { ...ack, client_message_id: clientId } };
       }
-      const d = await this.direct(tx, p.user_id, req.conversation_id);
-      await this.social.assertFriends(tx, p.user_id, peer(d, p.user_id));
+      const d = await conversationAccess(tx, app, p, req.conversation_id);
+      if (d.kind === 'DIRECT') await this.social.assertFriends(tx, p.user_id, counterpart(d, p.user_id));
+      else assertRoomPublisher(d);
       if (d.encryption_mode !== req.encryption_mode) throw fail(409, 'STATE_CONFLICT', 'Message mode differs from the conversation mode.');
+      if (req.topic_id) await required(tx, 'SELECT id FROM im.room_topics WHERE app_id=$1 AND group_id=$2 AND id=$3', [app, d.group_id, req.topic_id]);
+      if (req.reply_message_id) {
+        const target = await loadMessage(tx, app, p, req.reply_message_id);
+        if (!target || target.recalled_at || d.kind !== 'GROUP') throw missing();
+        if (target.conversation_id !== d.id) {
+          const discussion = await this.discussionRoom(tx, p, target.conversation_id);
+          if (discussion.id !== d.id || req.topic_id) throw missing();
+        } else if ((target.topic_id ?? undefined) !== req.topic_id) throw missing();
+      }
+      if (d.kind === 'GROUP' && d.role === 'MEMBER' && d.slow_seconds) {
+        const latest = await first<{ remaining: number }>(tx, `SELECT ceil(extract(epoch FROM committed_at+$4*interval '1 second'-now()))::int AS remaining
+          FROM im.messages WHERE app_id=$1 AND conversation_id=$2 AND sender_user_id=$3
+            AND committed_at>now()-$4*interval '1 second' ORDER BY seq DESC LIMIT 1`, [app, d.id, p.user_id, d.slow_seconds]);
+        if (latest) throw new ApiError(429, 'RATE_LIMITED', 'Slow mode is active.', latest.remaining);
+      }
       if (direct) {
         if (direct.version !== BigInt(d.device_set_version)) throw fail(409, 'DEVICE_SET_STALE', 'Refresh the device set.');
         const expected = await this.keys(tx, d, p);
@@ -194,9 +217,9 @@ export class Messages {
         'UPDATE im.conversations SET last_seq=last_seq+1 WHERE app_id=$1 AND id=$2 RETURNING last_seq', [app, d.id]);
       const { committed_at } = await required<{ committed_at: Date }>(tx, `
         INSERT INTO im.messages(app_id,id,conversation_id,seq,sender_user_id,sender_device_id,
-        client_message_id,request_fingerprint,protocol_version,device_set_version,encryption_mode,cloud_content)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING committed_at`,
-      [app, id, d.id, seq, p.user_id, p.device_id, clientId, fingerprint, req.protocol_version, direct?.version ?? null, d.encryption_mode, contents]);
+        client_message_id,request_fingerprint,protocol_version,device_set_version,encryption_mode,cloud_content,reply_message_id,topic_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING committed_at`,
+      [app, id, d.id, seq, p.user_id, p.device_id, clientId, fingerprint, req.protocol_version, direct?.version ?? null, d.encryption_mode, contents, req.reply_message_id ?? null, req.topic_id ?? null]);
       for (const envelope of req.envelopes) {
         await tx.query('INSERT INTO im.message_envelopes(app_id,message_id,recipient_device_id,ciphertext) VALUES($1,$2,$3,$4)',
           [app, id, envelope.recipient_device_id, envelope.ciphertext]);
@@ -209,37 +232,89 @@ export class Messages {
         [app, d.id, p.device_id, req.attachment_ids, id]);
         if (bound.rowCount !== req.attachment_ids.length) throw fail(409, 'ATTACHMENT_NOT_READY', 'Attachment unavailable.');
       }
-      await this.sync.emit(tx, 'message.receive', id, {}, d.user_low_id, d.user_high_id);
+      await this.sync.emit(tx, 'message.receive', id, {}, ...await roomRecipients(tx, app, d));
       return { created: true, value: { client_message_id: clientId, message_id: id, conversation_id: d.id, seq, committed_at } };
     });
   }
 
   async history(p: Principal, id: string, query: URLSearchParams) {
     const q = this.db.pool;
-    await this.direct(q, p.user_id, id);
+    const app = this.config.app;
+    const room = await conversationAccess(q, app, p, id);
     const limit = pageLimit(query);
     const before = query.get('before_seq');
-    const items = await messageHistory(q, this.config.app, p, id, before ? counter(before) : null, limit + 1, this.cloudKey);
+    const topic = query.get('topic_id');
+    const reply = query.get('reply_to');
+    if (topic) await required(q, 'SELECT id FROM im.room_topics WHERE app_id=$1 AND group_id=$2 AND id=$3', [app, room.group_id, topic]);
+    if (reply && (await this.discussion(p, reply)).id !== id) throw missing();
+    const items = await messageHistory(q, app, p, id, before ? counter(before) : null, limit + 1, this.cloudKey, topic, reply);
     return { items: items.slice(0, limit), next_before_seq: items.length > limit ? items[limit - 1].seq : null };
+  }
+
+  private async discussionRoom(q: Queryable, p: Principal, channel: string) {
+    const app = this.config.app;
+    const room = await required<{ conversation_id: string; name: string }>(q, `SELECT discussion.id AS conversation_id,g.name
+      FROM im.conversations c JOIN im.groups ch ON ch.app_id=c.app_id AND ch.id=c.group_id
+      JOIN im.conversations discussion ON discussion.app_id=ch.app_id AND discussion.group_id=ch.discussion_group_id
+      JOIN im.groups g ON g.app_id=discussion.app_id AND g.id=discussion.group_id
+      WHERE c.app_id=$1 AND c.id=$2 AND c.kind='CHANNEL'`, [app, channel]);
+    const access = await conversationAccess(q, app, p, room.conversation_id);
+    return { ...access, name: room.name, can_send: access.role !== 'MEMBER' || access.members_can_send === true };
+  }
+
+  async discussion(p: Principal, id: string) {
+    const q = this.db.pool;
+    const message = await loadMessage(q, this.config.app, p, id);
+    if (!message || message.recalled_at) throw missing();
+    const room = await this.discussionRoom(q, p, message.conversation_id);
+    const { id: conversation_id, group_id, name, role, can_send } = room;
+    return { id: conversation_id, conversation_id, group_id, name, role, can_send, type: 'GROUP', encryption_mode: 'CLOUD' };
+  }
+
+  async get(p: Principal, id: string) {
+    const message = await loadMessage(this.db.pool, this.config.app, p, id, false, { key: this.cloudKey });
+    if (!message) throw missing();
+    return message;
   }
 
   async recall(p: Principal, id: string) {
     const app = this.config.app;
     const recalled_at = await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      const m = await loadMessage(tx, app, p, id, true);
+      const m = await loadMessage(tx, app, p, id);
       if (!m) throw missing();
+      const d = await conversationAccess(tx, app, p, m.conversation_id);
+      const manager = d.role === 'OWNER' || d.role === 'ADMIN';
+      if (!m.is_own && !manager) throw missing();
       if (m.recalled_at) return m.recalled_at;
-      if (Date.now() - m.committed_at.getTime() > 120000) throw fail(409, 'RECALL_WINDOW_EXPIRED', 'Recall window expired.');
-      const d = await this.direct(tx, p.user_id, m.conversation_id);
+      if (!manager && Date.now() - m.committed_at.getTime() > 120000) throw fail(409, 'RECALL_WINDOW_EXPIRED', 'Recall window expired.');
       const { recalled_at } = await required<{ recalled_at: Date }>(tx,
         'UPDATE im.messages SET recalled_at=now(),cloud_content=NULL WHERE app_id=$1 AND id=$2 RETURNING recalled_at', [app, id]);
       await tx.query('DELETE FROM im.message_envelopes WHERE app_id=$1 AND message_id=$2', [app, id]);
+      if (d.group_id) await tx.query('UPDATE im.groups SET pinned_message_id=NULL WHERE app_id=$1 AND id=$2 AND pinned_message_id=$3', [app, d.group_id, id]);
       await this.sync.emit(tx, 'message.recall', id, { message_id: id, conversation_id: m.conversation_id, seq: m.seq, recalled_at },
-        d.user_low_id, d.user_high_id);
+        ...await roomRecipients(tx, app, d));
       return recalled_at;
     });
     return { message_id: id, recalled_at };
+  }
+
+  editPost(p: Principal, id: string, content: string) {
+    if (!content.trim() || Buffer.byteLength(content) > 64 * 1024) throw invalid();
+    const app = this.config.app;
+    const key = this.cloudKey;
+    if (!key) throw fail(503, 'CLOUD_KEY_UNAVAILABLE', 'Cloud message storage is unavailable.');
+    return this.db.mutate(async tx => {
+      await this.identity.sessionPrincipal(tx, p.session_id);
+      const m = await loadMessage(tx, app, p, id);
+      if (!m || m.recalled_at || m.attachment_ids?.length) throw missing();
+      const d = await conversationAccess(tx, app, p, m.conversation_id);
+      if (d.kind !== 'CHANNEL') throw missing();
+      assertRoomPublisher(d);
+      await tx.query('UPDATE im.messages SET cloud_content=$3,edited_at=now() WHERE app_id=$1 AND id=$2', [app, id, sealText(key, content, id)]);
+      await this.sync.emit(tx, 'message.edited', id, { editor_user_id: p.user_id }, ...await roomRecipients(tx, app, d));
+      return { message_id: id };
+    });
   }
 
   async remove(p: Principal, id: string) {
@@ -261,7 +336,7 @@ export class Messages {
     const app = this.config.app;
     const read_through_seq = await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      const d = await this.direct(tx, p.user_id, id);
+      const d = await conversationAccess(tx, app, p, id);
       if (read > BigInt(d.last_seq)) throw invalid();
       const existing = await required<{ read_through_seq: string }>(tx, `
         SELECT read_through_seq FROM im.conversation_user_state WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3`, [app, id, p.user_id]);
@@ -269,7 +344,8 @@ export class Messages {
       const { read_through_seq } = await required<{ read_through_seq: string }>(tx, `
         UPDATE im.conversation_user_state SET read_through_seq=$4 WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 RETURNING read_through_seq`,
       [app, id, p.user_id, read]);
-      await this.sync.emit(tx, 'message.read', id, { conversation_id: id, read_through_seq, reader_user_id: p.user_id }, d.user_low_id, d.user_high_id);
+      await this.sync.emit(tx, 'message.read', id, { conversation_id: id, read_through_seq, reader_user_id: p.user_id },
+        ...(d.kind === 'DIRECT' ? [d.user_low_id, d.user_high_id] : [p.user_id]));
       return read_through_seq;
     });
     return { conversation_id: id, read_through_seq };
@@ -281,7 +357,8 @@ export class Messages {
       await this.identity.sessionPrincipal(tx, p.session_id);
       const m = await loadMessage(tx, app, p, id);
       if (!m) throw missing();
-      if (m.content_state !== 'AVAILABLE' || m.sender_user_id === p.user_id) throw fail(403, 'FORBIDDEN', 'Delivery unavailable.');
+      const room = await conversationAccess(tx, app, p, m.conversation_id);
+      if (room.kind === 'CHANNEL' || m.content_state !== 'AVAILABLE' || m.is_own) throw fail(403, 'FORBIDDEN', 'Delivery unavailable.');
       const { pending } = await required<{ pending: boolean }>(tx,
         `SELECT NOT EXISTS(SELECT 1 FROM im.message_receipts mr
         JOIN im.user_devices d ON d.app_id=mr.app_id AND d.id=mr.device_id

@@ -1,7 +1,8 @@
 part of 'main.dart';
 
 class _CreateGroupDialog extends StatefulWidget {
-  const _CreateGroupDialog();
+  const _CreateGroupDialog({this.channel = false});
+  final bool channel;
 
   @override
   State<_CreateGroupDialog> createState() => _CreateGroupDialogState();
@@ -14,14 +15,16 @@ class _CreateGroupDialogState extends State<_CreateGroupDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
-    title: const Text('新建群聊'),
+    title: Text(widget.channel ? '新建频道' : '新建群聊'),
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         TextField(
           autofocus: true,
           maxLength: 80,
-          decoration: const InputDecoration(labelText: '群名称'),
+          decoration: InputDecoration(
+            labelText: widget.channel ? '频道名称' : '群名称',
+          ),
           onChanged: (value) => setState(() => _name = value.trim()),
         ),
         TextField(
@@ -53,11 +56,17 @@ class _GroupDetails extends StatefulWidget {
     required this.session,
     required this.id,
     required this.updates,
+    this.channel = false,
+    this.openConversation,
+    this.showOpen = true,
   });
   final ImApi api;
   final Session session;
   final String id;
+  final bool channel;
   final Stream<RealtimeUpdate>? updates;
+  final ValueChanged<JsonObject>? openConversation;
+  final bool showOpen;
 
   @override
   State<_GroupDetails> createState() => _GroupDetailsState();
@@ -191,13 +200,124 @@ class _GroupDetailsState extends State<_GroupDetails> {
     _ => '成员',
   };
 
+  Future<void> _topics(JsonObject group) async {
+    final result = await showDialog<JsonObject>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('群话题'),
+        scrollable: true,
+        content: _Rows(
+          rows: widget.api.roomTopics(widget.session, widget.id),
+          empty: '暂无话题',
+          builder: (topic) => ListTile(
+            title: Text(stringField(topic, 'name')),
+            onTap: () => Navigator.pop(context, topic),
+          ),
+        ),
+      ),
+    );
+    if (result != null && mounted)
+      widget.openConversation?.call({
+        ...group,
+        'topic_id': result['topic_id'],
+        'topic_title': '${group['name']} · ${result['name']}',
+      });
+  }
+
+  Future<void> _requests() async {
+    if (_busy) return;
+    final choice = await showDialog<(String, String)>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('加入审批'),
+        scrollable: true,
+        content: _Rows(
+          rows: widget.api.roomRequests(widget.session, widget.id),
+          empty: '暂无待审核申请',
+          builder: (row) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(_usernameLabel(row['username'])),
+              Wrap(
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, (
+                      stringField(row, 'user_id'),
+                      'ACCEPT',
+                    )),
+                    child: const Text('批准'),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, (
+                      stringField(row, 'user_id'),
+                      'REJECT',
+                    )),
+                    child: const Text('拒绝'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (choice != null && mounted)
+      await _run(
+        () => widget.api.decideRoomRequest(
+          widget.session,
+          widget.id,
+          choice.$1,
+          choice.$2,
+        ),
+      );
+  }
+
+  Future<void> _bindDiscussion() async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('选择讨论群'),
+        scrollable: true,
+        content: Column(
+          children: [
+            ListTile(
+              title: const Text('取消绑定'),
+              onTap: () => Navigator.pop(context, ''),
+            ),
+            _Rows(
+              rows: widget.api.conversations(widget.session),
+              empty: '暂无可绑定的云群聊',
+              transform: (rows) => rows.where(
+                (row) =>
+                    row['type'] == 'GROUP' &&
+                    row['encryption_mode'] == 'CLOUD' &&
+                    row['role'] == 'OWNER',
+              ),
+              builder: (row) => ListTile(
+                title: Text(_conversationTitle(row)),
+                onTap: () =>
+                    Navigator.pop(context, stringField(row, 'group_id')),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice != null && mounted)
+      await _run(
+        () => widget.api.configureRoom(widget.session, widget.id, {
+          'discussion_group_id': choice,
+        }),
+      );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: const Text('群资料'),
+      title: Text(widget.channel ? '频道资料' : '群资料'),
       actions: [
         IconButton(
-          tooltip: '举报群聊',
+          tooltip: widget.channel ? '举报频道' : '举报群聊',
           onPressed: () => _openReport(
             context,
             widget.api,
@@ -208,7 +328,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
           icon: const Icon(Icons.flag_outlined),
         ),
         IconButton(
-          tooltip: '刷新群资料',
+          tooltip: widget.channel ? '刷新频道资料' : '刷新群资料',
           onPressed: _busy ? null : _reload,
           icon: const Icon(Icons.refresh),
         ),
@@ -235,9 +355,24 @@ class _GroupDetailsState extends State<_GroupDetails> {
         final owner = role == 'OWNER';
         final manager = owner || role == 'ADMIN';
         final self = group['self_user_id'];
+        final channel = group['type'] == 'CHANNEL';
+        final cloud = group['encryption_mode'] == 'CLOUD';
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [
+            if (group['avatar_png'] case final String avatar)
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: ClipOval(
+                  child: Image.memory(
+                    base64Decode(avatar),
+                    width: 52,
+                    height: 52,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const Icon(Icons.group_outlined),
+                  ),
+                ),
+              ),
             Text(
               '${group['name'] ?? widget.id}',
               style: Theme.of(context).textTheme.headlineSmall,
@@ -249,23 +384,224 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 child: Text(description),
               ),
             const SizedBox(height: 12),
-            _Status(
-              group['crypto_state'] == 'READY'
-                  ? '当前版本提供群成员管理，群消息收发尚未开放。'
-                  : '正在等待群密钥。当前可管理群成员。',
-            ),
+            if (cloud)
+              Text(
+                '${channel ? '频道' : '云群聊'} · ${group['member_count'] ?? members.length} ${channel ? '位订阅者' : '位成员'}',
+              ),
+            if (!cloud)
+              _Status(
+                group['crypto_state'] == 'READY'
+                    ? '当前版本提供群成员管理，群消息收发尚未开放。'
+                    : '正在等待群密钥。当前可管理群成员。',
+              ),
+            if (cloud && widget.showOpen && widget.openConversation != null)
+              FilledButton(
+                onPressed: () => widget.openConversation!(group),
+                child: Text(channel ? '打开频道' : '打开聊天'),
+              ),
+            if (cloud && manager) ...[
+              ListTile(
+                title: const Text('加入审批'),
+                onTap: _busy ? null : _requests,
+              ),
+              if (!channel)
+                ListTile(
+                  title: const Text('新建话题'),
+                  onTap: _busy
+                      ? null
+                      : () async {
+                          final value = await _roomText(context, '话题名称');
+                          if (value != null &&
+                              value.trim().isNotEmpty &&
+                              mounted)
+                            await _run(
+                              () => widget.api.createRoomTopic(
+                                widget.session,
+                                widget.id,
+                                value.trim(),
+                              ),
+                            );
+                        },
+                ),
+              ListTile(
+                title: const Text('复制邀请链接'),
+                onTap: _busy
+                    ? null
+                    : () => _run(() async {
+                        final link = await widget.api.createRoomLink(
+                          widget.session,
+                          widget.id,
+                        );
+                        await Clipboard.setData(
+                          ClipboardData(
+                            text:
+                                'blackhole://invite/${stringField(link, 'token')}',
+                          ),
+                        );
+                      }, notice: '已复制邀请链接，有效期 24 小时'),
+              ),
+              ListTile(
+                title: const Text('撤销邀请链接'),
+                onTap: _busy
+                    ? null
+                    : () async {
+                        if (await _confirmOperation(context, '撤销所有邀请链接') &&
+                            mounted) {
+                          await _run(
+                            () => widget.api.revokeRoomLinks(
+                              widget.session,
+                              widget.id,
+                            ),
+                            notice: '已撤销邀请链接',
+                          );
+                        }
+                      },
+              ),
+            ],
+            if (cloud && owner) ...[
+              ListTile(
+                title: const Text('更换头像'),
+                onTap: _busy
+                    ? null
+                    : () async {
+                        final pic = await FilePicker.pickFile(
+                          type: FileType.custom,
+                          allowedExtensions: ['png'],
+                        );
+                        if (pic == null || !mounted) return;
+                        final size = await pic.length();
+                        if (!mounted) return;
+                        if (size != null && size > 32768) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('请选择 32 KB 以内的 PNG')),
+                          );
+                          return;
+                        }
+                        final bytes = await pic.readAsBytes();
+                        if (mounted)
+                          await _run(
+                            () => widget.api.configureRoom(
+                              widget.session,
+                              widget.id,
+                              {'avatar_png': base64Encode(bytes)},
+                            ),
+                          );
+                      },
+              ),
+              SwitchListTile(
+                title: const Text('加入需审批'),
+                value: group['join_approval'] == true,
+                onChanged: _busy
+                    ? null
+                    : (value) => _run(
+                        () => widget.api.configureRoom(
+                          widget.session,
+                          widget.id,
+                          {'join_approval': value},
+                        ),
+                      ),
+              ),
+              if (channel)
+                ListTile(
+                  title: const Text('绑定讨论群'),
+                  onTap: _busy ? null : _bindDiscussion,
+                ),
+              ListTile(
+                title: const Text('公开名称'),
+                subtitle: Text(
+                  group['public_name'] == null
+                      ? '私有'
+                      : '@${group['public_name']}',
+                ),
+                onTap: _busy
+                    ? null
+                    : () async {
+                        final name = await _roomText(
+                          context,
+                          '公开名称（留空设为私有）',
+                          initial: group['public_name'] as String? ?? '',
+                        );
+                        if (name != null && mounted)
+                          await _run(
+                            () => widget.api.configureRoom(
+                              widget.session,
+                              widget.id,
+                              {'public_name': name.trim()},
+                            ),
+                          );
+                      },
+              ),
+              if (!channel) ...[
+                SwitchListTile(
+                  title: const Text('新成员可查看历史'),
+                  value: group['full_history'] == true,
+                  onChanged: _busy
+                      ? null
+                      : (value) => _run(
+                          () => widget.api.configureRoom(
+                            widget.session,
+                            widget.id,
+                            {'full_history': value},
+                          ),
+                        ),
+                ),
+                SwitchListTile(
+                  title: const Text('允许成员发言'),
+                  value: group['members_can_send'] == true,
+                  onChanged: _busy
+                      ? null
+                      : (value) => _run(
+                          () => widget.api.configureRoom(
+                            widget.session,
+                            widget.id,
+                            {'members_can_send': value},
+                          ),
+                        ),
+                ),
+                ListTile(
+                  title: const Text('慢速模式'),
+                  subtitle: Text('${group['slow_seconds'] ?? 0} 秒'),
+                  onTap: _busy
+                      ? null
+                      : () async {
+                          final value = await _roomText(
+                            context,
+                            '发言间隔秒数（0 为关闭）',
+                            initial: '${group['slow_seconds'] ?? 0}',
+                          );
+                          final seconds = int.tryParse(value ?? '');
+                          if (seconds != null && mounted)
+                            await _run(
+                              () => widget.api.configureRoom(
+                                widget.session,
+                                widget.id,
+                                {'slow_seconds': seconds},
+                              ),
+                            );
+                        },
+                ),
+              ],
+            ],
+            if (cloud && !channel && widget.openConversation != null)
+              ListTile(
+                title: const Text('群话题'),
+                onTap: _busy ? null : () => _topics(group),
+              ),
             const SizedBox(height: 16),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text('群成员 · ${members.length}'),
-              trailing: manager
-                  ? TextButton.icon(
-                      onPressed: _busy ? null : () => _invite(members),
-                      icon: const Icon(Icons.person_add_outlined),
-                      label: const Text('邀请好友'),
-                    )
-                  : null,
-            ),
+            if (!channel || manager)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '${channel ? '订阅者' : '群成员'} · ${group['member_count'] ?? members.length}',
+                ),
+                trailing: manager
+                    ? TextButton.icon(
+                        onPressed: _busy ? null : () => _invite(members),
+                        icon: const Icon(Icons.person_add_outlined),
+                        label: const Text('邀请好友'),
+                      )
+                    : null,
+              ),
             for (final member in members)
               _memberTile(member, owner: owner, manager: manager, self: self),
             if (!owner && self is String)
@@ -273,7 +609,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 onPressed: _busy
                     ? null
                     : () => _memberAction(self, '退出群聊', leaving: true),
-                child: const Text('退出群聊'),
+                child: Text(channel ? '取消订阅' : '退出群聊'),
               ),
           ],
         );
@@ -320,6 +656,40 @@ class _GroupDetailsState extends State<_GroupDetails> {
   }
 }
 
+Future<String?> _roomText(
+  BuildContext context,
+  String title, {
+  String initial = '',
+  String? hint,
+}) async {
+  var value = initial;
+  return showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: Text(title),
+      content: TextFormField(
+        initialValue: initial,
+        autofocus: true,
+        maxLines: 3,
+        maxLength: 4000,
+        decoration: InputDecoration(hintText: hint),
+        onChanged: (text) => value = text,
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, value),
+          child: const Text('确认'),
+        ),
+      ],
+    ),
+  );
+}
+
 class _GroupContactPicker extends StatefulWidget {
   const _GroupContactPicker({
     required this.api,
@@ -361,10 +731,7 @@ class _GroupContactPickerState extends State<_GroupContactPicker> {
           return token is String && token.isNotEmpty
               ? TextButton(
                   onPressed: () => setState(() {
-                    _page = widget.api.contacts(
-                      widget.session,
-                      page: token,
-                    );
+                    _page = widget.api.contacts(widget.session, page: token);
                   }),
                   child: const Text('下一页'),
                 )

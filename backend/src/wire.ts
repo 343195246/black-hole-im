@@ -20,6 +20,8 @@ type ClientFrame = {
     attachmentIds?: string[];
     direct?: { deviceSetVersion?: string; envelopes?: { recipientDeviceId?: string; ciphertext?: Uint8Array }[] };
     cloudContent?: string;
+    replyMessageId?: string;
+    topicId?: string;
   };
   messageDelivered?: { messageId?: string };
   messageRead?: { conversationId?: string; readThroughSeq?: string };
@@ -88,6 +90,8 @@ export function directFromWire(command: ClientFrame): SendMessage {
     encryption_mode: message.encryptionMode ?? '', protocol_version: message.protocolVersion ?? 0,
     attachment_ids: message.attachmentIds ?? [], device_set_version: message.direct ? message.direct.deviceSetVersion ?? '0' : '',
     ...(message.cloudContent !== undefined && { cloud_content: message.cloudContent }),
+    ...(message.replyMessageId && { reply_message_id: message.replyMessageId }),
+    ...(message.topicId && { topic_id: message.topicId }),
     envelopes: (message.direct?.envelopes ?? []).map(e => ({
       recipient_device_id: e.recipientDeviceId ?? '', ciphertext: Buffer.from(e.ciphertext ?? []),
     })),
@@ -136,6 +140,10 @@ export function eventFrame(event: StreamEvent) {
         ...(m.envelope && { envelope: { recipientDeviceId: m.envelope.recipient_device_id, ciphertext: m.envelope.ciphertext } }),
         ...(m.recalled_at && { recalledAt: timestamp(m.recalled_at) }),
         ...(m.cloud_content !== undefined && { cloudContent: m.cloud_content }),
+        ...(m.sender_username && { senderUsername: m.sender_username }),
+        ...(m.edited_at && { editedAt: timestamp(m.edited_at) }),
+        ...(m.reply_message_id && { replyMessageId: m.reply_message_id }),
+        ...(m.topic_id && { topicId: m.topic_id }),
       } }, undefined, event);
     }
     case 'message.read': {

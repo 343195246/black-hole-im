@@ -45,7 +45,7 @@ export class Sync {
     const items: StreamEvent[] = [];
     for (const { position, target_id, ...event } of rows.slice(0, limit)) {
       after = BigInt(position);
-      if (event.event === 'message.receive') {
+      if (event.event === 'message.receive' || event.event === 'message.edited') {
         const message = await loadMessage(q, app, p, target_id, false, { key: this.cloudKey });
         if (!message) continue;
         event.data = message;

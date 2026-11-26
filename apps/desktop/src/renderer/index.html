@@ -92,6 +92,7 @@
           <button type="button" data-filter="unread" aria-pressed="false">未读</button>
           <button type="button" data-filter="direct" aria-pressed="false">单聊</button>
           <button type="button" data-filter="group" aria-pressed="false">群聊</button>
+          <button type="button" data-filter="channel" aria-pressed="false">频道</button>
         </div>
       </div>
       <form id="search-form" class="search-form" hidden>
@@ -100,9 +101,14 @@
         <button type="submit">搜索</button>
       </form>
       <form id="create-group" class="search-form group-form" hidden>
+        <label>类型<select name="type"><option value="GROUP">云群聊</option><option value="CHANNEL">频道</option></select></label>
         <label>群名称<input name="name" maxlength="80" required></label>
         <label>群描述<input name="description" maxlength="500"></label>
         <button type="submit">创建群聊</button>
+      </form>
+      <form id="join-room" class="search-form group-form" hidden>
+        <label>查找或加入<input name="query" placeholder="@公开名称或邀请链接" maxlength="256" required></label>
+        <button type="submit">查找</button>
       </form>
       <p class="feedback directory-feedback" id="directory-feedback" role="status"></p>
       <div id="directory-list" class="directory-list"></div>
@@ -111,16 +117,22 @@
       <header class="thread-heading">
         <button type="button" id="back" class="quiet" aria-label="返回会话列表">返回</button>
         <span id="thread-avatar" class="avatar" aria-hidden="true" hidden></span>
-        <div class="thread-identity"><h2 id="thread-title" tabindex="-1">消息</h2><p id="thread-meta" class="meta"></p></div>
+        <div class="thread-identity"><h1 id="thread-title" tabindex="-1">消息</h1><p id="thread-meta" class="meta"></p></div>
         <button type="button" id="thread-pinned" class="quiet" hidden>置顶</button>
         <button type="button" id="thread-muted" class="quiet" hidden>免打扰</button>
+        <button type="button" id="thread-room" class="quiet" hidden>资料</button>
+        <button type="button" id="thread-parent" class="quiet" hidden>返回频道</button>
         <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
       </header>
+      <button id="thread-pin" class="quiet" type="button" hidden>查看置顶消息</button>
+      <button id="thread-origin" class="quiet" type="button" hidden>查看频道帖子</button>
       <div id="timeline" class="timeline" role="log" aria-label="消息记录">
         <p class="empty thread-placeholder">选择会话查看消息</p>
       </div>
       <form id="composer" class="composer" hidden>
+        <button type="button" id="reply-target" class="quiet" hidden>取消回复</button>
         <div class="compose-controls">
+          <button type="button" id="mention-member" class="quiet" title="提及成员" aria-label="提及成员" hidden>@</button>
           <button type="button" id="send-attachment">添加附件</button>
           <label class="visually-hidden" for="message">输入消息</label>
           <textarea id="message" placeholder="输入消息" rows="2" maxlength="4000" aria-describedby="compose-hint" required></textarea>
@@ -177,6 +189,7 @@
     <div class="group-body">
       <p id="group-description"></p>
       <p id="group-state" class="meta"></p>
+      <div id="room-actions" class="row-actions"></div>
       <form id="invite-group" class="search-form group-form" hidden>
         <label>邀请好友<input name="userId" list="group-friends" placeholder="选择好友或输入用户 ID" required></label>
         <datalist id="group-friends"></datalist>
@@ -185,6 +198,13 @@
       <p id="group-feedback" class="feedback" role="status"></p>
       <div id="group-members"></div>
     </div>
+  </dialog>
+  <dialog id="room-input" class="account-dialog" aria-labelledby="room-input-title">
+    <form method="dialog" class="group-body report-form">
+      <h2 id="room-input-title"></h2>
+      <textarea id="room-input-value" aria-labelledby="room-input-title" maxlength="4000" rows="3"></textarea>
+      <div class="row-actions"><button value="cancel">取消</button><button value="save" class="primary">确认</button></div>
+    </form>
   </dialog>
   <dialog id="report-dialog" aria-labelledby="report-title">
     <header class="viewer-toolbar">

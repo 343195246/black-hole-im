@@ -787,7 +787,8 @@ enum _ChatFilter {
   all('全部'),
   unread('未读'),
   direct('单聊'),
-  group('群聊');
+  group('群聊'),
+  channel('频道');
 
   const _ChatFilter(this.label);
   final String label;
@@ -924,6 +925,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     bool group = false,
     String? peer,
     String encryptionMode = 'E2EE',
+    JsonObject? room,
   }) async {
     FocusScope.of(context).unfocus();
     await Navigator.of(context).push<void>(
@@ -934,6 +936,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           id: id,
           title: title,
           group: group,
+          room: room,
           peer: peer,
           encryptionMode: encryptionMode,
           realtime: _realtime?.updates,
@@ -958,7 +961,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         }
       }, '会话已更新');
 
-  Future<void> _openGroup(String id) async {
+  Future<void> _openGroup(String id, {bool channel = false}) async {
     FocusScope.of(context).unfocus();
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -966,30 +969,122 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           api: api,
           session: session,
           id: id,
+          channel: channel,
           updates: _realtime?.updates,
+          openConversation: (room) {
+            Navigator.of(context).pop();
+            final channel = room['type'] == 'CHANNEL';
+            unawaited(
+              _chat(
+                stringField(room, 'conversation_id'),
+                '${room['topic_title'] ?? room['name']}',
+                group: true,
+                encryptionMode: 'CLOUD',
+                room: {
+                  ...room,
+                  'can_send':
+                      room['role'] != 'MEMBER' ||
+                      !channel && room['members_can_send'] == true,
+                },
+              ),
+            );
+          },
         ),
       ),
     );
     if (mounted) await _reload();
   }
 
-  Future<void> _createGroup() async {
+  Future<void> _createGroup({bool channel = false}) async {
     if (_creatingGroup) return;
     final draft = await showDialog<(String, String)>(
       context: context,
-      builder: (_) => const _CreateGroupDialog(),
+      builder: (_) => _CreateGroupDialog(channel: channel),
     );
     if (!mounted || draft == null) return;
     setState(() => _creatingGroup = true);
     try {
-      final group = await api.createGroup(session, draft.$1, draft.$2);
-      if (mounted) await _openGroup(stringField(group, 'group_id'));
+      final group = await api.createGroup(
+        session,
+        draft.$1,
+        draft.$2,
+        type: channel ? 'CHANNEL' : 'GROUP',
+      );
+      if (mounted) {
+        await _openGroup(stringField(group, 'group_id'), channel: channel);
+      }
     } on ImApiError catch (error) {
       if (mounted)
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(error.message)));
     } finally {
       if (mounted) setState(() => _creatingGroup = false);
+    }
+  }
+
+  Future<void> _joinRoom() async {
+    final source = await _roomText(context, '查找或加入', hint: '@公开名称或邀请链接');
+    if (!mounted || source == null || source.trim().isEmpty) return;
+    final query = source.trim();
+    final token = RegExp(r'^(?:blackhole://invite/)?([\w-]{32})$')
+        .firstMatch(query)?[1];
+    try {
+      final JsonObject? room = token != null
+          ? await api.previewRoomLink(session, token)
+          : resultItems(await api.discoverRooms(session, query)).firstOrNull;
+      if (!mounted) return;
+      if (room == null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('未找到公开会话')));
+        return;
+      }
+      final join = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('${room['name']}'),
+          content: Text(
+            [
+                  room['description'],
+                  room['full_history'] == true ? '加入后可查看历史消息' : '加入后可查看新消息',
+                ]
+                .whereType<String>()
+                .where((value) => value.isNotEmpty)
+                .join('\n\n'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(room['type'] == 'CHANNEL' ? '订阅' : '加入'),
+            ),
+          ],
+        ),
+      );
+      if (join != true || !mounted) return;
+      final result = await api.joinRoom(
+        session,
+        group: stringField(room, 'group_id'),
+        token: token,
+      );
+      if (result['pending'] == true) {
+        if (mounted)
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('申请已提交，等待管理员审批')));
+        return;
+      }
+      if (mounted) {
+        await _openGroup(
+          stringField(room, 'group_id'),
+          channel: room['type'] == 'CHANNEL',
+        );
+      }
+    } on ImApiError catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
     }
   }
 
@@ -1054,6 +1149,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         _ChatFilter.unread => (row['unread_count'] as num? ?? 0) > 0,
         _ChatFilter.direct => row['type'] == 'DIRECT',
         _ChatFilter.group => row['type'] == 'GROUP',
+        _ChatFilter.channel => row['type'] == 'CHANNEL',
       };
     });
     return [
@@ -1090,6 +1186,15 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             tooltip: '发起会话',
             onPressed: () => _selectTab(1),
             icon: const Icon(Icons.edit_outlined),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '群组和频道',
+            onSelected: (value) =>
+                value == 'channel' ? _createGroup(channel: true) : _joinRoom(),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'channel', child: Text('新建频道')),
+              PopupMenuItem(value: 'join', child: Text('查找或加入')),
+            ],
           ),
         ],
       ],
@@ -1318,12 +1423,16 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 case 0:
                   final id = stringField(row, 'conversation_id');
                   final groupId = row['group_id'];
-                  final isGroup = row['type'] == 'GROUP';
+                  final isGroup = groupId is String;
                   final title = _conversationTitle(row);
                   final unread = (row['unread_count'] as num? ?? 0).toInt();
                   return ListTile(
                     contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                    leading: _ChatAvatar(title, group: isGroup),
+                    leading: _ChatAvatar(
+                      title,
+                      group: isGroup,
+                      channel: row['type'] == 'CHANNEL',
+                    ),
                     title: Text(
                       title,
                       maxLines: 1,
@@ -1336,7 +1445,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     ),
                     subtitle: Text(
                       [
-                        if (isGroup)
+                        if (row['type'] == 'CHANNEL')
+                          '频道'
+                        else if (isGroup)
                           '群聊'
                         else if (row['encryption_mode'] == 'CLOUD')
                           '云聊天'
@@ -1408,12 +1519,14 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
-                    onTap: isGroup && groupId is String
+                    onTap:
+                        groupId is String && row['encryption_mode'] != 'CLOUD'
                         ? () => _openGroup(groupId)
                         : () => _chat(
                             id,
                             title,
-                            group: row['type'] == 'GROUP',
+                            group: isGroup,
+                            room: isGroup ? row : null,
                             peer: row['peer_user_id'] as String?,
                             encryptionMode:
                                 row['encryption_mode'] as String? ?? 'E2EE',
@@ -1724,7 +1837,8 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
 String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}) =>
     value is String && value.isNotEmpty ? value : fallback;
 
-String _conversationTitle(JsonObject row) => row['type'] == 'GROUP'
+String _conversationTitle(JsonObject row) =>
+    row['type'] == 'GROUP' || row['type'] == 'CHANNEL'
     ? _usernameLabel(row['group_name'], fallback: '群聊')
     : _usernameLabel(
         row['peer_username'],
@@ -1732,10 +1846,16 @@ String _conversationTitle(JsonObject row) => row['type'] == 'GROUP'
       );
 
 class _ChatAvatar extends StatelessWidget {
-  const _ChatAvatar(this.title, {this.group = false, this.radius = 20});
+  const _ChatAvatar(
+    this.title, {
+    this.group = false,
+    this.channel = false,
+    this.radius = 20,
+  });
 
   final String title;
   final bool group;
+  final bool channel;
   final double radius;
 
   @override
@@ -1748,7 +1868,9 @@ class _ChatAvatar extends StatelessWidget {
             ? const Color(0xffeeeaf5)
             : const Color(0xfff8e6ee),
         foregroundColor: group ? const Color(0xff584474) : _accentInk,
-        child: group
+        child: channel
+            ? const Icon(Icons.campaign_outlined, size: 18)
+            : group
             ? const Icon(Icons.group_outlined, size: 18)
             : Text(
                 label.isEmpty
@@ -1853,6 +1975,7 @@ class _Conversation extends StatefulWidget {
     required this.title,
     required this.group,
     required this.encryptionMode,
+    this.room,
     this.peer,
     this.realtime,
     this.recordHistory,
@@ -1863,6 +1986,7 @@ class _Conversation extends StatefulWidget {
   final String title;
   final bool group;
   final String encryptionMode;
+  final JsonObject? room;
   final String? peer;
   final Stream<RealtimeUpdate>? realtime;
   final void Function(List<JsonObject>)? recordHistory;
@@ -1874,6 +1998,15 @@ class _Conversation extends StatefulWidget {
 class _ConversationState extends State<_Conversation>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  late JsonObject? _room = widget.room;
+  JsonObject? _reply;
+  bool get _channel => _room?['type'] == 'CHANNEL';
+  bool get _manager => const {'OWNER', 'ADMIN'}.contains(_room?['role']);
+  bool get _canSend => !widget.group || _room?['can_send'] == true;
+  String? get _groupId => _room?['group_id'] as String?;
+  String? get _topicId => widget.room?['topic_id'] as String?;
+  String? get _discussionPost => widget.room?['reply_to'] as String?;
+  String? get _draftScope => _topicId ?? _discussionPost;
   final _historyScroll = ScrollController();
   final _ownMessages = <String, String>{};
   final _inlinePlayback = InlineVideoPlayback();
@@ -1922,6 +2055,7 @@ class _ConversationState extends State<_Conversation>
       final draft = await widget.api.pendingFixtureMessage(
         widget.session,
         widget.id,
+        scope: _draftScope,
       );
       if (mounted) {
         setState(() {
@@ -1967,6 +2101,8 @@ class _ConversationState extends State<_Conversation>
         widget.session,
         widget.id,
         before: before,
+        topicId: _topicId,
+        replyTo: _discussionPost,
       );
       if (!mounted || (older && _before != before)) return;
       final items = resultItems(page);
@@ -1995,7 +2131,11 @@ class _ConversationState extends State<_Conversation>
         _rebuildMessageList();
         _historyLoaded = true;
       });
-      if (!older && items.isNotEmpty && items.first['seq'] is String) {
+      if (!older &&
+          _topicId == null &&
+          _discussionPost == null &&
+          items.isNotEmpty &&
+          items.first['seq'] is String) {
         final seq = items.first['seq'] as String;
         unawaited(
           widget.api
@@ -2047,9 +2187,26 @@ class _ConversationState extends State<_Conversation>
   void _onRealtimeUpdate(RealtimeUpdate update) {
     if (update.event == 'snapshot') {
       _reloadSnapshotHistory();
+      if (_groupId != null) unawaited(_refreshRoom());
       return;
     }
     final data = update.data;
+    if (update.event == 'group.updated' &&
+        _groupId != null &&
+        data['group_id'] == _groupId) {
+      if (data['visible'] == false) {
+        setState(() {
+          _room = {...?_room, 'can_send': false, 'pinned_message_id': null};
+          _messageIndex.clear();
+          _messageChanges.clear();
+          _rebuildMessageList();
+          _historyError = '已退出此会话';
+        });
+      } else {
+        unawaited(_refreshRoom());
+      }
+      return;
+    }
     if (update.event == 'message.delivered') {
       final id = data['message_id'];
       final row = _messageIndex[id];
@@ -2069,6 +2226,10 @@ class _ConversationState extends State<_Conversation>
     if (data['conversation_id'] != widget.id) return;
     switch (update.event) {
       case 'message.receive':
+        if (_topicId != null && data['topic_id'] != _topicId ||
+            _discussionPost != null &&
+                data['reply_message_id'] != _discussionPost)
+          return;
         final id = data['message_id'];
         if (id is! String || _messageChanges.containsKey(id)) return;
         setState(() {
@@ -2076,6 +2237,17 @@ class _ConversationState extends State<_Conversation>
           _rebuildMessageList();
         });
         _queueRealtimeRead();
+      case 'message.edited':
+        final id = data['message_id'];
+        if (id is! String ||
+            _messageIndex[id] == null ||
+            _messageIndex[id]?['content_state'] == 'RECALLED')
+          return;
+        setState(() {
+          _messageIndex[id] = data;
+          _messageChanges[id] = data;
+          _rebuildMessageList();
+        });
       case 'message.recall':
         final id = data['message_id'];
         if (id is! String ||
@@ -2088,6 +2260,9 @@ class _ConversationState extends State<_Conversation>
               ..remove('envelope');
         setState(() {
           _messageChanges[id] = recalled;
+          if (_room?['pinned_message_id'] == id) {
+            _room = {...?_room, 'pinned_message_id': null};
+          }
           _ownMessages.remove(id);
           if (message != null) _messageIndex[id] = recalled;
           _rebuildMessageList();
@@ -2111,7 +2286,55 @@ class _ConversationState extends State<_Conversation>
     }
   }
 
+  Future<void> _refreshRoom() async {
+    final id = _groupId;
+    if (id == null) return;
+    try {
+      final room = await widget.api.groupDetail(widget.session, id);
+      if (mounted)
+        setState(
+          () => _room = {
+            ...room,
+            'can_send':
+                room['role'] != 'MEMBER' ||
+                room['type'] == 'GROUP' && room['members_can_send'] == true,
+          },
+        );
+    } on ImApiError catch (error) {
+      if (mounted && error.status == 404)
+        setState(() {
+          _room = {...?_room, 'can_send': false, 'pinned_message_id': null};
+          _messageIndex.clear();
+          _messageChanges.clear();
+          _rebuildMessageList();
+        });
+    }
+  }
+
+  Future<void> _showRoomMessage(String id) async {
+    try {
+      final message = await widget.api.message(widget.session, id);
+      if (mounted)
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('消息'),
+            content: SelectableText(_message(message)),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'),
+              ),
+            ],
+          ),
+        );
+    } on ImApiError catch (error) {
+      _attachmentNotice(error.message);
+    }
+  }
+
   void _queueRealtimeRead() {
+    if (_topicId != null || _discussionPost != null) return;
     if (_readTimer != null) return;
     _readTimer = Timer(const Duration(milliseconds: 750), () {
       _readTimer = null;
@@ -2143,6 +2366,7 @@ class _ConversationState extends State<_Conversation>
   Future<void> _send({FileType? pick}) async {
     final message = _composer.text.trim();
     if (!_fixture ||
+        !_canSend ||
         _sending ||
         (_pending == null && message.isEmpty && pick == null))
       return;
@@ -2174,6 +2398,8 @@ class _ConversationState extends State<_Conversation>
           file.name,
           poster: poster,
           encryptionMode: widget.encryptionMode,
+          replyTo: _discussionPost ?? _reply?['message_id'] as String?,
+          topicId: _topicId ?? _reply?['topic_id'] as String?,
           onProgress: (loaded, total) {
             final percent = loaded * 100 ~/ total;
             if (mounted && _uploadPercent != percent)
@@ -2186,15 +2412,22 @@ class _ConversationState extends State<_Conversation>
         widget.id,
         message,
         encryptionMode: widget.encryptionMode,
+        replyTo: _discussionPost ?? _reply?['message_id'] as String?,
+        topicId: _topicId ?? _reply?['topic_id'] as String?,
       );
       final body = _pending!;
-      final ack = await widget.api.sendFixture(widget.session, body);
+      final ack = await widget.api.sendFixture(
+        widget.session,
+        body,
+        scope: _draftScope,
+      );
       if (!mounted) return;
       if (body['attachment_ids'] == null)
         _ownMessages[stringField(ack, 'message_id')] = widget.api
             .fixtureDraftText(body);
       setState(() {
         _pending = null;
+        _reply = null;
         if (body['attachment_ids'] == null) _composer.clear();
       });
       await _refresh();
@@ -2276,14 +2509,23 @@ class _ConversationState extends State<_Conversation>
   Widget _messageMenu(JsonObject row) {
     final timestamp = DateTime.tryParse('${row['committed_at']}');
     final recall =
-        _isOwnMessage(row) &&
+        (_isOwnMessage(row) || _manager) &&
         row['content_state'] != 'RECALLED' &&
-        (timestamp == null ||
+        (_manager ||
+            timestamp == null ||
             DateTime.now().difference(timestamp) < const Duration(minutes: 2));
     return PopupMenuButton<String>(
       tooltip: '消息操作',
       icon: const Icon(Icons.more_horiz, size: 20),
       onSelected: (value) {
+        if (value == 'reply') {
+          setState(() => _reply = row);
+          return;
+        }
+        if (value == 'pin' || value == 'edit') {
+          unawaited(_manageRoomMessage(row, value));
+          return;
+        }
         if (value == 'report') {
           final message = _message(row);
           final preview =
@@ -2308,6 +2550,26 @@ class _ConversationState extends State<_Conversation>
         }
       },
       itemBuilder: (_) => [
+        if (!_channel &&
+            _discussionPost == null &&
+            _groupId != null &&
+            _canSend &&
+            row['content_state'] != 'RECALLED')
+          const PopupMenuItem(value: 'reply', child: Text('回复')),
+        if (_manager && row['content_state'] != 'RECALLED') ...[
+          PopupMenuItem(
+            value: 'pin',
+            child: Text(
+              _room?['pinned_message_id'] == row['message_id']
+                  ? '取消置顶'
+                  : '置顶消息',
+            ),
+          ),
+          if (_channel &&
+              (row['attachment_ids'] is! List ||
+                  (row['attachment_ids'] as List).isEmpty))
+            const PopupMenuItem(value: 'edit', child: Text('编辑帖子')),
+        ],
         if (recall) const PopupMenuItem(value: 'recall', child: Text('撤回')),
         const PopupMenuItem(value: 'delete', child: Text('为自己删除')),
         const PopupMenuItem(value: 'report', child: Text('举报消息')),
@@ -2315,9 +2577,106 @@ class _ConversationState extends State<_Conversation>
     );
   }
 
+  Future<void> _openScopedRoom(JsonObject room, String title) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => _Conversation(
+          api: widget.api,
+          session: widget.session,
+          id: stringField(room, 'conversation_id'),
+          title: title,
+          group: true,
+          encryptionMode: 'CLOUD',
+          room: room,
+          realtime: widget.realtime,
+          recordHistory: widget.recordHistory,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openDiscussion(String post) async {
+    try {
+      final room = await widget.api.discussionFor(widget.session, post);
+      if (mounted)
+        await _openScopedRoom({
+          ...room,
+          'reply_to': post,
+        }, '${widget.title} · 评论');
+    } on ImApiError catch (error) {
+      _attachmentNotice(error.message);
+    }
+  }
+
+  Future<void> _manageRoomMessage(JsonObject row, String action) async {
+    final id = stringField(row, 'message_id');
+    try {
+      if (action == 'pin') {
+        final group = _groupId;
+        if (group == null) return;
+        await widget.api.pinRoomMessage(
+          widget.session,
+          group,
+          _room?['pinned_message_id'] == id ? '' : id,
+        );
+        await _refreshRoom();
+      } else {
+        final content = await _roomText(
+          context,
+          '编辑帖子',
+          initial: _message(row),
+        );
+        if (content == null || content.trim().isEmpty || !mounted) return;
+        await widget.api.editChannelPost(widget.session, id, content.trim());
+        await _refresh();
+      }
+    } on ImApiError catch (error) {
+      _attachmentNotice(error.message);
+    }
+  }
+
+  Future<void> _mentionMember() async {
+    final group = _groupId;
+    if (group == null) return;
+    final rows = widget.api.groupMembers(widget.session, group);
+    final username = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          children: [
+            const ListTile(title: Text('提及成员')),
+            _Rows(
+              rows: rows,
+              empty: '暂无可选成员',
+              transform: (items) =>
+                  items.where((row) => row['username'] is String),
+              builder: (row) {
+                final name = row['username'] as String;
+                return ListTile(
+                  title: Text('@$name'),
+                  onTap: () => Navigator.of(sheet).pop(name),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || username == null) return;
+    final selection = _composer.selection;
+    final text = _composer.text;
+    final start = selection.isValid ? selection.start : text.length;
+    final end = selection.isValid ? selection.end : text.length;
+    final mention = '@$username ';
+    _composer.value = TextEditingValue(
+      text: text.replaceRange(start, end, mention),
+      selection: TextSelection.collapsed(offset: start + mention.length),
+    );
+  }
+
   Widget _messageTile(JsonObject row) {
     final content = _message(row);
-    final own = _isOwnMessage(row);
+    final own = !_channel && _isOwnMessage(row);
     String? receipt;
     if (row['content_state'] != 'RECALLED') {
       if (row['read_by_peer'] == true ||
@@ -2375,6 +2734,11 @@ class _ConversationState extends State<_Conversation>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (row['reply_message_id'] case final String reply)
+                      TextButton(
+                        onPressed: () => _showRoomMessage(reply),
+                        child: const Text('查看原消息'),
+                      ),
                     if (attachment != null)
                       AttachmentMessage(
                         key: ValueKey(attachment.id),
@@ -2395,9 +2759,22 @@ class _ConversationState extends State<_Conversation>
                           .copyWith(color: _muted),
                       child: Wrap(
                         spacing: 6,
-                        children: [Text(caption), if (time != null) Text(time)],
+                        children: [
+                          Text(caption),
+                          if (time != null) Text(time),
+                          if (row['edited_at'] != null) const Text('已编辑'),
+                        ],
                       ),
                     ),
+                    if (_channel &&
+                        _room?['discussion_group_id'] != null &&
+                        row['content_state'] != 'RECALLED')
+                      TextButton.icon(
+                        onPressed: () =>
+                            _openDiscussion(stringField(row, 'message_id')),
+                        icon: const Icon(Icons.chat_bubble_outline, size: 16),
+                        label: const Text('评论'),
+                      ),
                   ],
                 ),
               ),
@@ -2478,7 +2855,12 @@ class _ConversationState extends State<_Conversation>
       titleSpacing: 0,
       title: Row(
         children: [
-          _ChatAvatar(widget.title, group: widget.group, radius: 16),
+          _ChatAvatar(
+            widget.title,
+            group: widget.group,
+            channel: _channel,
+            radius: 16,
+          ),
           const SizedBox(width: 8),
           Flexible(
             child: Column(
@@ -2490,8 +2872,10 @@ class _ConversationState extends State<_Conversation>
                   overflow: TextOverflow.ellipsis,
                 ),
                 Text(
-                  widget.group
-                      ? '群聊'
+                  _channel
+                      ? '频道'
+                      : widget.group
+                      ? '云群聊'
                       : widget.encryptionMode == 'CLOUD'
                       ? '云聊天 · 历史按账号同步'
                       : '秘密聊天（联调）',
@@ -2506,6 +2890,37 @@ class _ConversationState extends State<_Conversation>
         ],
       ),
       actions: [
+        if (_groupId case final id?)
+          IconButton(
+            tooltip: _channel ? '频道资料' : '群资料',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () async {
+              await Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => _GroupDetails(
+                    api: widget.api,
+                    session: widget.session,
+                    id: id,
+                    channel: _channel,
+                    updates: widget.realtime,
+                    showOpen: false,
+                    openConversation: (room) {
+                      Navigator.of(context).pop();
+                      unawaited(
+                        _openScopedRoom({
+                          ...room,
+                          'can_send':
+                              room['role'] != 'MEMBER' ||
+                              room['members_can_send'] == true,
+                        }, '${room['topic_title']}'),
+                      );
+                    },
+                  ),
+                ),
+              );
+              if (mounted) await _refreshRoom();
+            },
+          ),
         IconButton(
           tooltip: '刷新消息',
           onPressed: _refresh,
@@ -2515,6 +2930,17 @@ class _ConversationState extends State<_Conversation>
     ),
     body: Column(
       children: [
+        if (_discussionPost case final post?)
+          TextButton(
+            onPressed: () => _showRoomMessage(post),
+            child: const Text('查看频道帖子'),
+          ),
+        if (_room?['pinned_message_id'] case final String pin)
+          TextButton.icon(
+            onPressed: () => _showRoomMessage(pin),
+            icon: const Icon(Icons.push_pin_outlined),
+            label: const Text('查看置顶消息'),
+          ),
         Expanded(
           child: Stack(
             fit: StackFit.expand,
@@ -2609,7 +3035,12 @@ class _ConversationState extends State<_Conversation>
               ],
             ),
           ),
-        if (_fixture && !widget.group)
+        if (_reply case final reply?)
+          TextButton(
+            onPressed: () => setState(() => _reply = null),
+            child: Text('回复 ${reply['sender_username'] ?? '消息'} · 取消'),
+          ),
+        if (_fixture && _canSend)
           DecoratedBox(
             decoration: const BoxDecoration(
               color: Colors.white,
@@ -2621,6 +3052,14 @@ class _ConversationState extends State<_Conversation>
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
+                  if (widget.group && !_channel)
+                    IconButton(
+                      tooltip: '提及成员',
+                      onPressed: _sending || _pending != null
+                          ? null
+                          : _mentionMember,
+                      icon: const Icon(Icons.alternate_email),
+                    ),
                   PopupMenuButton<FileType>(
                     tooltip: '添加媒体或文件',
                     enabled: !_sending && _pending == null,
@@ -2655,6 +3094,8 @@ class _ConversationState extends State<_Conversation>
                           ? '发送中…'
                           : _pending != null
                           ? '重试'
+                          : _channel
+                          ? '发布'
                           : '发送',
                     ),
                   ),

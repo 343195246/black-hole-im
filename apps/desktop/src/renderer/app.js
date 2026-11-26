@@ -242,6 +242,7 @@ async function selectSection(section) {
   element('conversation-tools').hidden = section !== 'conversations';
   element('search-form').hidden = section !== 'contacts';
   element('create-group').hidden = section !== 'groups';
+  element('join-room').hidden = section !== 'groups';
   element('directory-title').textContent = titles[section];
   element('workspace').dataset.thread = 'false';
   buttons.forEach(button => {
@@ -340,6 +341,7 @@ function renderConversations({ resetScroll = false } = {}) {
       case 'unread': return item.unread_count > 0;
       case 'direct': return item.type === 'DIRECT';
       case 'group': return item.type === 'GROUP';
+      case 'channel': return item.type === 'CHANNEL';
       default: return true;
     }
   }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
@@ -389,12 +391,13 @@ function paintDirectoryItem(section, item, list) {
   if (section === 'conversations') {
     conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
     const label = conversationLabel(item);
-    const control = makeButton('', () => item.type === 'GROUP' ? openGroup(item.group_id) : openThread(item, label));
+    const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD'
+      ? openGroup(item.group_id) : openThread(item, label));
     control.className = 'row conversation-row';
     control.dataset.conversationId = item.conversation_id;
     if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
     const identity = node('div', 'row-primary');
-    const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : '群聊';
+    const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
     const details = [mode, item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
     identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
     const avatar = node('span', 'avatar');
@@ -466,8 +469,8 @@ function paintDirectoryItem(section, item, list) {
 }
 
 function renderGroupPage(list, label, page, version, conversations) {
-  const rows = conversations ? page.items.filter(item => item.type === 'GROUP') : page.items;
-  const inviteStates = { PENDING: '待处理', ACCEPTED: '已接受，等待群密钥更新', REJECTED: '已拒绝', EXPIRED: '已过期', CANCELED: '已取消' };
+  const rows = conversations ? page.items.filter(item => item.type !== 'DIRECT') : page.items;
+  const inviteStates = { PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', EXPIRED: '已过期', CANCELED: '已取消' };
   for (const item of rows) {
     if (conversations) paintDirectoryItem('conversations', item, list);
     else {
@@ -505,6 +508,8 @@ async function openGroup(groupId) {
   element('group-description').textContent = '';
   element('group-state').textContent = '加载群资料…';
   const list = element('group-members');
+  const management = element('room-actions');
+  management.replaceChildren();
   list.replaceChildren();
   element('invite-group').hidden = true;
   element('group-report').hidden = true;
@@ -514,15 +519,103 @@ async function openGroup(groupId) {
     currentGroup = detail;
     element('group-title').textContent = detail.name || groupId;
     element('group-description').textContent = detail.description || '';
+    if (detail.avatar_png) {
+      const image = node('img', 'room-avatar');
+      image.alt = '';
+      image.src = 'data:image/png;base64,' + detail.avatar_png;
+      element('group-description').prepend(image);
+    }
     const stateText = detail.crypto_state === 'READY' ? '群密钥已就绪' : '等待群密钥更新';
-    element('group-state').textContent = stateText + ' · 群消息收发尚未开放 · ' + detail.member_count + ' 位成员';
+    const channel = detail.type === 'CHANNEL';
+    const cloud = detail.encryption_mode === 'CLOUD';
+    const manager = ['OWNER', 'ADMIN'].includes(detail.role);
+    element('group-state').textContent = (cloud ? (channel ? '频道' : '云群聊') : stateText) + ' · ' + detail.member_count + (channel ? ' 位订阅者' : ' 位成员') + (detail.public_name ? ' · @' + detail.public_name : '');
+    if (cloud) {
+      management.append(makeButton(channel ? '打开频道' : '打开聊天', async () => {
+        dialog.close();
+        await openThread({ ...detail, can_send: manager || !channel && detail.members_can_send }, detail.name);
+      }, 'group-feedback'));
+      if (manager) {
+        management.append(makeButton('生成邀请链接', async () => {
+          const { token } = await call('room', { operation: 'link', target: groupId, body: { hours: 24 } });
+          await roomInput('邀请链接 · 24 小时有效', 'blackhole://invite/' + token, true);
+        }, 'group-feedback'), makeButton('撤销邀请链接', async () => {
+          if (!window.confirm('撤销所有邀请链接？')) return;
+          await call('room', { operation: 'revoke', target: groupId });
+        }, 'group-feedback'));
+        const requests = (await call('room', { operation: 'requests', target: groupId })).items;
+        if (!dialog.open || version !== groupView) return;
+        for (const applicant of requests) {
+          const decide = decision => makeButton(decision === 'ACCEPT' ? '批准' : '拒绝', async () => {
+            await call('room', { operation: 'decide', target: groupId, query: applicant.user_id, body: { decision } });
+            await openGroup(groupId);
+          }, 'group-feedback');
+          row(list, applicant.username, '待审核', [decide('ACCEPT'), decide('REJECT')]);
+        }
+      }
+      if (detail.role === 'OWNER') {
+        const configure = async body => {
+          await call('room', { operation: 'settings', target: groupId, body });
+          if (dialog.open) await openGroup(groupId);
+        };
+        const avatar = node('input');
+        avatar.type = 'file';
+        avatar.accept = 'image/png';
+        avatar.hidden = true;
+        management.append(avatar, makeButton('更换头像', () => avatar.click(), 'group-feedback'));
+        avatar.addEventListener('change', () => {
+          const file = avatar.files[0];
+          if (!file) return;
+          if (file.size > 32768) { feedback('group-feedback', '请选择 32 KB 以内的 PNG。', true); return; }
+          void file.arrayBuffer().then(bytes => configure({
+            avatar_png: btoa(String.fromCharCode(...new Uint8Array(bytes))),
+          })).catch(error => feedback('group-feedback', errors[error.message] ?? '无法更新头像。', true));
+        });
+        management.append(makeButton('设置公开名称', async () => {
+          const value = await roomInput('公开名称（留空设为私有）', detail.public_name ?? '');
+          if (value !== null) await configure({ public_name: value.trim() });
+        }, 'group-feedback'));
+        management.append(makeButton(detail.join_approval ? '关闭加入审批' : '开启加入审批',
+          () => configure({ join_approval: !detail.join_approval }), 'group-feedback'));
+        if (channel) management.append(makeButton('绑定讨论群', async () => {
+          const groups = (await call('listGroups')).items.filter(item => item.type === 'GROUP' && item.encryption_mode === 'CLOUD' && item.role === 'OWNER');
+          const chosen = await roomInput('选择讨论群', detail.discussion_group_id ?? '', false,
+            [{ group_id: '', group_name: '取消绑定' }, ...groups]);
+          if (chosen !== null) await configure({ discussion_group_id: chosen });
+        }, 'group-feedback'));
+        if (!channel) management.append(makeButton(detail.full_history ? '仅显示加入后的历史' : '允许新成员查看历史',
+          () => configure({ full_history: !detail.full_history }), 'group-feedback'),
+        makeButton(detail.members_can_send ? '仅管理员可发言' : '允许成员发言',
+          () => configure({ members_can_send: !detail.members_can_send }), 'group-feedback'),
+        makeButton('设置慢速模式', async () => {
+          const seconds = await roomInput('发言间隔秒数（0 为关闭）', String(detail.slow_seconds ?? 0));
+          if (seconds !== null) await configure({ slow_seconds: Number(seconds) });
+        }, 'group-feedback'));
+      }
+      if (!channel) {
+        const topics = (await call('room', { operation: 'topics', target: groupId })).items;
+        if (!dialog.open || version !== groupView) return;
+        for (const topic of topics) management.append(makeButton(topic.name, async () => {
+          dialog.close();
+          const parent = { ...detail, label: detail.name, can_send: manager || detail.members_can_send };
+          await openThread({ ...parent, topic_id: topic.topic_id, parent }, `${detail.name} · ${topic.name}`);
+        }, 'group-feedback'));
+        if (manager) management.append(makeButton('新建话题', async () => {
+          const name = await roomInput('话题名称', '');
+          if (!name?.trim()) return;
+          await call('room', { operation: 'topic', target: groupId, body: { name: name.trim() } });
+          await openGroup(groupId);
+        }, 'group-feedback'));
+      }
+    }
     element('invite-group').hidden = !['OWNER', 'ADMIN'].includes(detail.role);
+    element('group-report').textContent = channel ? '举报频道' : '举报群聊';
     element('group-report').hidden = false;
     element('group-friends').replaceChildren(...Array.from(state.contacts.values(),
       contact => new Option(contact.display_name || contact.username, contact.user_id)));
-    list.append(node('h3', 'group-list-title', '群成员'));
-    if (detail.role !== 'OWNER' && detail.self_user_id) list.append(makeButton('退出群聊', async () => {
-      if (!window.confirm('确认退出此群聊？')) return;
+    if (!channel || manager) list.append(node('h3', 'group-list-title', channel ? '订阅者' : '群成员'));
+    if (detail.role !== 'OWNER' && detail.self_user_id) list.append(makeButton(channel ? '取消订阅' : '退出群聊', async () => {
+      if (!window.confirm(channel ? '确认取消订阅此频道？' : '确认退出此群聊？')) return;
       await call('removeGroupMember', { groupId, userId: detail.self_user_id });
       if (currentGroup?.group_id === groupId) dialog.close();
       await refreshSection();
@@ -557,7 +650,7 @@ function renderGroupMembers(list, group, page, version) {
         (group.role === 'OWNER' || (group.role === 'ADMIN' && member.role === 'MEMBER'))) {
       controls.push(actionFor('移除成员', 'removeGroupMember', {}, '确认移除此成员？'));
     }
-    row(list, self ? '我' : contactLabel(userId), roles[member.role] || member.role, controls);
+    row(list, self ? '我' : member.username || contactLabel(userId), roles[member.role] || member.role, controls);
   }
   if (!page.next_page_token) return;
   const more = makeButton('加载更多成员', async () => {
@@ -573,12 +666,16 @@ async function openThread(conversation, label) {
   closeMediaViewer();
   const workspace = element('workspace');
   workspace.dataset.thread = 'true';
-  if (state.selected?.conversation_id === conversation.conversation_id) {
+  if (state.selected?.conversation_id === conversation.conversation_id &&
+      state.selected.topic_id === conversation.topic_id && state.selected.reply_to === conversation.reply_to) {
+    Object.assign(state.selected, conversation);
+    updateThreadRoom();
     element('thread-title').focus({ preventScroll: true });
     return;
   }
   element('attachment-upload-progress').hidden = true;
   state.selected = { ...conversationSettings.get(conversation.conversation_id), ...conversation };
+  setReply(null);
   updateSelectedConversation();
   updateThreadSettings();
   state.messages.clear();
@@ -586,7 +683,7 @@ async function openThread(conversation, label) {
   state.retryDraft = null;
   const version = ++state.historyView;
   element('thread-title').textContent = label;
-  element('thread-meta').textContent = conversation.type !== 'DIRECT' ? '群聊' :
+  element('thread-meta').textContent = conversation.type !== 'DIRECT' ? (conversation.type === 'CHANNEL' ? '频道' : '云群聊') :
     conversation.encryption_mode === 'CLOUD' ? '云聊天 · 历史按账号同步' : '秘密聊天（联调）';
   const avatar = element('thread-avatar');
   setAvatar(avatar, label, conversation.type === 'GROUP');
@@ -594,16 +691,15 @@ async function openThread(conversation, label) {
   element('thread-title').focus({ preventScroll: true });
   resetTimeline('加载消息…');
   element('history-more').hidden = true;
-  element('composer').hidden = !state.mode.fixtures || conversation.type !== 'DIRECT';
-  sendingAllowed = !element('composer').hidden;
+  updateThreadRoom();
   feedback('thread-feedback');
   const history = refreshHistory();
   if (sendingAllowed) {
     const input = element('message');
-    input.value = state.drafts.get(conversation.conversation_id) ?? '';
+    input.value = state.drafts.get(draftKey(conversation)) ?? '';
     input.readOnly = true;
     try {
-      const pending = await call('pending', conversation.conversation_id);
+      const pending = await call('pending', draftRoom(conversation));
       if (version === state.historyView && pending != null) {
         state.retryDraft = pending;
         input.value = pending;
@@ -613,6 +709,64 @@ async function openThread(conversation, label) {
     }
   }
   await history;
+}
+
+function updateThreadRoom() {
+  const conversation = state.selected;
+  element('thread-room').hidden = !conversation?.group_id;
+  element('thread-parent').hidden = !conversation?.parent;
+  element('thread-parent').textContent = conversation?.reply_to ? '返回频道' : '返回群聊';
+  element('thread-origin').hidden = !conversation?.reply_to;
+  element('thread-pin').hidden = !conversation?.pinned_message_id;
+  element('mention-member').hidden = conversation?.type !== 'GROUP';
+  element('composer').hidden = !state.mode.fixtures || !conversation ||
+    (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || conversation.can_send === false));
+  sendingAllowed = !element('composer').hidden;
+  element('send-message').textContent = conversation?.type === 'CHANNEL' ? '发布' : '发送';
+}
+
+function draftRoom(room) {
+  return { conversationId: room.conversation_id, scope: room.topic_id || room.reply_to };
+}
+
+function draftKey(room) {
+  const { conversationId, scope } = draftRoom(room);
+  return scope ? conversationId + '|' + scope : conversationId;
+}
+
+function setReply(message) {
+  state.replyTo = message?.message_id;
+  state.replyTopic = message?.topic_id;
+  const button = element('reply-target');
+  button.hidden = !message;
+  button.textContent = message ? `回复 ${message.sender_username || '消息'} · 取消` : '取消回复';
+}
+
+function roomInput(title, initial, readonly = false, choices = null) {
+  const dialog = element('room-input');
+  const input = element('room-input-value');
+  element('room-input-title').textContent = title;
+  input.value = initial;
+  input.readOnly = readonly;
+  const select = node('select');
+  if (choices) {
+    select.setAttribute('aria-labelledby', 'room-input-title');
+    select.append(...choices.map(item => new Option(item.group_name, item.group_id)));
+    select.value = choices.some(item => item.group_id === initial) ? initial : '';
+    input.after(select);
+    input.hidden = true;
+  }
+  dialog.returnValue = 'cancel';
+  dialog.showModal();
+  if (choices) select.focus();
+  else input.select();
+  return new Promise(resolve => dialog.addEventListener('close', () => {
+    const value = dialog.returnValue === 'save' ? (choices ? select.value : input.value) : null;
+    input.value = '';
+    input.hidden = false;
+    select.remove();
+    resolve(value);
+  }, { once: true }));
 }
 
 function refreshHistory(older = false, background = false) {
@@ -630,7 +784,7 @@ async function loadHistory(older, background) {
   const before = older ? state.before : null;
   const timeline = element('timeline');
   try {
-    const result = await call('history', { conversationId, before });
+    const result = await call('history', { conversationId, before, topicId: state.selected.topic_id, replyTo: state.selected.reply_to });
     if (generation !== state.historyView || (older && before !== state.before)) return;
     const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
     if (!older && state.messages.size && result.items.length &&
@@ -652,7 +806,7 @@ async function loadHistory(older, background) {
         changed = true;
       }
     }
-    if (state.retryDraft && !(await call('pending', conversationId)) && generation === state.historyView) {
+    if (state.retryDraft && !(await call('pending', draftRoom(state.selected))) && generation === state.historyView) {
       if (element('message').value.trim() === state.retryDraft) element('message').value = '';
       state.retryDraft = null;
       feedback('thread-feedback');
@@ -660,7 +814,7 @@ async function loadHistory(older, background) {
     if (generation !== state.historyView) return;
     if (changed || !state.messages.size || !background) paintHistory(!older && (atBottom || !background));
     element('history-more').hidden = !state.before;
-    if (document.hasFocus() && !older && result.items.length) {
+    if (document.hasFocus() && !older && result.items.length && !state.selected.topic_id && !state.selected.reply_to) {
       const seq = result.items[0].seq;
       if (seq !== state.latestRead) {
         await call('markRead', { conversationId, seq });
@@ -1310,19 +1464,24 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
     const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
     const receipt = entry.content_state === 'RECALLED' ? '' :
       entry.read_by_peer ? '已读' : entry.delivered_at ? '已送达' : '';
-    const presentation = JSON.stringify([content, attachment, receipt]);
+    const presentation = JSON.stringify([content, attachment, receipt, entry.edited_at, entry.reply_message_id,
+      state.selected.role, state.selected.discussion_group_id, state.selected.pinned_message_id, sendingAllowed]);
     let item = existing.get(entry.message_id);
     const position = previous ? previous.nextElementSibling : beforeRows.nextElementSibling;
     if (item?.dataset.presentation !== presentation) {
       item = node('article', 'message-row');
       item.dataset.messageId = entry.message_id;
       item.dataset.presentation = presentation;
-      item.dataset.mine = entry.is_own ?? (entry.sender_device_id === state.account?.device_id ||
+      const own = entry.is_own ?? (entry.sender_device_id === state.account?.device_id ||
         (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id));
+      item.dataset.mine = state.selected.type !== 'CHANNEL' && own;
       const meta = node('p', 'meta');
       const date = new Date(entry.committed_at);
       const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
-      meta.textContent = [time, receipt].filter(Boolean).join(' · ');
+      meta.textContent = [state.selected.type !== 'DIRECT' && entry.sender_username, time, entry.edited_at && '已编辑', receipt].filter(Boolean).join(' · ');
+      if (entry.reply_message_id) {
+        item.append(makeButton('查看原消息', () => showMessage(entry.reply_message_id), 'thread-feedback'));
+      }
       if (attachment) addAttachment(item, attachment);
       else item.append(node('p', 'message-bubble', content));
       const footer = node('div', 'message-footer');
@@ -1333,13 +1492,34 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       footer.append(meta, menu);
       const actions = node('div', 'row-actions');
       const generation = state.historyView;
-      if (item.dataset.mine === 'true' && entry.content_state !== 'RECALLED') {
+      const manager = ['OWNER', 'ADMIN'].includes(state.selected.role);
+      if ((own || manager) && entry.content_state !== 'RECALLED') {
         actions.append(makeButton('撤回', async () => {
           if (!window.confirm('撤回该消息？')) return;
           await call('recallMessage', entry.message_id);
           if (generation !== state.historyView) return;
           state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_attachment: undefined });
           paintHistory(false);
+        }, 'thread-feedback'));
+      }
+      if (entry.content_state !== 'RECALLED' && state.selected.group_id) {
+        if (state.selected.type === 'GROUP' && sendingAllowed && !state.selected.reply_to) actions.append(makeButton('回复', () => {
+          setReply(entry);
+          element('message').focus();
+        }, 'thread-feedback'));
+        if (state.selected.type === 'CHANNEL' && state.selected.discussion_group_id) footer.prepend(makeButton('评论', async () => {
+          const parent = { ...state.selected, label: element('thread-title').textContent };
+          const room = await call('room', { operation: 'discussion', target: entry.message_id });
+          if (state.historyView === generation) await openThread({ ...room, parent, reply_to: entry.message_id }, `${parent.label} · 评论`);
+        }, 'thread-feedback'));
+        const pinned = state.selected.pinned_message_id === entry.message_id;
+        if (manager) actions.append(makeButton(pinned ? '取消置顶' : '置顶消息', async () => {
+          await call('room', { operation: 'pin', target: state.selected.group_id, body: { message_id: pinned ? '' : entry.message_id } });
+          await refreshRoomThread(state.selected.group_id);
+        }, 'thread-feedback'));
+        if (manager && state.selected.type === 'CHANNEL' && !attachment) actions.append(makeButton('编辑帖子', async () => {
+          const value = await roomInput('编辑帖子', content);
+          if (value?.trim()) await call('room', { operation: 'edit', target: entry.message_id, body: { content: value.trim() } });
         }, 'thread-feedback'));
       }
       actions.append(makeButton('为自己删除', async () => {
@@ -1418,9 +1598,11 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
     const data = item.data;
     if (!data) continue;
     const selected = state.selected && data.conversation_id === state.selected.conversation_id;
-    if (item.event === 'message.receive') {
+    if (item.event === 'message.receive' || item.event === 'message.edited') {
       directoryChanged ||= state.section === 'conversations';
-      if (selected && !hiddenMessages.has(data.message_id) && state.messages.get(data.message_id)?.content_state !== 'RECALLED') {
+      if (selected && (!state.selected.topic_id || state.selected.topic_id === data.topic_id) &&
+          (!state.selected.reply_to || state.selected.reply_to === data.reply_message_id) &&
+          !hiddenMessages.has(data.message_id) && state.messages.get(data.message_id)?.content_state !== 'RECALLED') {
         state.messages.set(data.message_id, data);
         changed = true;
         if (!read || BigInt(data.seq) > BigInt(read)) read = data.seq;
@@ -1430,6 +1612,10 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       if (selected && state.messages.delete(data.message_id)) changed = true;
       directoryChanged ||= state.section === 'conversations';
     } else if (item.event === 'message.recall') {
+      if (selected && state.selected.pinned_message_id === data.message_id) {
+        state.selected.pinned_message_id = null;
+        updateThreadRoom();
+      }
       const row = selected && state.messages.get(data.message_id);
       if (row) {
         state.messages.set(data.message_id, { ...row, content_state: 'RECALLED', fixture_attachment: undefined });
@@ -1464,13 +1650,17 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
         if (data.visible === false) element('group-dialog').close();
         else void openGroup(data.group_id);
       }
+      if (item.event === 'group.updated' && state.selected?.group_id === data.group_id) {
+        if (data.visible === false) leaveRoomThread();
+        else void refreshRoomThread(data.group_id).catch(() => {});
+      }
     } else if (item.event === 'contact.updated' || item.event === 'friend_request.updated' ||
         item.event === 'block.updated' || item.event === 'device.updated') {
       directoryChanged = true;
     }
   }
   if (changed) paintHistory(atBottom);
-  if (read && document.hasFocus() && atBottom &&
+  if (read && state.selected && !state.selected.topic_id && !state.selected.reply_to && document.hasFocus() && atBottom &&
       (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) {
     const conversationId = state.selected.conversation_id;
     void call('markRead', { conversationId, seq: read }).then(() => {
@@ -1492,6 +1682,32 @@ function applyConversationSettings(data) {
     Object.assign(state.selected, settings);
     updateThreadSettings();
   }
+}
+
+function leaveRoomThread() {
+  state.selected = null;
+  state.historyView++;
+  state.messages.clear();
+  element('workspace').dataset.thread = 'false';
+  element('thread-avatar').hidden = element('history-more').hidden = true;
+  element('thread-title').textContent = '消息';
+  element('thread-meta').textContent = '';
+  updateThreadRoom();
+  updateThreadSettings();
+  resetTimeline('此会话已退出。');
+}
+
+async function refreshRoomThread(groupId) {
+  const detail = await call('groupDetails', groupId);
+  if (state.selected?.group_id !== groupId) return;
+  Object.assign(state.selected, detail, { can_send: detail.role !== 'MEMBER' || detail.type === 'GROUP' && detail.members_can_send });
+  updateThreadRoom();
+  if (state.messages.size) paintHistory(false);
+}
+
+async function showMessage(id) {
+  const entry = await call('room', { operation: 'message', target: id });
+  await roomInput('消息', entry.content_state === 'RECALLED' ? '消息已撤回' : entry.fixture_text ?? entry.fixture_attachment?.name ?? '消息内容不可用', true);
 }
 
 function scheduleTimeline(measure = false) {
@@ -1748,11 +1964,53 @@ element('recovery-dialog').addEventListener('cancel', event => {
 });
 submit('create-group', 'directory-feedback', async fields => {
   const account = state.account;
-  const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim() });
+  const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim(), type: fields.type, encryptionMode: 'CLOUD' });
   if (state.account !== account || state.section !== 'groups') return;
   element('create-group').reset();
   await refreshSection();
   if (state.account === account && state.section === 'groups') await openGroup(group.group_id);
+});
+submit('join-room', 'directory-feedback', async fields => {
+  const query = fields.query.trim();
+  const token = /^(?:blackhole:\/\/invite\/)?([\w-]{32})$/.exec(query)?.[1];
+  const room = token ? await call('room', { operation: 'preview', target: token }) :
+    (await call('room', { operation: 'discover', query })).items[0];
+  if (!room) { feedback('directory-feedback', '未找到公开会话。'); return; }
+  const kind = room.type === 'CHANNEL' ? '订阅频道' : '加入群聊';
+  if (!window.confirm(`${kind}「${room.name}」？\n${room.description || ''}\n${room.full_history ? '加入后可查看历史消息' : '加入后可查看新消息'}`)) return;
+  const result = await call('room', { operation: token ? 'joinLink' : 'join', target: token || room.group_id });
+  if (result.pending) { feedback('directory-feedback', '申请已提交，等待管理员审批。'); return; }
+  await refreshSection();
+  await openGroup(room.group_id);
+});
+click('thread-room', 'thread-feedback', async () => { if (state.selected?.group_id) await openGroup(state.selected.group_id); });
+click('thread-parent', 'thread-feedback', async () => {
+  const parent = state.selected?.parent;
+  if (parent) await openThread(parent, parent.label);
+});
+click('thread-pin', 'thread-feedback', async () => { if (state.selected?.pinned_message_id) await showMessage(state.selected.pinned_message_id); });
+click('thread-origin', 'thread-feedback', async () => { if (state.selected?.reply_to) await showMessage(state.selected.reply_to); });
+element('reply-target').addEventListener('click', () => setReply(null));
+click('mention-member', 'thread-feedback', async () => {
+  const selected = state.selected;
+  if (!sendingAllowed || selected?.type !== 'GROUP') return;
+  let pageToken;
+  const choices = [];
+  do {
+    const page = await call('groupMembers', { groupId: selected.group_id, pageToken });
+    for (const member of page.items) {
+      if (member.username) choices.push({ group_id: member.username, group_name: '@' + member.username });
+    }
+    pageToken = page.next_page_token;
+  } while (pageToken);
+  if (state.selected !== selected || !choices.length) return;
+  choices.sort((a, b) => a.group_name.localeCompare(b.group_name));
+  const username = await roomInput('提及成员', choices[0].group_id, false, choices);
+  if (state.selected !== selected || !username) return;
+  const input = element('message');
+  input.setRangeText(`@${username} `, input.selectionStart, input.selectionEnd, 'end');
+  input.dispatchEvent(new Event('input'));
+  input.focus();
 });
 submit('invite-group', 'group-feedback', async fields => {
   const groupId = currentGroup?.group_id;
@@ -1917,8 +2175,7 @@ element('search').addEventListener('input', event => {
   }
 });
 element('message').addEventListener('input', event => {
-  const id = state.selected?.conversation_id;
-  if (id) state.drafts.set(id, event.currentTarget.value);
+  if (state.selected) state.drafts.set(draftKey(state.selected), event.currentTarget.value);
 });
 element('message').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -1932,16 +2189,20 @@ submit('composer', 'thread-feedback', async () => {
   const input = element('message');
   const message = input.value;
   if (input.readOnly || !message.trim()) return;
-  const conversationId = state.selected.conversation_id;
+  const selected = state.selected;
+  const room = draftRoom(selected);
+  const key = draftKey(selected);
   try {
-    await call('send', { conversationId, message, encryptionMode: state.selected?.encryption_mode });
+    await call('send', { ...room, message, encryptionMode: selected.encryption_mode,
+      replyTo: selected.reply_to || state.replyTo, topicId: selected.topic_id || state.replyTopic });
   } catch (error) {
-    if (state.selected?.conversation_id === conversationId) state.retryDraft = await call('pending', conversationId);
+    if (state.selected === selected) state.retryDraft = await call('pending', room);
     throw error;
   }
-  if (state.drafts.get(conversationId) === message) state.drafts.delete(conversationId);
-  if (state.selected?.conversation_id === conversationId) {
+  if (state.drafts.get(key) === message) state.drafts.delete(key);
+  if (state.selected === selected) {
     state.retryDraft = null;
+    setReply(null);
     if (input.value === message) input.value = '';
     await refreshHistory();
   }
@@ -1949,13 +2210,20 @@ submit('composer', 'thread-feedback', async () => {
 
 click('send-attachment', 'thread-feedback', async () => {
   if (!state.selected || !sendingAllowed) return;
-  const conversation = state.selected.conversation_id;
+  const selected = state.selected;
+  const conversation = selected.conversation_id;
+  const room = draftRoom(selected);
+  const replyTo = selected.reply_to || state.replyTo;
+  const topicId = selected.topic_id || state.replyTopic;
   try {
-    const picked = await call('pickAttachment', conversation);
+    const picked = await call('pickAttachment', room);
     if (!picked) return;
     const poster = await extractPickedPoster(picked.videoUrl);
-    if (await call('sendAttachment', { conversationId: conversation, token: picked.token, poster, encryptionMode: state.selected?.encryption_mode }) &&
-        state.selected?.conversation_id === conversation) await refreshHistory();
+    if (await call('sendAttachment', { ...room, token: picked.token, poster, encryptionMode: selected.encryption_mode, replyTo, topicId }) &&
+        state.selected === selected) {
+      setReply(null);
+      await refreshHistory();
+    }
   } finally {
     if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;
   }

@@ -70,6 +70,8 @@ message SendMessage {
     GroupCiphertext group = 7;
     string cloud_content = 8;
   }
+  string reply_message_id = 9;
+  string topic_id = 10;
 }
 
 message DirectCiphertext {
@@ -113,6 +115,10 @@ message MessageView {
   optional bool is_own = 11;
   google.protobuf.Timestamp delivered_at = 12;
   optional bool read_by_peer = 13;
+  string sender_username = 15;
+  google.protobuf.Timestamp edited_at = 16;
+  string reply_message_id = 17;
+  string topic_id = 18;
 }
 
 message GroupMessageContent {

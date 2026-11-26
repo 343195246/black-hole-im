@@ -12,6 +12,7 @@ import {
 import { Identity, IdentityModule } from './identity.js';
 import { MediaStore } from './media-store.js';
 import { loadMessage } from './projections.js';
+import { assertRoomPublisher, conversationAccess, counterpart } from './room-access.js';
 import { Social, SocialModule } from './social.js';
 import { ServiceConfigAdmin, ServiceConfigModule } from './service-config.js';
 
@@ -124,11 +125,9 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
     const id = newId('att');
     await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
-      const { peer } = await required<{ peer: string }>(tx, `
-        SELECT CASE WHEN user_low_id=$3 THEN user_high_id ELSE user_low_id END AS peer
-        FROM im.conversations WHERE app_id=$1 AND id=$2 AND kind='DIRECT' AND $3 IN (user_low_id,user_high_id)`,
-      [app, conversation, p.user_id]);
-      await this.social.assertFriends(tx, p.user_id, peer);
+      const room = await conversationAccess(tx, app, p, conversation);
+      if (room.kind === 'DIRECT') await this.social.assertFriends(tx, p.user_id, counterpart(room, p.user_id));
+      else assertRoomPublisher(room);
       const provider = await this.serviceConfig.attachmentStorage(tx);
       const objectKey = provider ? 'black-hole-im/attachments/' + id : id;
       await tx.query(`INSERT INTO im.message_attachments

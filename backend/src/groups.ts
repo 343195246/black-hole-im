@@ -1,9 +1,10 @@
 import { Injectable, Module } from '@nestjs/common';
+import { createHash, randomBytes } from 'node:crypto';
 import { Database, FixtureConfig, fail, first, identifier, invalid, newId, required, type Principal, type Queryable } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
-import { conversationList } from './projections.js';
+import { conversationList, loadMessage } from './projections.js';
 
 type Member = { user_id: string; role: 'OWNER' | 'ADMIN' | 'MEMBER' };
 type Invite = { invite_id: string; group_id: string; state: string; expires_at: Date };
@@ -13,6 +14,11 @@ const inviteStates = ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELED', 'EXPIRED'];
 const groupCapacity = 200;
 const conflict = (message: string) => fail(409, 'STATE_CONFLICT', message);
 const forbidden = () => fail(403, 'FORBIDDEN', 'The group operation is unavailable.');
+const linkHash = (token: string) => createHash('sha256').update(token).digest();
+const publicName = /^[a-z][a-z0-9_]{2,31}$/;
+const roomPreview = `SELECT g.id AS group_id,g.name,g.description,g.full_history,c.kind AS type,g.public_name,g.join_approval
+  FROM im.groups g JOIN im.conversations c ON c.app_id=g.app_id AND c.group_id=g.id
+  WHERE g.app_id=$1 AND c.encryption_mode='CLOUD'`;
 
 @Injectable()
 export class Groups {
@@ -49,19 +55,21 @@ export class Groups {
     await this.event(q, group);
   }
 
-  async create(p: Principal, name: string, description: string) {
+  async create(p: Principal, name: string, description: string, mode = 'E2EE', kind = 'GROUP') {
     name = name.trim();
-    if (!name || name.includes('\0') || description.includes('\0') || [...name].length > 80 || [...description].length > 500) throw invalid();
+    if (!name || name.includes('\0') || description.includes('\0') || [...name].length > 80 || [...description].length > 500 ||
+        !(kind === 'GROUP' && ['CLOUD', 'E2EE'].includes(mode) || kind === 'CHANNEL' && mode === 'CLOUD')) throw invalid();
     return this.change(p, async (q, user) => {
       const group = newId('grp');
       const conversation = newId('conv');
       const crypto = await required<{ membership_version: string; crypto_state: string }>(q,
-        `INSERT INTO im.groups(app_id,id,name,description) VALUES($1,$2,$3,$4) RETURNING membership_version,crypto_state`,
-        [this.app, group, name, description]);
+        `INSERT INTO im.groups(app_id,id,name,description,crypto_state,target_membership_version,full_history)
+        VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING membership_version,crypto_state`,
+        [this.app, group, name, description, mode === 'CLOUD' ? 'CLOUD' : 'REKEY_PENDING', mode === 'CLOUD' ? 0 : 1, kind === 'CHANNEL']);
       await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state)
         VALUES($1,$2,$3,'OWNER','ACTIVE')`, [this.app, group, user]);
-      await q.query(`INSERT INTO im.conversations(app_id,id,kind,group_id) VALUES($1,$2,'GROUP',$3)`,
-        [this.app, conversation, group]);
+      await q.query(`INSERT INTO im.conversations(app_id,id,kind,group_id,encryption_mode) VALUES($1,$2,$3,$4,$5)`,
+        [this.app, conversation, kind, group, mode]);
       await q.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,1)',
         [this.app, conversation, user]);
       await q.query('INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id) VALUES($1,$2,$3)',
@@ -69,13 +77,16 @@ export class Groups {
       await this.event(q, group);
       const [summary] = await conversationList(q, this.app, user, '', 1, conversation);
       await this.sync.emit(q, 'conversation.updated', conversation, { conversation_id: conversation, visible: true, conversation: summary }, user);
-      return { group_id: group, conversation_id: conversation, ...crypto };
+      return { group_id: group, conversation_id: conversation, type: kind, encryption_mode: mode, ...crypto };
     });
   }
 
   detail(p: Principal, group: string) {
     return required(this.db.pool, `
-      SELECT g.id AS group_id,c.id AS conversation_id,g.name,g.description,m.role,m.user_id AS self_user_id,g.membership_version,g.crypto_state,
+      SELECT g.id AS group_id,c.id AS conversation_id,c.kind AS type,c.encryption_mode,g.name,g.description,m.role,m.user_id AS self_user_id,
+        g.membership_version,g.crypto_state,g.full_history,g.public_name,g.members_can_send,g.slow_seconds,g.discussion_group_id,g.join_approval,g.avatar_png,
+        (SELECT pin.id FROM im.messages pin JOIN im.conversation_members cm ON cm.app_id=pin.app_id AND cm.conversation_id=pin.conversation_id
+          WHERE pin.app_id=g.app_id AND pin.id=g.pinned_message_id AND cm.user_id=$3 AND cm.to_seq IS NULL AND cm.from_seq<=pin.seq) AS pinned_message_id,
         (SELECT count(*)::integer FROM im.group_members WHERE app_id=g.app_id AND group_id=g.id AND state='ACTIVE') AS member_count
       FROM im.groups g
       JOIN im.conversations c ON c.app_id=g.app_id AND c.group_id=g.id
@@ -84,13 +95,188 @@ export class Groups {
   }
 
   async members(p: Principal, group: string, after: string, limit: number) {
-    await this.member(this.db.pool, group, p.user_id);
+    const viewer = await this.member(this.db.pool, group, p.user_id);
+    if (viewer.role === 'MEMBER' && await first(this.db.pool,
+      "SELECT 1 FROM im.conversations WHERE app_id=$1 AND group_id=$2 AND kind='CHANNEL'", [this.app, group])) return [];
     return (await this.db.pool.query<Member>(`
-      SELECT m.user_id,m.role FROM im.group_members m
+      SELECT m.user_id,m.role,u.username FROM im.group_members m JOIN im.users u ON u.app_id=m.app_id AND u.id=m.user_id
       WHERE m.app_id=$1 AND m.group_id=$2 AND m.state='ACTIVE' AND m.user_id>$4
-      AND EXISTS (SELECT 1 FROM im.group_members viewer
-        WHERE viewer.app_id=m.app_id AND viewer.group_id=m.group_id AND viewer.user_id=$3 AND viewer.state='ACTIVE')
+      AND EXISTS (SELECT 1 FROM im.group_members viewer JOIN im.conversations c ON c.app_id=viewer.app_id AND c.group_id=viewer.group_id
+        WHERE viewer.app_id=m.app_id AND viewer.group_id=m.group_id AND viewer.user_id=$3 AND viewer.state='ACTIVE'
+        AND (c.kind<>'CHANNEL' OR viewer.role IN ('OWNER','ADMIN')))
       ORDER BY m.user_id LIMIT $5`, [this.app, group, p.user_id, after, limit])).rows;
+  }
+
+  private cloudRoom(q: Queryable, group: string) {
+    return required<{ id: string; last_seq: string; full_history: boolean; kind: string; join_approval: boolean }>(q,
+      `SELECT c.id,c.last_seq,c.kind,g.full_history,g.join_approval FROM im.conversations c JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
+      WHERE c.app_id=$1 AND c.group_id=$2 AND c.encryption_mode='CLOUD'`, [this.app, group]);
+  }
+
+  private async joinCloud(q: Queryable, group: string, user: string, approved = true) {
+    // Lock the same conversation row that allocates message sequence numbers.
+    await required(q, 'SELECT id FROM im.conversations WHERE app_id=$1 AND group_id=$2 FOR UPDATE', [this.app, group]);
+    const room = await this.cloudRoom(q, group);
+    if (await first(q, "SELECT 1 FROM im.group_members WHERE app_id=$1 AND group_id=$2 AND user_id=$3 AND state='ACTIVE'", [this.app, group, user])) {
+      return { group_id: group, conversation_id: room.id };
+    }
+    if (room.join_approval && !approved) {
+      await q.query('INSERT INTO im.room_join_requests(app_id,group_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [this.app, group, user]);
+      return { group_id: group, pending: true };
+    }
+    await q.query('DELETE FROM im.room_join_requests WHERE app_id=$1 AND group_id=$2 AND user_id=$3', [this.app, group, user]);
+    const { total } = await required<{ total: number }>(q,
+      "SELECT count(*)::int AS total FROM im.group_members WHERE app_id=$1 AND group_id=$2 AND state='ACTIVE'", [this.app, group]);
+    if (total >= groupCapacity) throw conflict('The group has reached capacity.');
+    await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state) VALUES($1,$2,$3,'MEMBER','ACTIVE')
+      ON CONFLICT (app_id,group_id,user_id) DO UPDATE SET role='MEMBER',state='ACTIVE',reservation_expires_at=NULL`, [this.app, group, user]);
+    const from = room.full_history ? '1' : (BigInt(room.last_seq) + 1n).toString();
+    await q.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,$4)', [this.app, room.id, user, from]);
+    await q.query(`INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id,read_through_seq) VALUES($1,$2,$3,$4)
+      ON CONFLICT (app_id,conversation_id,user_id) DO UPDATE SET read_through_seq=EXCLUDED.read_through_seq`, [this.app, room.id, user, room.last_seq]);
+    await this.cloudMembershipChanged(q, group);
+    const [conversation] = await conversationList(q, this.app, user, '', 1, room.id);
+    await this.sync.emit(q, 'conversation.updated', room.id, { conversation_id: room.id, visible: true, conversation }, user);
+    return { group_id: group, conversation_id: room.id };
+  }
+
+  private async cloudMembershipChanged(q: Queryable, group: string) {
+    await q.query(`UPDATE im.groups SET membership_version=membership_version+1,target_membership_version=target_membership_version+1
+      WHERE app_id=$1 AND id=$2`, [this.app, group]);
+    await this.event(q, group);
+  }
+
+  async link(p: Principal, group: string, hours: number) {
+    if (!hours || hours > 168 || hours < 0) throw invalid();
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role === 'MEMBER') throw forbidden();
+      await this.cloudRoom(q, group);
+      const token = randomBytes(24).toString('base64url');
+      const value = await required<{ expires_at: Date }>(q, `INSERT INTO im.room_links(app_id,group_id,token_hash,expires_at)
+        VALUES($1,$2,$3,now()+$4*interval '1 hour') RETURNING expires_at`, [this.app, group, linkHash(token), hours]);
+      return { token, ...value };
+    });
+  }
+
+  revokeLinks(p: Principal, group: string) {
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role === 'MEMBER') throw forbidden();
+      await q.query('DELETE FROM im.room_links WHERE app_id=$1 AND group_id=$2', [this.app, group]);
+    });
+  }
+
+  private linkGroup(q: Queryable, token: string) {
+    if (!/^[\w-]{32}$/.test(token)) throw invalid();
+    return required<{ group_id: string }>(q,
+      'SELECT group_id FROM im.room_links WHERE app_id=$1 AND token_hash=$2 AND expires_at>now()', [this.app, linkHash(token)]);
+  }
+
+  previewLink(token: string) {
+    if (!/^[\w-]{32}$/.test(token)) throw invalid();
+    return required(this.db.pool, roomPreview + ` AND EXISTS (SELECT 1 FROM im.room_links link
+      WHERE link.app_id=g.app_id AND link.group_id=g.id AND link.token_hash=$2 AND link.expires_at>now())`, [this.app, linkHash(token)]);
+  }
+
+  joinLink(p: Principal, token: string) {
+    return this.change(p, async (q, user) => this.joinCloud(q, (await this.linkGroup(q, token)).group_id, user, false));
+  }
+
+  configure(p: Principal, group: string, patch: {
+    full_history?: boolean | null; public_name?: string; members_can_send?: boolean | null; slow_seconds?: number;
+    join_approval?: boolean | null; discussion_group_id?: string; avatar_png?: string;
+  }) {
+    const name = patch.public_name?.trim().toLowerCase();
+    if (patch.avatar_png) {
+      if (patch.avatar_png.length > 43692) throw invalid();
+      const png = Buffer.from(patch.avatar_png, 'base64');
+      if (png.length < 33 || png.length > 32768 || png.toString('base64') !== patch.avatar_png ||
+          png.subarray(0, 16).toString('hex') !== '89504e470d0a1a0a0000000d49484452' ||
+          ![png.readUInt32BE(16), png.readUInt32BE(20)].every(size => size > 0 && size <= 512)) throw invalid();
+    }
+    if (name && !publicName.test(name) || patch.slow_seconds !== undefined && (patch.slow_seconds < 0 || patch.slow_seconds > 3600)) throw invalid();
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role !== 'OWNER') throw forbidden();
+      const room = await this.cloudRoom(q, group);
+      if (room.kind === 'CHANNEL' && (patch.full_history === false || patch.members_can_send != null || patch.slow_seconds !== undefined)) throw invalid();
+      if (patch.discussion_group_id !== undefined && room.kind !== 'CHANNEL') throw invalid();
+      if (patch.discussion_group_id) {
+        const discussion = await this.cloudRoom(q, patch.discussion_group_id);
+        if (discussion.kind !== 'GROUP' || (await this.member(q, patch.discussion_group_id, user)).role !== 'OWNER') throw forbidden();
+      }
+      if (name && await first(q, 'SELECT 1 FROM im.groups WHERE app_id=$1 AND public_name=$2 AND id<>$3', [this.app, name, group])) throw conflict('That public name is already used.');
+      await q.query(`UPDATE im.groups SET full_history=COALESCE($3,full_history), public_name=CASE WHEN $4::text IS NULL THEN public_name ELSE NULLIF($4,'') END,
+        members_can_send=COALESCE($5,members_can_send),slow_seconds=COALESCE($6,slow_seconds),join_approval=COALESCE($7,join_approval),
+        discussion_group_id=CASE WHEN $8::text IS NULL THEN discussion_group_id ELSE NULLIF($8,'') END,
+        avatar_png=CASE WHEN $9::text IS NULL THEN avatar_png ELSE NULLIF($9,'') END WHERE app_id=$1 AND id=$2`,
+      [this.app, group, patch.full_history ?? null, name ?? null, patch.members_can_send ?? null, patch.slow_seconds ?? null,
+        patch.join_approval ?? null, patch.discussion_group_id ?? null, patch.avatar_png ?? null]);
+      await this.event(q, group);
+    });
+  }
+
+  async discover(query: string) {
+    const name = query.trim().toLowerCase().replace(/^@/, '');
+    if (!publicName.test(name)) throw invalid();
+    const { rows } = await this.db.pool.query(roomPreview + ' AND g.public_name=$2', [this.app, name]);
+    return { items: rows };
+  }
+
+  joinPublic(p: Principal, group: string) {
+    return this.change(p, async (q, user) => {
+      await required(q, 'SELECT id FROM im.groups WHERE app_id=$1 AND id=$2 AND public_name IS NOT NULL', [this.app, group]);
+      return this.joinCloud(q, group, user, false);
+    });
+  }
+
+  async requests(p: Principal, group: string) {
+    const q = this.db.pool;
+    if ((await this.member(q, group, p.user_id)).role === 'MEMBER') throw forbidden();
+    const { rows } = await q.query(`SELECT r.user_id,u.username FROM im.room_join_requests r JOIN im.users u ON u.app_id=r.app_id AND u.id=r.user_id
+      JOIN im.group_members manager ON manager.app_id=r.app_id AND manager.group_id=r.group_id AND manager.user_id=$3
+        AND manager.state='ACTIVE' AND manager.role IN ('OWNER','ADMIN')
+      WHERE r.app_id=$1 AND r.group_id=$2 ORDER BY r.requested_at LIMIT 100`, [this.app, group, p.user_id]);
+    return { items: rows };
+  }
+
+  decideRequest(p: Principal, group: string, applicant: string, decision: string) {
+    if (decision !== 'ACCEPT' && decision !== 'REJECT') throw invalid();
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role === 'MEMBER') throw forbidden();
+      await required(q, 'SELECT 1 FROM im.room_join_requests WHERE app_id=$1 AND group_id=$2 AND user_id=$3', [this.app, group, applicant]);
+      if (decision === 'ACCEPT') await this.joinCloud(q, group, applicant);
+      else await q.query('DELETE FROM im.room_join_requests WHERE app_id=$1 AND group_id=$2 AND user_id=$3', [this.app, group, applicant]);
+    });
+  }
+
+  async topics(p: Principal, group: string) {
+    const { rows } = await this.db.pool.query(`SELECT t.id AS topic_id,t.name FROM im.room_topics t
+      JOIN im.group_members gm ON gm.app_id=t.app_id AND gm.group_id=t.group_id AND gm.user_id=$3 AND gm.state='ACTIVE'
+      WHERE t.app_id=$1 AND t.group_id=$2 ORDER BY t.name`, [this.app, group, p.user_id]);
+    return { items: rows };
+  }
+
+  createTopic(p: Principal, group: string, name: string) {
+    name = name.trim();
+    if (!name || [...name].length > 80 || name.includes('\0')) throw invalid();
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role === 'MEMBER' || (await this.cloudRoom(q, group)).kind !== 'GROUP') throw forbidden();
+      if (await first(q, 'SELECT 1 FROM im.room_topics WHERE app_id=$1 AND group_id=$2 AND name=$3', [this.app, group, name])) throw conflict('Topic already exists.');
+      return required(q, `INSERT INTO im.room_topics(app_id,id,group_id,name) VALUES($1,$2,$3,$4) RETURNING id AS topic_id,name`,
+        [this.app, newId('topic'), group, name]);
+    });
+  }
+
+  pinMessage(p: Principal, group: string, message: string) {
+    return this.change(p, async (q, user) => {
+      if ((await this.member(q, group, user)).role === 'MEMBER') throw forbidden();
+      const room = await this.cloudRoom(q, group);
+      if (message) {
+        const row = await loadMessage(q, this.app, p, message);
+        if (!row || row.recalled_at || row.conversation_id !== room.id) throw invalid();
+      }
+      await q.query('UPDATE im.groups SET pinned_message_id=$3 WHERE app_id=$1 AND id=$2', [this.app, group, message || null]);
+      await this.event(q, group);
+    });
   }
 
   async invite(p: Principal, group: string, target: string) {
@@ -140,17 +326,21 @@ export class Groups {
       if (decision === 'ACCEPT') {
         if ((await this.member(q, group, inviter)).role === 'MEMBER') throw forbidden();
         await this.social.assertFriends(q, inviter, user);
-        await q.query(`UPDATE im.group_members SET state='LEFT',reservation_expires_at=NULL
-          WHERE app_id=$1 AND group_id=$2 AND state='JOIN_PENDING' AND reservation_expires_at<=now()`, [this.app, group]);
-        const { total } = await required<{ total: number }>(q, `SELECT count(*)::integer AS total FROM im.group_members
-          WHERE app_id=$1 AND group_id=$2 AND state IN ('ACTIVE','JOIN_PENDING')`, [this.app, group]);
-        if (total >= groupCapacity) throw conflict('The group has reached capacity.');
-        const reserved = await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state,reservation_expires_at)
-          VALUES($1,$2,$3,'MEMBER','JOIN_PENDING',now()+interval '30 minutes')
-          ON CONFLICT (app_id,group_id,user_id) DO UPDATE SET role='MEMBER',state='JOIN_PENDING',
-            reservation_expires_at=excluded.reservation_expires_at WHERE group_members.state='LEFT'`, [this.app, group, user]);
-        if (!reserved.rowCount) throw conflict('The user already occupies a group place.');
-        await this.rekey(q, group);
+        if (await first(q, "SELECT 1 FROM im.conversations WHERE app_id=$1 AND group_id=$2 AND encryption_mode='CLOUD'", [this.app, group])) {
+          await this.joinCloud(q, group, user);
+        } else {
+          await q.query(`UPDATE im.group_members SET state='LEFT',reservation_expires_at=NULL
+            WHERE app_id=$1 AND group_id=$2 AND state='JOIN_PENDING' AND reservation_expires_at<=now()`, [this.app, group]);
+          const { total } = await required<{ total: number }>(q, `SELECT count(*)::integer AS total FROM im.group_members
+            WHERE app_id=$1 AND group_id=$2 AND state IN ('ACTIVE','JOIN_PENDING')`, [this.app, group]);
+          if (total >= groupCapacity) throw conflict('The group has reached capacity.');
+          const reserved = await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state,reservation_expires_at)
+            VALUES($1,$2,$3,'MEMBER','JOIN_PENDING',now()+interval '30 minutes')
+            ON CONFLICT (app_id,group_id,user_id) DO UPDATE SET role='MEMBER',state='JOIN_PENDING',
+              reservation_expires_at=excluded.reservation_expires_at WHERE group_members.state='LEFT'`, [this.app, group, user]);
+          if (!reserved.rowCount) throw conflict('The user already occupies a group place.');
+          await this.rekey(q, group);
+        }
       }
       await q.query('UPDATE im.group_invites SET state=$3 WHERE app_id=$1 AND id=$2', [this.app, id, state]);
       value.state = state;
@@ -179,7 +369,9 @@ export class Groups {
       await q.query(`UPDATE im.conversation_members SET to_seq=$4
         WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 AND to_seq IS NULL`,
         [this.app, conversation.id, target, conversation.last_seq]);
-      await this.rekey(q, group);
+      if (await first(q, "SELECT 1 FROM im.conversations WHERE app_id=$1 AND group_id=$2 AND encryption_mode='CLOUD'", [this.app, group])) {
+        await this.cloudMembershipChanged(q, group);
+      } else await this.rekey(q, group);
       const { membership_version } = await required<{ membership_version: string }>(q,
         'SELECT membership_version FROM im.groups WHERE app_id=$1 AND id=$2', [this.app, group]);
       await this.sync.emit(q, 'group.updated', group, { group_id: group, membership_version, visible: false }, target);

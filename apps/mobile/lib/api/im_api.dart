@@ -287,7 +287,8 @@ class ImApi {
   Future<Session> login(String phone, String password) async {
     if (!_phoneNumber.hasMatch(phone))
       throw const ImApiError('REQUEST_INVALID');
-    final device = _fixtureDevices[phone] ??
+    final device =
+        _fixtureDevices[phone] ??
         (allowFixture ? await _readLocal('device', phone) : null);
     final body = <String, dynamic>{
       'username_or_phone': phone,
@@ -574,13 +575,133 @@ class ImApi {
   Future<JsonObject> createGroup(
     Session session,
     String name,
-    String description,
-  ) => _request(
+    String description, {
+    String type = 'GROUP',
+  }) => _request(
     'POST',
     '/v1/groups',
     session: session,
-    body: {'name': name, 'description': description},
+    body: {
+      'name': name,
+      'description': description,
+      'type': type,
+      'encryption_mode': 'CLOUD',
+    },
   );
+
+  Future<JsonObject> roomTopics(Session session, String group) =>
+      _request('GET', '${_groupPath(group)}/topics', session: session);
+  Future<void> createRoomTopic(
+    Session session,
+    String group,
+    String name,
+  ) async {
+    await _request(
+      'POST',
+      '${_groupPath(group)}/topics',
+      session: session,
+      body: {'name': name},
+    );
+  }
+
+  Future<JsonObject> roomRequests(Session session, String group) =>
+      _request('GET', '${_groupPath(group)}/requests', session: session);
+  Future<void> decideRoomRequest(
+    Session session,
+    String group,
+    String user,
+    String decision,
+  ) async {
+    await _request(
+      'POST',
+      '${_groupPath(group)}/requests/${Uri.encodeComponent(user)}/decision',
+      session: session,
+      body: {'decision': decision},
+    );
+  }
+
+  Future<JsonObject> discussionFor(Session session, String messageId) =>
+      _request(
+        'GET',
+        '/v1/messages/${Uri.encodeComponent(messageId)}/discussion',
+        session: session,
+      );
+
+  Future<JsonObject> discoverRooms(Session session, String query) => _request(
+    'GET',
+    '/v1/room-directory',
+    session: session,
+    query: {'q': query},
+  );
+  Future<JsonObject> previewRoomLink(Session session, String token) => _request(
+    'GET',
+    '/v1/room-links/${Uri.encodeComponent(token)}',
+    session: session,
+  );
+  Future<JsonObject> joinRoom(
+    Session session, {
+    String? group,
+    String? token,
+  }) => _request(
+    'POST',
+    token != null
+        ? '/v1/room-links/${Uri.encodeComponent(token)}/join'
+        : '${_groupPath(group!)}/join',
+    session: session,
+  );
+  Future<JsonObject> createRoomLink(Session session, String group) => _request(
+    'POST',
+    '${_groupPath(group)}/links',
+    session: session,
+    body: {'hours': 24},
+  );
+  Future<void> revokeRoomLinks(Session session, String group) async {
+    await _request('DELETE', '${_groupPath(group)}/links', session: session);
+  }
+
+  Future<void> configureRoom(
+    Session session,
+    String group,
+    JsonObject changes,
+  ) async {
+    await _request(
+      'PATCH',
+      '${_groupPath(group)}/settings',
+      session: session,
+      body: changes,
+    );
+  }
+
+  Future<void> pinRoomMessage(
+    Session session,
+    String group,
+    String message,
+  ) async {
+    await _request(
+      'PUT',
+      '${_groupPath(group)}/pin',
+      session: session,
+      body: {'message_id': message},
+    );
+  }
+
+  Future<JsonObject> message(Session session, String message) => _request(
+    'GET',
+    '/v1/messages/${Uri.encodeComponent(message)}',
+    session: session,
+  );
+  Future<void> editChannelPost(
+    Session session,
+    String message,
+    String content,
+  ) async {
+    await _request(
+      'PATCH',
+      '/v1/messages/${Uri.encodeComponent(message)}/post',
+      session: session,
+      body: {'content': content},
+    );
+  }
 
   Future<JsonObject> groupDetail(Session session, String group) =>
       _request('GET', _groupPath(group), session: session);
@@ -708,11 +829,19 @@ class ImApi {
     body: {'target_user_id': user},
   );
 
-  Future<JsonObject> requests(Session session, {String? page, bool outgoing = false}) => _request(
+  Future<JsonObject> requests(
+    Session session, {
+    String? page,
+    bool outgoing = false,
+  }) => _request(
     'GET',
     '/v1/friend-requests',
     session: session,
-    query: {'direction': outgoing ? 'OUTBOUND' : 'INBOUND', 'state': 'PENDING', ..._page(page)},
+    query: {
+      'direction': outgoing ? 'OUTBOUND' : 'INBOUND',
+      'state': 'PENDING',
+      ..._page(page),
+    },
   );
 
   Future<void> decideRequest(Session session, String id, bool accept) =>
@@ -751,11 +880,18 @@ class ImApi {
     Session session,
     String conversation, {
     String? before,
+    String? topicId,
+    String? replyTo,
   }) => _request(
     'GET',
     '/v1/conversations/${Uri.encodeComponent(conversation)}/messages',
     session: session,
-    query: {'limit': '50', if (before != null) 'before_seq': before},
+    query: {
+      'limit': '50',
+      if (before != null) 'before_seq': before,
+      if (topicId != null) 'topic_id': topicId,
+      if (replyTo != null) 'reply_to': replyTo,
+    },
   );
 
   Future<JsonObject> syncEvents(Session session, String cursor) => _request(
@@ -824,6 +960,8 @@ class ImApi {
     String text, {
     String? attachmentId,
     String encryptionMode = 'E2EE',
+    String? replyTo,
+    String? topicId,
   }) async {
     await requireFixtureServer();
     if (encryptionMode == 'CLOUD') {
@@ -833,6 +971,8 @@ class ImApi {
         'encryption_mode': encryptionMode,
         'protocol_version': 1,
         'cloud_content': text,
+        if (replyTo != null) 'reply_message_id': replyTo,
+        if (topicId != null) 'topic_id': topicId,
         if (attachmentId != null) 'attachment_ids': [attachmentId],
       };
     }
@@ -939,6 +1079,8 @@ class ImApi {
     AttachmentProgress? onProgress,
     Uint8List? poster,
     String encryptionMode = 'E2EE',
+    String? replyTo,
+    String? topicId,
   }) async {
     await requireFixtureServer();
     if (plain.length > maxAttachmentSize)
@@ -984,6 +1126,8 @@ class ImApi {
       payload,
       attachmentId: id,
       encryptionMode: encryptionMode,
+      replyTo: replyTo,
+      topicId: topicId,
     );
   }
 
@@ -1142,9 +1286,13 @@ class ImApi {
     throw const ImApiError('ATTACHMENT_NOT_READY');
   }
 
-  Future<JsonObject> sendFixture(Session session, JsonObject body) async {
+  Future<JsonObject> sendFixture(
+    Session session,
+    JsonObject body, {
+    String? scope,
+  }) async {
     final conversation = stringField(body, 'conversation_id');
-    final key = '${session.deviceId}|$conversation';
+    final key = _outboxKey(session, conversation, scope);
     if (!_submittingDrafts.add(key)) {
       throw const ImApiError('RETRY_PREVIOUS_MESSAGE');
     }
@@ -1155,7 +1303,11 @@ class ImApi {
     }
   }
 
-  Future<JsonObject> _submitFixtureDraft(Session session, JsonObject body, String key) async {
+  Future<JsonObject> _submitFixtureDraft(
+    Session session,
+    JsonObject body,
+    String key,
+  ) async {
     final encoded = jsonEncode(body);
     final existing = await _readLocal('outbox', key);
     if (existing != null && existing != encoded) {
@@ -1165,10 +1317,19 @@ class ImApi {
     await requireFixtureServer();
     JsonObject ack;
     try {
-      ack = await _request('POST', '/v1/messages', session: session, body: body);
+      ack = await _request(
+        'POST',
+        '/v1/messages',
+        session: session,
+        body: body,
+      );
     } on ImApiError catch (error) {
-      if (error.status != null && error.status! >= 400 && error.status! < 500 &&
-          error.status != 401 && error.status != 429 && error.code != 'DEVICE_REVOKED') {
+      if (error.status != null &&
+          error.status! >= 400 &&
+          error.status! < 500 &&
+          error.status != 401 &&
+          error.status != 429 &&
+          error.code != 'DEVICE_REVOKED') {
         await _writeLocal('outbox', key, null);
       }
       rethrow;
@@ -1181,17 +1342,28 @@ class ImApi {
     return ack;
   }
 
-  Future<JsonObject?> pendingFixtureMessage(Session session, String conversation) async {
-    final encoded = await _readLocal('outbox', '${session.deviceId}|$conversation');
+  Future<JsonObject?> pendingFixtureMessage(
+    Session session,
+    String conversation, {
+    String? scope,
+  }) async {
+    final encoded = await _readLocal(
+      'outbox',
+      _outboxKey(session, conversation, scope),
+    );
     if (encoded == null) return null;
     try {
       final draft = jsonDecode(encoded);
-      if (draft is JsonObject && draft['conversation_id'] == conversation) return draft;
+      if (draft is JsonObject && draft['conversation_id'] == conversation)
+        return draft;
     } on FormatException {
       throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
     }
     throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
   }
+
+  String _outboxKey(Session session, String conversation, String? scope) =>
+      '${session.deviceId}|$conversation${scope == null ? '' : '|$scope'}';
 
   String fixtureDraftText(JsonObject draft) {
     if (draft['cloud_content'] case final String content) return content;
@@ -1210,10 +1382,19 @@ class ImApi {
   }
 
   Future<void> saveSyncCheckpoint(
-    Session session, String cursor, List<JsonObject> events, Set<String> deliveries,
-  ) => _writeLocal('sync', session.deviceId, jsonEncode({
-    'cursor': cursor, 'items': events, 'deliveries': deliveries.toList(),
-  }));
+    Session session,
+    String cursor,
+    List<JsonObject> events,
+    Set<String> deliveries,
+  ) => _writeLocal(
+    'sync',
+    session.deviceId,
+    jsonEncode({
+      'cursor': cursor,
+      'items': events,
+      'deliveries': deliveries.toList(),
+    }),
+  );
 
   Future<File?> _localFile(String type, String key) async {
     if (!allowFixture || localState == null) return null;

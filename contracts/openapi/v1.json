@@ -1135,7 +1135,7 @@
     "/v1/groups": {
       "post": {
         "operationId": "createGroup",
-        "summary": "创建群组",
+        "summary": "创建群组或频道",
         "tags": ["群组与会话"],
         "requestBody": {
           "required": true,
@@ -1144,7 +1144,7 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","minLength":0,"maxLength":500}},
+                "properties": {"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","minLength":0,"maxLength":500},"type":{"enum":["GROUP","CHANNEL"],"default":"GROUP"},"encryption_mode":{"enum":["CLOUD","E2EE"],"default":"E2EE"}},
                 "required": ["name"]
               }
             }
@@ -1171,6 +1171,143 @@
           "429": {"$ref":"#/components/responses/RateLimited"},
           "503": {"$ref":"#/components/responses/Unavailable"}
         }
+      }
+    },
+    "/v1/room-directory": {
+      "get": {
+        "operationId": "discoverRooms",
+        "summary": "按公开名称查找云会话",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"q","in":"query","required":true,"schema":{"type":"string"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/RoomPreview"}}},"required":["items"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/join": {
+      "post": {
+        "operationId": "joinPublicRoom",
+        "summary": "加入公开群组或订阅频道",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"$ref":"#/components/schemas/RoomJoined"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/links": {
+      "post": {
+        "operationId": "createRoomLink",
+        "summary": "生成邀请链接",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"hours":{"type":"integer","minimum":1,"maximum":168}},"required":["hours"]}}}},
+        "responses": {"201":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"token":{"type":"string"},"expires_at":{"$ref":"#/components/schemas/Time"}},"required":["token","expires_at"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      },
+      "delete": {
+        "operationId": "revokeRoomLinks",
+        "summary": "撤销全部邀请链接",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"204":{"description":"处理成功"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/room-links/{token}": {
+      "get": {
+        "operationId": "previewRoomLink",
+        "summary": "读取邀请链接指向的会话",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"token","in":"path","required":true,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{32}$"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"$ref":"#/components/schemas/RoomPreview"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/room-links/{token}/join": {
+      "post": {
+        "operationId": "joinRoomLink",
+        "summary": "使用邀请链接加入会话",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"token","in":"path","required":true,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{32}$"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"$ref":"#/components/schemas/RoomJoined"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/settings": {
+      "patch": {
+        "operationId": "configureRoom",
+        "summary": "更新云会话设置",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/RoomSettings"}}}},
+        "responses": {"204":{"description":"处理成功"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/requests": {
+      "get": {
+        "operationId": "listJoinRequests",
+        "summary": "列出待审批的加入申请",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"user_id":{"$ref":"#/components/schemas/Id"},"username":{"type":"string"}},"required":["user_id","username"]}}},"required":["items"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/requests/{user}/decision": {
+      "post": {
+        "operationId": "decideJoinRequest",
+        "summary": "处理加入申请",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"user","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["ACCEPT","REJECT"]}},"required":["decision"]}}}},
+        "responses": {"204":{"description":"处理成功"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/topics": {
+      "get": {
+        "operationId": "listRoomTopics",
+        "summary": "列出云群话题",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/RoomTopic"}}},"required":["items"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      },
+      "post": {
+        "operationId": "createRoomTopic",
+        "summary": "创建云群话题",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1,"maxLength":80}},"required":["name"]}}}},
+        "responses": {"201":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"$ref":"#/components/schemas/RoomTopic"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/groups/{id}/pin": {
+      "put": {
+        "operationId": "pinRoomMessage",
+        "summary": "置顶或取消置顶消息",
+        "tags": ["群组与会话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"message_id":{"type":"string"}},"required":["message_id"]}}}},
+        "responses": {"204":{"description":"处理成功"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/messages/{id}": {
+      "get": {
+        "operationId": "getMessage",
+        "summary": "读取一条消息",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"$ref":"#/components/schemas/MessageView"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/messages/{id}/discussion": {
+      "get": {
+        "operationId": "getPostDiscussion",
+        "summary": "读取频道帖子的讨论群",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"},"group_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"role":{"$ref":"#/components/schemas/Role"},"can_send":{"type":"boolean"},"type":{"const":"GROUP"},"encryption_mode":{"const":"CLOUD"}},"required":["id","conversation_id","group_id","name","role","can_send","type","encryption_mode"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
+      }
+    },
+    "/v1/messages/{id}/post": {
+      "patch": {
+        "operationId": "editChannelPost",
+        "summary": "编辑频道文字帖子",
+        "tags": ["消息与同步"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"content":{"type":"string","minLength":1}},"required":["content"]}}}},
+        "responses": {"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"data":{"type":"object","additionalProperties":false,"properties":{"message_id":{"$ref":"#/components/schemas/Id"}},"required":["message_id"]}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}
       }
     },
     "/v1/groups/{id}": {
@@ -1651,7 +1788,9 @@
         "parameters": [
           {"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
           {"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":200,"default":50}},
-          {"name":"before_seq","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Counter"}}
+          {"name":"before_seq","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Counter"}},
+          {"name":"topic_id","in":"query","schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"reply_to","in":"query","schema":{"$ref":"#/components/schemas/Id"}}
         ],
         "responses": {
           "200": {
@@ -2734,7 +2873,7 @@
       "Cursor": {"type":"string","minLength":1,"maxLength":4096},
       "DeviceStatus": {"type":"string","enum":["PENDING_VERIFICATION","ACTIVE","REVOKED"]},
       "FriendState": {"type":"string","enum":["PENDING","ACCEPTED","REJECTED","CANCELED","EXPIRED"]},
-      "CryptoState": {"type":"string","enum":["REKEY_PENDING","READY"]},
+      "CryptoState": {"type":"string","enum":["REKEY_PENDING","READY","CLOUD"]},
       "Role": {"type":"string","enum":["OWNER","ADMIN","MEMBER"]},
       "ReportState": {"type":"string","enum":["PENDING","IN_REVIEW","RESOLVED","REJECTED"]},
       "Error": {
@@ -2843,6 +2982,10 @@
         },
         "required": ["membership_version","group_epoch","crypto_state"]
       },
+      "RoomSettings": {"type":"object","additionalProperties":false,"properties":{"public_name":{"type":"string","pattern":"^([a-z][a-z0-9_]{2,31})?$"},"full_history":{"type":"boolean"},"members_can_send":{"type":"boolean"},"slow_seconds":{"type":"integer","minimum":0,"maximum":3600},"join_approval":{"type":"boolean"},"discussion_group_id":{"type":"string"},"avatar_png":{"type":"string","maxLength":43692,"contentEncoding":"base64"}}},
+      "RoomPreview": {"type":"object","additionalProperties":false,"properties":{"group_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"description":{"type":"string"},"full_history":{"type":"boolean"},"type":{"type":"string","enum":["GROUP","CHANNEL"]},"public_name":{"type":["string","null"]},"join_approval":{"type":"boolean"}},"required":["group_id","name","description","full_history","type","public_name","join_approval"]},
+      "RoomJoined": {"oneOf":[{"type":"object","additionalProperties":false,"properties":{"group_id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"}},"required":["group_id","conversation_id"]},{"type":"object","additionalProperties":false,"properties":{"group_id":{"$ref":"#/components/schemas/Id"},"pending":{"const":true}},"required":["group_id","pending"]}]},
+      "RoomTopic": {"type":"object","additionalProperties":false,"properties":{"topic_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"}},"required":["topic_id","name"]},
       "GroupCreated": {
         "type": "object",
         "additionalProperties": false,
@@ -2850,9 +2993,11 @@
           "group_id": {"$ref":"#/components/schemas/Id"},
           "conversation_id": {"$ref":"#/components/schemas/Id"},
           "membership_version": {"$ref":"#/components/schemas/Counter"},
+          "type": {"type":"string","enum":["GROUP","CHANNEL"]},
+          "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
           "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
         },
-        "required": ["group_id","conversation_id","membership_version","crypto_state"]
+        "required": ["group_id","conversation_id","type","encryption_mode","membership_version","crypto_state"]
       },
       "Group": {
         "type": "object",
@@ -2866,6 +3011,16 @@
           "self_user_id": {"$ref":"#/components/schemas/Id"},
           "member_count": {"type":"integer","minimum":0,"maximum":200},
           "membership_version": {"$ref":"#/components/schemas/Counter"},
+          "type": {"type":"string","enum":["GROUP","CHANNEL"]},
+          "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
+          "public_name": {"type":["string","null"]},
+          "full_history": {"type":"boolean"},
+          "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
+          "members_can_send": {"type":"boolean"},
+          "slow_seconds": {"type":"integer","minimum":0,"maximum":3600},
+          "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
+          "join_approval": {"type":"boolean"},
+          "avatar_png": {"type":["string","null"]},
           "crypto_state": {"$ref":"#/components/schemas/CryptoState"}
         },
         "required": ["group_id","conversation_id","name","description","role","member_count","membership_version","crypto_state"]
@@ -2873,7 +3028,7 @@
       "GroupMember": {
         "type": "object",
         "additionalProperties": false,
-        "properties": {"user_id":{"$ref":"#/components/schemas/Id"},"role":{"$ref":"#/components/schemas/Role"}},
+        "properties": {"username":{"type":"string"},"user_id":{"$ref":"#/components/schemas/Id"},"role":{"$ref":"#/components/schemas/Role"}},
         "required": ["user_id","role"]
       },
       "Direct": {
@@ -2891,8 +3046,12 @@
         "additionalProperties": false,
         "properties": {
           "conversation_id": {"$ref":"#/components/schemas/Id"},
-          "type": {"type":"string","enum":["DIRECT","GROUP"]},
+          "type": {"type":"string","enum":["DIRECT","GROUP","CHANNEL"]},
           "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
+          "can_send": {"type":"boolean"},
+          "role": {"anyOf":[{"$ref":"#/components/schemas/Role"},{"type":"null"}]},
+          "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
+          "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "last_visible_seq": {"$ref":"#/components/schemas/Counter"},
           "read_through_seq": {"$ref":"#/components/schemas/Counter"},
           "unread_count": {"type":"integer","minimum":0,"maximum":2147483647},
@@ -2905,7 +3064,8 @@
         "required": ["conversation_id","type","encryption_mode","last_visible_seq","read_through_seq","unread_count","pinned","muted"],
         "oneOf": [
           {"properties":{"type":{"type":"string","enum":["DIRECT"]}},"required":["peer_user_id"],"not":{"anyOf":[{"required":["group_id"]},{"required":["group_name"]}]}},
-          {"properties":{"type":{"type":"string","enum":["GROUP"]},"encryption_mode":{"const":"E2EE"}},"required":["group_id"],"not":{"required":["peer_user_id"]}}
+          {"properties":{"type":{"const":"GROUP"}},"required":["group_id"],"not":{"required":["peer_user_id"]}},
+          {"properties":{"type":{"const":"CHANNEL"},"encryption_mode":{"const":"CLOUD"}},"required":["group_id"],"not":{"required":["peer_user_id"]}}
         ]
       },
       "Settings": {
@@ -2985,6 +3145,8 @@
               "encryption_mode": {"const":"CLOUD"},
               "protocol_version": {"const":1},
               "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10,"uniqueItems":true},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
               "cloud_content": {"type":"string","minLength":1,"description":"可为文本或附件描述。UTF-8 编码最多 64 KiB。"}
             },
             "required": ["client_message_id","conversation_id","encryption_mode","protocol_version","cloud_content"]
@@ -3039,6 +3201,10 @@
               "conversation_id": {"$ref":"#/components/schemas/Id"},
               "seq": {"$ref":"#/components/schemas/Counter"},
               "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_username": {"type":"string"},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
+              "edited_at": {"$ref":"#/components/schemas/Time"},
               "sender_user_id": {"$ref":"#/components/schemas/Id"},
               "sender_device_id": {"$ref":"#/components/schemas/Id"},
               "is_own": {"type":"boolean"},
@@ -3065,6 +3231,10 @@
               "conversation_id": {"$ref":"#/components/schemas/Id"},
               "seq": {"$ref":"#/components/schemas/Counter"},
               "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_username": {"type":"string"},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
+              "edited_at": {"$ref":"#/components/schemas/Time"},
               "sender_user_id": {"$ref":"#/components/schemas/Id"},
               "sender_device_id": {"$ref":"#/components/schemas/Id"},
               "is_own": {"type":"boolean"},
@@ -3101,6 +3271,10 @@
               "conversation_id": {"$ref":"#/components/schemas/Id"},
               "seq": {"$ref":"#/components/schemas/Counter"},
               "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_username": {"type":"string"},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
+              "edited_at": {"$ref":"#/components/schemas/Time"},
               "sender_user_id": {"$ref":"#/components/schemas/Id"},
               "sender_device_id": {"$ref":"#/components/schemas/Id"},
               "is_own": {"type":"boolean"},
@@ -3138,6 +3312,10 @@
               "conversation_id": {"$ref":"#/components/schemas/Id"},
               "seq": {"$ref":"#/components/schemas/Counter"},
               "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_username": {"type":"string"},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
+              "edited_at": {"$ref":"#/components/schemas/Time"},
               "sender_user_id": {"$ref":"#/components/schemas/Id"},
               "sender_device_id": {"$ref":"#/components/schemas/Id"},
               "is_own": {"type":"boolean"},
@@ -3169,6 +3347,10 @@
               "conversation_id": {"$ref":"#/components/schemas/Id"},
               "seq": {"$ref":"#/components/schemas/Counter"},
               "committed_at": {"$ref":"#/components/schemas/Time"},
+              "sender_username": {"type":"string"},
+              "reply_message_id": {"$ref":"#/components/schemas/Id"},
+              "topic_id": {"$ref":"#/components/schemas/Id"},
+              "edited_at": {"$ref":"#/components/schemas/Time"},
               "sender_user_id": {"$ref":"#/components/schemas/Id"},
               "sender_device_id": {"$ref":"#/components/schemas/Id"},
               "is_own": {"type":"boolean"},
@@ -3204,7 +3386,7 @@
             "additionalProperties": false,
             "properties": {
               "event_id": {"$ref":"#/components/schemas/Id"},
-              "event": {"type":"string","enum":["message.receive"]},
+              "event": {"type":"string","enum":["message.receive","message.edited"]},
               "occurred_at": {"$ref":"#/components/schemas/Time"},
               "data": {"$ref":"#/components/schemas/MessageView"}
             },

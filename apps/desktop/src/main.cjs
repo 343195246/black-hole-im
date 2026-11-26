@@ -77,7 +77,7 @@ function localOutbox() {
       });
       return Promise.all(files.filter(name => /^[a-f0-9-]{36}\.draft$/.test(name)).map(async name => {
         const draft = await read(join(directory, name));
-        return [draft.body.conversation_id, draft];
+        return [draft.body.conversation_id + (draft.scope ? '|' + draft.scope : ''), draft];
       }));
     },
     save(key, draft) {
@@ -224,7 +224,7 @@ app.whenReady().then(async () => {
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
     'startRealtime',
-    'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember',
+    'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',
     'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
     'report', 'reportStatus',
     'requestRecoveryEmail', 'bindRecoveryEmail', 'issueRecoveryCode', 'requestPasswordReset', 'confirmPasswordReset',
@@ -249,7 +249,8 @@ app.whenReady().then(async () => {
       };
       if (command === 'pickAttachment') {
         if (!fixtures) throw new DesktopError('FIXTURE_SERVER_REQUIRED');
-        if (api.pendingAttachment(args)) return { ok: true, data: { pending: true } };
+        const { conversationId, scope } = args ?? {};
+        if (api.pendingAttachment(conversationId, scope)) return { ok: true, data: { pending: true } };
         if (api.pending(args)) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
         pickedAttachment = undefined;
         const picked = await dialog.showOpenDialog(window, { properties: ['openFile'], title: '选择媒体或文件' });
@@ -258,21 +259,21 @@ app.whenReady().then(async () => {
         if ((await stat(filename)).size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
         const token = randomUUID();
         const videoPath = mediaType(filename)?.startsWith('video/') ? '/picked-video/' + token : undefined;
-        pickedAttachment = { conversationId: args, token, filename, videoPath };
+        pickedAttachment = { conversationId, scope, token, filename, videoPath };
         return { ok: true, data: { token, ...(videoPath ? { videoUrl: 'blackhole://desktop' + videoPath } : {}) } };
       }
       if (command === 'sendAttachment') {
-        const { conversationId, token, poster, encryptionMode } = args ?? {};
+        const { conversationId, token, poster, encryptionMode, replyTo, topicId, scope } = args ?? {};
         const emit = progress('upload', conversationId);
-        if (api.pendingAttachment(conversationId)) {
-          return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit) };
+        if (api.pendingAttachment(conversationId, scope)) {
+          return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit, undefined, encryptionMode, replyTo, topicId, scope) };
         }
         const picked = pickedAttachment;
-        if (!picked || picked.conversationId !== conversationId || picked.token !== token) {
+        if (!picked || picked.conversationId !== conversationId || picked.scope !== scope || picked.token !== token) {
           throw new DesktopError('REQUEST_INVALID');
         }
         pickedAttachment = undefined;
-        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode) };
+        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode, replyTo, topicId, scope) };
       }
       if (command === 'previewAttachment') {
         return { ok: true, data: await api.previewAttachment(args, progress('preview')) };

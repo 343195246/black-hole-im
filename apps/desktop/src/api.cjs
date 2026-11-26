@@ -361,10 +361,32 @@ class DesktopApi {
     return this.#request('/v1/messages/' + id(messageId) + '/view', { method: 'DELETE', auth: true });
   }
 
-  createGroup({ name, description }) {
+  createGroup({ name, description, type, encryptionMode }) {
     return this.#request('/v1/groups', {
-      method: 'POST', auth: true, body: { name: text(name, 1, 160), description: text(description, 0, 1000) },
+      method: 'POST', auth: true, body: { name: text(name, 1, 160), description: text(description, 0, 1000),
+        ...(type && { type }), ...(encryptionMode && { encryption_mode: encryptionMode }) },
     });
+  }
+
+  async room({ operation, target, body, query }) {
+    const group = () => '/v1/groups/' + id(target);
+    const link = () => '/v1/room-links/' + id(target);
+    const routes = {
+      discover: () => ['GET', '/v1/room-directory?q=' + encodeURIComponent(query)],
+      preview: () => ['GET', link()], joinLink: () => ['POST', link() + '/join'],
+      join: () => ['POST', group() + '/join'], link: () => ['POST', group() + '/links'],
+      revoke: () => ['DELETE', group() + '/links'], settings: () => ['PATCH', group() + '/settings'],
+      pin: () => ['PUT', group() + '/pin'], edit: () => ['PATCH', '/v1/messages/' + id(target) + '/post'],
+      message: () => ['GET', '/v1/messages/' + id(target)],
+      discussion: () => ['GET', '/v1/messages/' + id(target) + '/discussion'],
+      topics: () => ['GET', group() + '/topics'], topic: () => ['POST', group() + '/topics'],
+      requests: () => ['GET', group() + '/requests'],
+      decide: () => ['POST', group() + '/requests/' + id(query) + '/decision'],
+    };
+    if (!Object.hasOwn(routes, operation)) throw new DesktopError('REQUEST_INVALID');
+    const [method, path] = routes[operation]();
+    const result = await this.#request(path, { method, auth: true, body });
+    return operation === 'message' ? this.#projectMessage(result) : result;
   }
 
   groupDetails(groupId) {
@@ -454,11 +476,12 @@ class DesktopApi {
     return this.#request('/v1/devices/' + id(deviceId), { method: 'DELETE', auth: true });
   }
 
-  async history({ conversationId, before }) {
+  async history({ conversationId, before, topicId, replyTo }) {
     const generation = this.#sessionGeneration;
     const conversation = id(conversationId);
     if (before != null && (typeof before !== 'string' || !sequence.test(before))) throw new DesktopError('REQUEST_INVALID');
-    const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '');
+    const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '') +
+      (topicId ? '&topic_id=' + id(topicId) : '') + (replyTo ? '&reply_to=' + id(replyTo) : '');
     const page = await this.#request(path, { auth: true });
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
     const items = await Promise.all(page.items.map(row => this.#projectMessage(row, conversation)));
@@ -470,7 +493,7 @@ class DesktopApi {
     const generation = this.#sessionGeneration;
     const page = await this.#request('/v1/sync?limit=100&cursor=' + encodeURIComponent(cursor), { auth: true });
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    const items = await Promise.all(page.items.map(async item => item.event === 'message.receive'
+    const items = await Promise.all(page.items.map(async item => ['message.receive', 'message.edited'].includes(item.event)
       ? { ...item, data: await this.#projectMessage(item.data) } : item));
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
     return { ...page, items };
@@ -503,9 +526,10 @@ class DesktopApi {
       fixture_text = row.encryption_mode === 'CLOUD' ? cloud_content :
         envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
         this.#local.get(row.message_id);
-      const draft = this.#pending.get(conversation);
-      if (draft && row.sender_device_id === this.#session?.device_id &&
-          row.client_message_id === draft.body.client_message_id) {
+      const scope = row.topic_id || row.reply_message_id;
+      const draft = [this.#pending.get(this.#draftKey(conversation, scope)), this.#pending.get(conversation)]
+        .find(candidate => candidate?.body.client_message_id === row.client_message_id);
+      if (draft && (row.is_own && row.encryption_mode === 'CLOUD' || row.sender_device_id === this.#session?.device_id)) {
         fixture_text = draft.text;
         this.#local.set(row.message_id, draft.text);
         await this.#forgetDraft(conversation, draft, this.#session);
@@ -533,13 +557,13 @@ class DesktopApi {
     });
   }
 
-  pending(conversationId) {
-    const draft = this.#pending.get(id(conversationId));
+  pending(args) {
+    const draft = this.#pending.get(typeof args === 'string' ? id(args) : this.#draftKey(args.conversationId, args.scope));
     return draft && !draft.attachment ? draft.text : null;
   }
 
-  pendingAttachment(conversationId) {
-    return Boolean(this.#pending.get(id(conversationId))?.attachment);
+  pendingAttachment(conversationId, scope) {
+    return Boolean(this.#pending.get(this.#draftKey(conversationId, scope))?.attachment);
   }
 
   #blobUrl(value, transfer) {
@@ -549,13 +573,13 @@ class DesktopApi {
     return url;
   }
 
-  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE') {
+  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE', replyTo, topicId, scope) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
     try {
       await this.#fixtureEndpoint();
-      const pending = this.#pending.get(conversation);
+      const pending = this.#pending.get(this.#draftKey(conversation, scope));
       if (pending) {
         if (!pending.attachment) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
         transferProgress(onProgress, pending.attachmentType, 0)(0, 'confirm');
@@ -584,7 +608,7 @@ class DesktopApi {
         method: 'POST', auth: true, body: { object_version_id: version },
       });
       const draft = await this.#createDraft(conversation,
-        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type, encryptionMode);
+        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type, encryptionMode, replyTo, topicId, scope);
       return await this.#commitDraft(conversation, draft);
     } finally {
       this.#sending.delete(conversation);
@@ -706,37 +730,41 @@ class DesktopApi {
     await writeFile(filename, bytes);
   }
 
-  async send({ conversationId, message, encryptionMode = 'E2EE' }) {
+  async send({ conversationId, message, encryptionMode = 'E2EE', replyTo, topicId, scope }) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
     try {
-      return await this.#send(conversation, message, encryptionMode);
+      return await this.#send(conversation, message, encryptionMode, replyTo, topicId, scope);
     } finally {
       this.#sending.delete(conversation);
     }
   }
 
-  async #send(conversation, message, encryptionMode) {
+  async #send(conversation, message, encryptionMode, replyTo, topicId, scope) {
     await this.#fixtureEndpoint();
     message = text(message, 1, 4000).trim();
     if (!message) throw new DesktopError('REQUEST_INVALID');
-    const draft = this.#pending.get(conversation);
+    const draft = this.#pending.get(this.#draftKey(conversation, scope));
     if (draft && draft.text !== message) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
-    return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message, undefined, undefined, encryptionMode));
+    return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message, undefined, undefined, encryptionMode, replyTo, topicId, scope));
+  }
+
+  #draftKey(conversation, scope) {
+    return id(conversation) + (scope ? '|' + id(scope) : '');
   }
 
   #localStateKey(session) {
     return createHash('sha256').update(this.#origin + '|' + id(session.device_id)).digest('hex');
   }
 
-  async #createDraft(conversation, message, attachment, attachmentType, encryptionMode) {
+  async #createDraft(conversation, message, attachment, attachmentType, encryptionMode, replyTo, topicId, scope) {
     const session = this.#session;
     const generation = this.#sessionGeneration;
     if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
     let delivery;
     if (encryptionMode === 'CLOUD') {
-      delivery = { cloud_content: message };
+      delivery = { cloud_content: message, ...(replyTo && { reply_message_id: id(replyTo) }), ...(topicId && { topic_id: id(topicId) }) };
     } else {
       const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
         conversation_id: conversation, claim_id: randomUUID(),
@@ -750,7 +778,7 @@ class DesktopApi {
       };
     }
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    const draft = { text: message, attachment, attachmentType, body: {
+    const draft = { text: message, attachment, attachmentType, scope, body: {
       conversation_id: conversation, client_message_id: randomUUID(),
       encryption_mode: encryptionMode, protocol_version: 1, ...delivery,
       ...(attachment && { attachment_ids: [attachment] }),
@@ -761,7 +789,7 @@ class DesktopApi {
       throw new DesktopError('LOCAL_OUTBOX_UNAVAILABLE');
     }
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    this.#pending.set(conversation, draft);
+    this.#pending.set(this.#draftKey(conversation, scope), draft);
     return draft;
   }
 
@@ -783,14 +811,15 @@ class DesktopApi {
   }
 
   async #forgetDraft(conversation, draft, session) {
-    if (this.#pending.get(conversation) !== draft) return;
+    const key = this.#draftKey(conversation, draft.scope);
+    if (this.#pending.get(key) !== draft) return;
     try {
       await this.#localState?.remove(this.#localStateKey(session), draft);
     } catch {
       // Preserve the exact request for an idempotent retry if cleanup fails.
       return;
     }
-    if (this.#pending.get(conversation) === draft) this.#pending.delete(conversation);
+    if (this.#pending.get(key) === draft) this.#pending.delete(key);
   }
 }
 

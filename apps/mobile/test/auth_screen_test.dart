@@ -81,6 +81,8 @@ class _PhoneApi extends ImApi {
     Session session,
     String conversation, {
     String? before,
+    String? topicId,
+    String? replyTo,
   }) async {
     historyCursors.add(before);
     if (before != null) await olderPage.future;
@@ -131,8 +133,9 @@ class _GroupApi extends _PhoneApi {
   Future<JsonObject> createGroup(
     Session session,
     String name,
-    String description,
-  ) async {
+    String description, {
+    String type = 'GROUP',
+  }) async {
     groupName = name;
     return {'group_id': 'grp_demo'};
   }
@@ -183,6 +186,39 @@ class _GroupApi extends _PhoneApi {
     reports.add(consentedEvidence);
     return {'report_id': 'rpt_id', 'status': 'PENDING'};
   }
+}
+
+class _ChannelApi extends _GroupApi {
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async => {
+    'items': [
+      {
+        'conversation_id': 'conv_grp',
+        'group_id': 'grp_demo',
+        'group_name': '发布频道',
+        'type': 'CHANNEL',
+        'encryption_mode': 'CLOUD',
+        'can_send': false,
+      },
+    ],
+  };
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async => {
+    'group_id': group,
+    'name': '发布频道',
+    'type': 'CHANNEL',
+    'encryption_mode': 'CLOUD',
+    'role': 'MEMBER',
+    'self_user_id': 'self_user',
+    'member_count': 2,
+    'crypto_state': 'CLOUD',
+  };
+
+  @override
+  Future<JsonObject> groupMembers(Session session, String group) async => {
+    'items': [],
+  };
 }
 
 class _RecoveryApi extends _PhoneApi {
@@ -506,6 +542,28 @@ void main() {
       );
     },
   );
+
+  testWidgets('channel subscriber reads history without a composer', (
+    tester,
+  ) async {
+    await openAuth(tester, source: _ChannelApi());
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发布频道'));
+    await tester.pumpAndSettle();
+    expect(find.text('消息 100'), findsOneWidget);
+    expect(find.byTooltip('频道资料'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
+    await tester.tap(find.byTooltip('频道资料'));
+    await tester.pumpAndSettle();
+    expect(find.text('频道 · 2 位订阅者'), findsOneWidget);
+    expect(find.text('生成邀请链接'), findsNothing);
+  });
 
   testWidgets(
     'creates a key-pending group, invites a contact and gates report evidence on consent',

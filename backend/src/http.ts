@@ -314,7 +314,13 @@ class SocialController {
   }
 }
 
-const groupInput = fields({ name: string, description: string });
+const groupInput = fields({ name: string, description: string, type: optional(string), encryption_mode: optional(string) });
+const roomSettings = fields({ public_name: optional(string), full_history: optional(boolean), members_can_send: optional(boolean),
+  slow_seconds: optional(integer), join_approval: optional(boolean), discussion_group_id: optional(string), avatar_png: optional(string) });
+const topicInput = fields({ name: string });
+const inviteLinkInput = fields({ hours: integer });
+const pinMessageInput = fields({ message_id: string });
+const editPostInput = fields({ content: string });
 const memberInput = fields({ user_id: string });
 const roleInput = fields({ role: string });
 const transferInput = fields({ new_owner_user_id: string });
@@ -326,7 +332,52 @@ class GroupsController {
 
   @Post('groups')
   create(@User() p: Principal, @JsonBody(groupInput) req: ReturnType<typeof groupInput>) {
-    return this.groups.create(p, req.name, req.description);
+    return this.groups.create(p, req.name, req.description, req.encryption_mode, req.type);
+  }
+
+  @Get('room-directory')
+  discover(@QueryParams() query: URLSearchParams) { return this.groups.discover(query.get('q') ?? ''); }
+
+  @Post('groups/:id/join') @HttpCode(200)
+  joinPublic(@User() p: Principal, @Param('id') id: string) { return this.groups.joinPublic(p, id); }
+
+  @Post('groups/:id/links')
+  link(@User() p: Principal, @Param('id') id: string, @JsonBody(inviteLinkInput) req: ReturnType<typeof inviteLinkInput>) {
+    return this.groups.link(p, id, req.hours);
+  }
+
+  @Delete('groups/:id/links') @HttpCode(204)
+  revokeLinks(@User() p: Principal, @Param('id') id: string) { return this.groups.revokeLinks(p, id); }
+
+  @Get('room-links/:token')
+  previewLink(@Param('token') token: string) { return this.groups.previewLink(token); }
+
+  @Post('room-links/:token/join') @HttpCode(200)
+  joinLink(@User() p: Principal, @Param('token') token: string) { return this.groups.joinLink(p, token); }
+
+  @Patch('groups/:id/settings') @HttpCode(204)
+  configure(@User() p: Principal, @Param('id') id: string, @JsonBody(roomSettings) req: ReturnType<typeof roomSettings>) {
+    return this.groups.configure(p, id, req);
+  }
+
+  @Get('groups/:id/requests')
+  requests(@User() p: Principal, @Param('id') id: string) { return this.groups.requests(p, id); }
+
+  @Post('groups/:id/requests/:user/decision') @HttpCode(204)
+  decideRequest(@User() p: Principal, @Param('id') id: string, @Param('user') user: string,
+    @JsonBody(decisionInput) req: ReturnType<typeof decisionInput>) { return this.groups.decideRequest(p, id, user, req.decision); }
+
+  @Get('groups/:id/topics')
+  topics(@User() p: Principal, @Param('id') id: string) { return this.groups.topics(p, id); }
+
+  @Post('groups/:id/topics')
+  createTopic(@User() p: Principal, @Param('id') id: string, @JsonBody(topicInput) req: ReturnType<typeof topicInput>) {
+    return this.groups.createTopic(p, id, req.name);
+  }
+
+  @Put('groups/:id/pin') @HttpCode(204)
+  pinMessage(@User() p: Principal, @Param('id') id: string, @JsonBody(pinMessageInput) req: ReturnType<typeof pinMessageInput>) {
+    return this.groups.pinMessage(p, id, req.message_id);
   }
 
   @Get('groups/:id')
@@ -426,9 +477,20 @@ class MessagesController {
     return this.messages.history(p, id, query);
   }
 
+  @Get('messages/:id')
+  message(@User() p: Principal, @Param('id') id: string) { return this.messages.get(p, id); }
+
+  @Get('messages/:id/discussion')
+  discussion(@User() p: Principal, @Param('id') id: string) { return this.messages.discussion(p, id); }
+
   @Post('messages/:id/recall') @HttpCode(200)
   recall(@User() p: Principal, @Param('id') id: string) {
     return this.messages.recall(p, id);
+  }
+
+  @Patch('messages/:id/post')
+  editPost(@User() p: Principal, @Param('id') id: string, @JsonBody(editPostInput) req: ReturnType<typeof editPostInput>) {
+    return this.messages.editPost(p, id, req.content);
   }
 
   @Delete('messages/:id/view') @HttpCode(204)
