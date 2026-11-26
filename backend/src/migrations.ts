@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import pg from 'pg';
+import { sqlState } from './core.js';
+import { migrationDatabaseUrl } from './local-config.js';
 
 const directory = new URL('../migrations/', import.meta.url);
 
@@ -18,7 +20,7 @@ async function loadMigrations() {
   return files;
 }
 
-async function connect(url) {
+async function connect(url: URL) {
   const client = new pg.Client({
     connectionString: url.toString(), connectionTimeoutMillis: 10000, statement_timeout: 300000,
   });
@@ -31,11 +33,11 @@ async function connect(url) {
   }
 }
 
-async function connectDatabase(url, name) {
+async function connectDatabase(url: URL, name: string) {
   try {
     return await connect(url);
   } catch (error) {
-    if (error.code !== '3D000') throw error;
+    if (sqlState(error) !== '3D000') throw error;
   }
   const maintenance = new URL(url);
   maintenance.pathname = '/postgres';
@@ -43,21 +45,23 @@ async function connectDatabase(url, name) {
   try {
     await admin.query('CREATE DATABASE ' + admin.escapeIdentifier(name));
   } catch (error) {
-    if (error.code === '42501') {
+    const code = sqlState(error);
+    if (code === '42501') {
       throw new Error('Target database does not exist. Grant CREATEDB to the configured role or have an administrator create the empty database.');
     }
     // PostgreSQL can report either a duplicate database or a unique catalog collision.
-    if (error.code !== '42P04' && error.code !== '23505') throw error;
+    if (code !== '42P04' && code !== '23505') throw error;
   } finally {
     await admin.end();
   }
   return connect(url);
 }
 
-async function initialize() {
-  let url, name;
+async function initialize(databaseUrl: string) {
+  let url: URL;
+  let name: string;
   try {
-    url = new URL(process.env.IM_DATABASE_URL || '');
+    url = new URL(databaseUrl);
     if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error();
     name = decodeURIComponent(url.pathname.slice(1));
     if (!name) throw new Error();
@@ -86,7 +90,7 @@ async function initialize() {
       try {
         await client.query(file.sql);
       } catch (error) {
-        throw new Error('Could not apply ' + file.name + ' (SQLSTATE ' + (error.code || 'unavailable') + ').');
+        throw new Error('Could not apply ' + file.name + ' (SQLSTATE ' + (sqlState(error) || 'unavailable') + ').');
       }
     }
     if (!existing.history) await client.query(`CREATE TABLE im.schema_migrations (
@@ -105,13 +109,16 @@ async function initialize() {
   }
 }
 
-initialize().catch(error => {
-  if (error.code === '28P01' || error.code === '28000') {
-    console.error('PostgreSQL rejected authentication. Check the username and password in .env.');
-  } else if (error.code) {
-    console.error('Database initialization failed. Check the database settings (code %s).', error.code);
-  } else {
-    console.error(error.message);
+export async function initializeDatabase() {
+  const databaseUrl = await migrationDatabaseUrl();
+  try {
+    await initialize(databaseUrl);
+  } catch (error) {
+    const code = sqlState(error);
+    if (code === '28P01' || code === '28000') {
+      throw new Error('PostgreSQL rejected authentication. Check the username and password in IM_DATABASE_URL.');
+    }
+    if (code) throw new Error('Database initialization failed. Check the database settings (code ' + code + ').');
+    throw error;
   }
-  process.exitCode = 1;
-});
+}

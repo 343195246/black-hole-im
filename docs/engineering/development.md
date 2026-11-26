@@ -38,9 +38,9 @@ Flutter 真机通过 HTTPS/WSS 访问集成环境。Electron 可直接使用上�
 
 后端使用 NestJS 12、TypeScript 和 PostgreSQL。HTTP 控制器处理 REST 路由，WebSocket 网关在同一 HTTP 监听器上接收原生二进制帧。身份与设备、社交关系、会话与消息、同步分别由服务处理。REST 与 WS 复用身份校验、发送事务和已读游标更新，SQL 通过 `pg` 执行。[NestJS 版本兼容性](https://docs.nestjs.com/faq/versions) · [WebSocket 适配器](https://docs.nestjs.com/websockets/adapter)
 
-在 `backend/` 下运行 `pnpm dev` 启动联调服务，或运行 `pnpm dev -Port 8081` 指定回环监听端口。单独编译使用 `npm --prefix backend run build`，契约测试使用 `npm --prefix backend test`。数据库初始化由 `scripts/init-db.ps1` 调用 Node.js 迁移程序，服务启动时检查应用表。已有联调库可直接连接，历史记录与迁移文件校验值沿用原格式。
+在 `backend/` 下运行 `pnpm dev` 启动联调服务，或运行 `pnpm dev --port 8081` 指定回环监听端口。单独编译使用 `npm --prefix backend run build`，契约测试使用 `npm --prefix backend test`。从仓库根目录运行 `npm --prefix backend run db:init` 初始化数据库，服务启动时检查应用表。已有联调库可直接连接，历史记录与迁移文件校验值沿用原格式。
 
-普通开发放开短信发送和输错次数限制，保留验证码内容、有效期与单次消费校验。Flutter 和 Electron 在普通开发模式下会尝试自动完成联调设备验证，失败时可手动重试。需要测试限流、跨设备审批或双账号冒烟流程时，使用 `pnpm dev:strict`。两个联调入口仅连接本机 PostgreSQL 并绑定回环地址。在同一个数据库和应用空间切换模式时，已有设备授权会继续生效。生产入口 `pnpm start:prod` 当前会因缺少正式短信投递和设备证明实现而拒绝启动。
+普通开发放开短信发送和输错次数限制，保留验证码内容、有效期与单次消费校验。Flutter 和 Electron 在普通开发模式下会尝试自动完成联调设备验证，失败时可手动重试。需要测试限流、跨设备审批或双账号冒烟流程时，使用 `pnpm dev:strict`。两个联调入口仅连接本机 PostgreSQL，API 默认绑定回环地址。添加 `--host` 可监听所有 IPv4 网卡，供受信任的局域网联调使用。在同一个数据库和应用空间切换模式时，已有设备授权会继续生效。生产入口 `pnpm start:prod` 当前会因缺少正式短信投递和设备证明实现而拒绝启动。
 
 迁移验收包括原有 REST 状态码及响应结构、WebSocket Protobuf 编解码、双账号冒烟测试、单聊指纹以及 Swagger 本地资源。现有夹具范围仍以双账号联调为准，规划接口返回 `501`。如果原联调实例占用端口，先在原终端停止它，或为 NestJS 联调实例指定另一个端口。
 

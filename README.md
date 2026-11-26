@@ -14,37 +14,33 @@ Black Hole IM 的首发目标为 Flutter Android/iOS 与 Electron Windows。当�
 
 ## 启动本机联调
 
-需要 Node.js 22.12 或更新的受支持 LTS 版本、PowerShell 7 和一个本机 PostgreSQL 数据库。Docker Compose 可选。测试 API 只监听回环地址，短信与设备证明使用联调夹具。
+需要 Node.js 22.12 或更新的受支持 LTS 版本和一个本机 PostgreSQL 数据库。Docker Compose 可选。测试 API 默认监听回环地址，短信与设备证明使用联调夹具。
 
-```powershell
+```sh
 npm --prefix backend ci
 ```
 
-项目根目录的 `.env` 由本地启动脚本读取，新工作区可复制 [配置模板](.env.example)。
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-```
+后端联调和数据库初始化会读取项目根目录的 `.env`。新工作区可将 [配置模板](.env.example) 复制为 `.env`。
 
 使用本机 PostgreSQL 时，把 `IM_DATABASE_URL` 设为本机开发库的连接串。以有建库权限的数据库账号执行初始化。目标数据库已经由管理员创建时，账号只需有权在其中创建 schema 和表。[数据库迁移](docs/database/migrations.md)
 
-```powershell
-pwsh -File scripts/init-db.ps1
+```sh
+npm --prefix backend run db:init
 ```
 
 使用 Docker 时，可保留模板数据库配置并运行以下命令。Compose 只在初始化空卷时执行迁移。更改 `COMPOSE_POSTGRES_*` 时，同步更新服务端的数据库连接串。
 
-```powershell
+```sh
 docker compose --env-file .env -f infrastructure/docker/compose.yaml up -d --wait
 ```
 
 构建并启动 NestJS 联调服务。
 
-```powershell
+```sh
 npm --prefix backend run dev
 ```
 
-使用 pnpm 时，从根目录运行 `pnpm --dir backend dev`，或在 `backend/` 目录直接运行 `pnpm dev`。启动命令都通过 PowerShell 脚本读取根目录的 `.env`。
+使用 pnpm 时，从根目录运行 `pnpm --dir backend dev`，或在 `backend/` 目录直接运行 `pnpm dev`。
 
 | 在 `backend/` 执行 | 用途 |
 | --- | --- |
@@ -52,15 +48,15 @@ npm --prefix backend run dev
 | `pnpm dev:strict` | 严格联调。启用短信限流和验证码输错次数上限，新增设备由已授权设备审批。跑完整冒烟测试时使用此模式 |
 | `pnpm start:prod`（也可用 `pnpm start`） | 生产入口。当前尚未接入正式短信投递和设备证明，命令会报错退出 |
 
-同一地址已有健康的本地联调服务时，再次启动会报告该服务已运行。若端口被占用，可运行 `pnpm --dir backend dev -Port 8081` 或 `npm --prefix backend run dev -- -Port 8081`。监听地址由 `IM_ADDR` 配置并限定在回环地址。修改数据库连接或其他服务端配置后，重启原实例才会应用配置。
+同一地址已有健康的本地联调服务时，再次启动会报告该服务已运行。若端口被占用，可运行 `pnpm --dir backend dev --port 8081` 或 `npm --prefix backend run dev -- --port 8081`。在受信任的局域网联调时，可从 `backend/` 运行 `pnpm dev --host`，让测试 API 监听所有 IPv4 网卡（`0.0.0.0`）。该命令沿用 `IM_ADDR` 配置的端口，或使用 `--port` 指定端口。修改数据库连接或其他服务端配置后，重启原实例才会应用配置。
 
 在启动服务的终端按 `Ctrl+C` 退出。
 
-数据库连接串按 `-DatabaseUrl`、`.env`、进程环境变量的顺序读取。这样编辑 `.env` 后，之前在 PowerShell 中留下的 `IM_DATABASE_URL` 不会覆盖文件。`-EnvFile` 可指定另一份本地配置。监听端口可以用 `-Port` 指定，其余服务配置仍优先读取进程环境变量。`.env` 已列入 Git 忽略规则。
+数据库连接串按 `--database-url`、`.env`、进程环境变量的顺序读取。`--env-file` 可指定另一份本地配置，其相对路径以运行命令时所在的目录为准。监听端口可以用 `--port` 指定，其余服务配置优先读取进程环境变量。`.env` 已列入 Git 忽略规则。
 
 在严格联调服务运行时，从另一窗口执行双账号端到端冒烟测试。测试会创建临时测试账号、授权设备、接受好友申请，随后检查消息重复发送、历史、离线同步及撤销。
 
-```powershell
+```sh
 npm --prefix tests/integration ci
 npm --prefix tests/integration run smoke
 ```

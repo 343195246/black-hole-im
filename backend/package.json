@@ -6,12 +6,15 @@
     "node": "^22.12.0 || >=24.0.0"
   },
   "scripts": {
-    "dev": "pwsh -NoProfile -File ../scripts/start-local-api.ps1",
-    "dev:strict": "pwsh -NoProfile -File ../scripts/start-local-api.ps1 -Strict",
     "build": "tsc -p tsconfig.json",
+    "predev": "npm run build",
+    "dev": "node -- dist/main.js --dev",
+    "predev:strict": "npm run build",
+    "dev:strict": "node -- dist/main.js --dev-strict",
     "start": "node dist/main.js --production",
     "start:prod": "node dist/main.js --production",
-    "db:init": "node scripts/init-db.mjs",
+    "predb:init": "npm run build",
+    "db:init": "node -- dist/main.js --db-init",
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {

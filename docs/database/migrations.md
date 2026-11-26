@@ -2,15 +2,15 @@
 
 ## 使用 .env 初始化
 
-先启动 PostgreSQL，运行 `npm --prefix backend ci`，在项目根目录的 `.env` 设置 `IM_DATABASE_URL`，再执行以下命令。传入 `-EnvFile` 时使用指定文件。
+先启动 PostgreSQL，运行 `npm --prefix backend ci`，在项目根目录的 `.env` 设置 `IM_DATABASE_URL`，再执行以下命令。可用 `npm --prefix backend run db:init -- --env-file <路径>` 指定其他配置文件。使用默认配置时，若根目录的 `.env` 未设置连接串，则读取进程环境变量 `IM_DATABASE_URL`。
 
-```powershell
-pwsh -File scripts/init-db.ps1
+```sh
+npm --prefix backend run db:init
 ```
 
-脚本连接 `.env` 指定的数据库。目标库不存在时，尝试使用同一账号创建。账号没有 `CREATEDB` 权限时，由 PostgreSQL 管理员先创建空库。
+命令连接配置指定的数据库。目标库不存在时，尝试使用同一账号创建。账号没有 `CREATEDB` 权限时，由 PostgreSQL 管理员先创建空库。
 
-初始化脚本按文件名排序，并在 `im.schema_migrations` 记录文件名与 SHA-256。每次运行先核对已有迁移，再在同一事务内执行和记录追加的迁移。已执行文件的名称、顺序或摘要不一致时，脚本会停止。若已有 `im` schema 且缺少迁移记录，脚本也会停止，包括此前直接通过 Compose 或 `psql` 初始化的库。事务失败后可重试，脚本创建的空数据库会保留。
+初始化命令按文件名排序，并在 `im.schema_migrations` 记录文件名与 SHA-256。每次运行先核对已有迁移，再在同一事务内执行和记录追加的迁移。已执行文件的名称、顺序或摘要不一致时，命令会停止。若已有 `im` schema 且缺少迁移记录，命令也会停止，包括此前直接通过 Compose 或 `psql` 初始化的库。事务失败后可重试，初始化时创建的空数据库会保留。
 
 ## 迁移顺序
 

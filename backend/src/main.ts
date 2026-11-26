@@ -7,11 +7,20 @@ import type { NextFunction, Request, Response } from 'express';
 import { CoreModule, FixtureConfig } from './core.js';
 import { BinaryWsAdapter, GatewayModule } from './gateway.js';
 import { HttpModule } from './http.js';
+import { configureLocalApi, isDevelopmentCommand } from './local-config.js';
 
 @Module({ imports: [CoreModule, HttpModule, GatewayModule] })
 class AppModule {}
 
 async function bootstrap() {
+  const command = process.argv[2];
+  if (command === '--db-init') {
+    const { initializeDatabase } = await import('./migrations.js');
+    await initializeDatabase();
+    return;
+  }
+  if (isDevelopmentCommand(command) && !await configureLocalApi(command)) return;
+
   const adapter = new ExpressAdapter();
   adapter.set('case sensitive routing', true);
   adapter.set('strict routing', true);

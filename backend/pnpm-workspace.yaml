@@ -1,3 +1,4 @@
+enablePrePostScripts: true
 minimumReleaseAgeExclude:
   - '@types/node@22.20.6'
   - '@aws-sdk/checksums@3.1002.7'

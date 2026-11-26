@@ -37,7 +37,7 @@ node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64"))'
 
 `IM_SERVICE_CONFIG_TEST_DESTINATIONS` 是以逗号分隔的 `主机:端口` 列表，限制 SMTP 和 MinIO 测试可连接的目标。Twilio 测试只连接其官方 API。配置测试会发送一条测试短信或邮件。MinIO 测试需要桶版本检查权限，以及 `black-hole-im/config-test/` 前缀下的写入、按版本读取和清理权限。 [Twilio 短信接口](https://www.twilio.com/docs/messaging/api/message-resource) · [SMTP TLS 参数](https://nodemailer.com/smtp) · [S3 版本化操作](https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/client/s3/)
 
-从项目根目录执行 `pwsh -File scripts/init-db.ps1` 应用追加迁移。消息推送配置需要 `0007`。重启联调服务后，通过 `?mode=live&section=services` 打开配置登录页。配置管理员的会话在服务重启后重新建立。
+从项目根目录执行 `npm --prefix backend run db:init` 应用追加迁移。消息推送配置需要 `0007`。重启联调服务后，通过 `?mode=live&section=services` 打开配置登录页。配置管理员的会话在服务重启后重新建立。
 
 ## HTTP 接口
 

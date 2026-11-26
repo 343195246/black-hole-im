@@ -1,8 +1,8 @@
 import { Global, Injectable, Module, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import pg, { type PoolClient, type QueryResultRow } from 'pg';
+import { developmentOptions, isDevelopmentCommand, isLoopbackIp, parseFixtureAddress } from './local-config.js';
 
 export const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
 export const payloadLimit = 256 * 1024;
@@ -81,14 +81,6 @@ const databaseTypes: NonNullable<pg.PoolConfig['types']> = {
   },
 };
 
-function isLoopbackIp(host: string) {
-  const family = isIP(host);
-  if (family === 4) return host.startsWith('127.');
-  if (family !== 6) return false;
-  const address = new URL('http://[' + host + ']').hostname;
-  return address === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(address);
-}
-
 @Injectable()
 export class FixtureConfig {
   readonly app = process.env.IM_APP_ID || 'local';
@@ -103,7 +95,8 @@ export class FixtureConfig {
 
   constructor() {
     const mode = process.argv[2];
-    if (process.env.NODE_ENV === 'production' || (mode !== '--local-dev' && mode !== '--local-strict')) {
+    const development = isDevelopmentCommand(mode);
+    if (process.env.NODE_ENV === 'production' || (!development && mode !== '--local-dev' && mode !== '--local-strict')) {
       throw new Error('Production startup is unavailable until real SMS delivery and device proof are implemented. Use the local development launcher for fixtures.');
     }
     if (process.env.IM_DEV_FIXTURES !== '1') {
@@ -112,14 +105,11 @@ export class FixtureConfig {
     if (this.recoveryMailCode && !/^[0-9]{6}$/.test(this.recoveryMailCode)) {
       throw new Error('IM_DEV_RECOVERY_MAIL_CODE must contain six digits.');
     }
-    this.profile = mode === '--local-dev' ? 'development' : 'strict';
-    const address = process.env.IM_ADDR || '127.0.0.1:8080';
-    const match = /^(?:\[([a-f0-9:]+)\]|([0-9.]+)):([0-9]+)$/i.exec(address);
-    this.host = match?.[1] || match?.[2] || '';
-    this.port = Number(match?.[3]);
-    if (!isLoopbackIp(this.host) || !Number.isInteger(this.port) || this.port < 0 || this.port > 65535) {
-      throw new Error('IM_ADDR must bind a numeric loopback address and valid port.');
-    }
+    const options = development ? developmentOptions(mode) : undefined;
+    this.profile = options?.profile ?? (mode === '--local-dev' ? 'development' : 'strict');
+    const { host, port } = parseFixtureAddress(process.env.IM_ADDR || '127.0.0.1:8080', 0, options?.listenOnAllInterfaces);
+    this.host = host;
+    this.port = port;
     if (!/^postgres(?:ql)?:\/\//.test(this.database) || !identifier.test(this.app)
       || Buffer.byteLength(this.signingKey) < 32 || !/^[0-9]{6}$/.test(this.sms)) {
       throw new Error('Set IM_DATABASE_URL, a valid IM_APP_ID and IM_SIGNING_KEY of at least 32 bytes.');
