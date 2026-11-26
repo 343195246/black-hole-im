@@ -190,7 +190,11 @@ void main() {
         request.response.statusCode = 204;
       } else {
         request.response.headers.contentType = ContentType.json;
-        request.response.write('{"data":{}}');
+        request.response.write(
+          request.uri.path == '/v1/blocks'
+              ? '{"data":{"items":[]}}'
+              : '{"data":{}}',
+        );
       }
       await request.response.close();
     });
@@ -226,6 +230,58 @@ void main() {
       await server.close(force: true);
     }
   });
+
+  test(
+    'conversation pages resolve legacy peer IDs without replacing routing IDs',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final lookups = <String?>[];
+      server.listen((request) async {
+        final JsonObject data;
+        if (request.uri.path == '/v1/users/search') {
+          lookups.add(request.uri.queryParameters['q']);
+          data = {
+            'items': [
+              {'user_id': 'usr_peer', 'username': 'alice'},
+            ],
+          };
+        } else {
+          data = {
+            'items': [
+              {'conversation_id': 'conv_a', 'peer_user_id': 'usr_peer'},
+              {
+                'conversation_id': 'conv_b',
+                'peer_user_id': 'usr_b',
+                'peer_username': 'bob',
+              },
+            ],
+            'next_page_token': 'next',
+          };
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode({'data': data}));
+        await request.response.close();
+      });
+      final api = ImApi(
+        baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        allowFixture: true,
+      );
+      final session = Session('token', 'mobile', DeviceStatus.active);
+      try {
+        final page = await api.conversations(session);
+        final items = resultItems(page);
+        expect(items.first['peer_username'], 'alice');
+        expect(items.first['peer_user_id'], 'usr_peer');
+        expect(items.last['peer_username'], 'bob');
+        expect(page['next_page_token'], 'next');
+        await api.conversations(session, page: 'next');
+        expect(lookups, ['usr_peer']);
+      } finally {
+        api.close();
+        await server.close(force: true);
+      }
+    },
+  );
 
   test('remote plaintext service URLs are rejected', () {
     expect(

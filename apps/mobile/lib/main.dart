@@ -1063,7 +1063,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 rows: _results!,
                 empty: '未找到用户',
                 builder: (row) => ListTile(
-                  title: Text(_name(row, 'user_id')),
+                  title: Text(_usernameLabel(row['username'])),
                   trailing: TextButton(
                     onPressed: () => _action(
                       () => api.invite(session, stringField(row, 'user_id')),
@@ -1079,7 +1079,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
               rows: _requests,
               empty: '暂无待处理申请',
               builder: (row) => ListTile(
-                title: Text(row['sender_username'] as String? ?? '用户名暂不可用'),
+                title: Text(_usernameLabel(row['sender_username'])),
                 trailing: Wrap(
                   children: [
                     TextButton(
@@ -1126,7 +1126,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     )
                   : const SizedBox.shrink(),
               builder: (row) => ListTile(
-                title: Text(row['target_username'] as String? ?? stringField(row, 'target_user_id')),
+                title: Text(_usernameLabel(row['target_username'])),
                 trailing: TextButton(
                   onPressed: () => _action(
                     () => api.cancelRequest(session, stringField(row, 'request_id')),
@@ -1158,11 +1158,16 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                   final groupId = row['group_id'];
                   final isGroup = row['type'] == 'GROUP';
                   final title = isGroup
-                      ? _name(row, 'group_id')
-                      : _name(row, 'conversation_id');
-                  final groupTitle = row['group_name'] as String?;
+                      ? _usernameLabel(row['group_name'], fallback: '群聊')
+                      : _usernameLabel(
+                          row['peer_username'],
+                          fallback: _usernameLabel(
+                            row['title'],
+                            fallback: '单聊',
+                          ),
+                        );
                   return ListTile(
-                    title: Text(groupTitle ?? title),
+                    title: Text(title),
                     subtitle: Text(
                       [
                         row['type'] == 'GROUP' ? '群聊' : '单聊',
@@ -1205,7 +1210,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 case 1:
                   final user = stringField(row, 'user_id');
                   return ListTile(
-                    title: Text(_name(row, 'user_id')),
+                    title: Text(_usernameLabel(row['username'])),
                     trailing: PopupMenuButton<String>(
                       tooltip: '联系人操作',
                       onSelected: (operation) => operation == '举报用户'
@@ -1223,13 +1228,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         stringField(row, 'user_id'),
                       );
                       if (mounted)
-                        await _chat(id, _name(row, 'user_id'), peer: user);
+                        await _chat(
+                          id,
+                          _usernameLabel(row['username']),
+                          peer: user,
+                        );
                     }, '会话已更新'),
                   );
                 case 3:
                   final user = stringField(row, 'user_id');
                   return ListTile(
-                    title: Text(_name(row, 'user_id')),
+                    title: Text(_usernameLabel(row['username'])),
                     trailing: TextButton(
                       onPressed: () => _contactAction(user, '解除拉黑'),
                       child: const Text('解除拉黑'),
@@ -1239,7 +1248,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                   final id = stringField(row, 'device_id');
                   final here = id == session.deviceId;
                   return ListTile(
-                    title: Text(_name(row, 'device_id')),
+                    title: Text(
+                      _usernameLabel(row['device_name'], fallback: id),
+                    ),
                     subtitle: Text(
                       here
                           ? '当前设备 · ${_deviceLabel(row['status'])}'
@@ -1259,7 +1270,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                                 context: context,
                                 builder: (context) => AlertDialog(
                                   title: const Text('撤销此设备？'),
-                                  content: Text(_name(row, 'device_id')),
+                                  content: Text(
+                                    _usernameLabel(
+                                      row['device_name'],
+                                      fallback: id,
+                                    ),
+                                  ),
                                   actions: [
                                     TextButton(
                                       onPressed: () =>
@@ -1378,19 +1394,8 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
   );
 }
 
-String _name(JsonObject row, String fallback) {
-  for (final key in [
-    'display_name',
-    'username',
-    'title',
-    'device_name',
-    fallback,
-  ]) {
-    final value = row[key];
-    if (value is String && value.isNotEmpty) return value;
-  }
-  return '未知';
-}
+String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}) =>
+    value is String && value.isNotEmpty ? value : fallback;
 
 String _deviceLabel(Object? code) => switch (code) {
   'ACTIVE' => '已授权',
@@ -1867,6 +1872,7 @@ class _ConversationState extends State<_Conversation>
   }
 
   bool _isOwnMessage(JsonObject row) {
+    if (row['is_own'] case final bool own) return own;
     final sender = row['sender_user_id'];
     return row['sender_device_id'] == widget.session.deviceId ||
         (!widget.group &&
@@ -1928,6 +1934,17 @@ class _ConversationState extends State<_Conversation>
       }
     }
     const receiptStyle = TextStyle(color: _muted);
+    final sender = row['sender_user_id'];
+    final caption =
+        receipt ??
+        _usernameLabel(
+          row['sender_username'],
+          fallback: _isOwnMessage(row)
+              ? '我'
+              : !widget.group && sender != null && sender == widget.peer
+              ? widget.title
+              : '用户名暂不可用',
+        );
     final attachment = _fixture
         ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
         : null;
@@ -1945,7 +1962,7 @@ class _ConversationState extends State<_Conversation>
                   session: widget.session,
                   inlinePlayback: _inlinePlayback,
                 ),
-                if (receipt != null) Text(receipt, style: receiptStyle),
+                Text(caption, style: receiptStyle),
               ],
             ),
           ),
@@ -1957,10 +1974,7 @@ class _ConversationState extends State<_Conversation>
       contentPadding: const EdgeInsets.symmetric(horizontal: 2),
       title: Text(content.startsWith(attachmentMarker) ? '附件详情不可用' : content),
       trailing: _messageMenu(row),
-      subtitle: Text(
-        receipt ?? '${row['sender_user_id'] ?? ''}',
-        style: receiptStyle,
-      ),
+      subtitle: Text(caption, style: receiptStyle),
     );
   }
 

@@ -98,6 +98,7 @@ class ImApiError implements Exception {
 
 class ImApi {
   static final _phoneNumber = RegExp(r'^\+[1-9][0-9]{1,14}$');
+  final _usernames = Expando<Map<String, Future<String?>>>();
   ImApi({
     required this.baseUri,
     required this.allowFixture,
@@ -462,12 +463,18 @@ class ImApi {
     session: session,
   );
 
-  Future<JsonObject> conversations(Session session, {String? page}) => _request(
-    'GET',
-    '/v1/conversations',
-    session: session,
-    query: _page(page),
-  );
+  Future<JsonObject> conversations(Session session, {String? page}) async =>
+      _withUsernames(
+        session,
+        await _request(
+          'GET',
+          '/v1/conversations',
+          session: session,
+          query: _page(page),
+        ),
+        userKey: 'peer_user_id',
+        nameKey: 'peer_username',
+      );
 
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
@@ -478,8 +485,58 @@ class ImApi {
     session: session,
   );
 
-  Future<JsonObject> blocks(Session session, {String? page}) =>
-      _request('GET', '/v1/blocks', session: session, query: _page(page));
+  Future<JsonObject> blocks(Session session, {String? page}) async =>
+      _withUsernames(
+        session,
+        await _request(
+          'GET',
+          '/v1/blocks',
+          session: session,
+          query: _page(page),
+        ),
+      );
+
+  Future<JsonObject> _withUsernames(
+    Session session,
+    JsonObject page, {
+    String userKey = 'user_id',
+    String nameKey = 'username',
+  }) async {
+    final rows = resultItems(page);
+    final cache = _usernames[session] ??= {};
+    Future<JsonObject> resolve(JsonObject row) async {
+      final user = row[userKey];
+      final username = row[nameKey];
+      if (user is! String ||
+          user.isEmpty ||
+          (username is String && username.isNotEmpty)) {
+        return row;
+      }
+      final lookup = cache.putIfAbsent(user, () async {
+        try {
+          final matches = resultItems(await searchUser(session, user));
+          for (final match in matches) {
+            final name = match['username'];
+            if (match['user_id'] == user && name is String && name.isNotEmpty)
+              return name;
+          }
+        } on ImApiError {
+          // A missing profile or lookup failure should not hide the original list.
+        }
+        return null;
+      });
+      final name = await lookup;
+      if (name != null) return {...row, nameKey: name};
+      if (identical(cache[user], lookup)) cache.remove(user);
+      return row;
+    }
+
+    final items = <JsonObject>[];
+    for (var start = 0; start < rows.length; start += 8) {
+      items.addAll(await Future.wait(rows.skip(start).take(8).map(resolve)));
+    }
+    return {...page, 'items': items};
+  }
 
   Future<void> setBlocked(Session session, String user, bool blocked) =>
       _request(
@@ -546,12 +603,16 @@ class ImApi {
     session: session,
   );
 
-  Future<JsonObject> groupMembers(Session session, String group) => _request(
-    'GET',
-    '${_groupPath(group)}/members',
-    session: session,
-    query: {'limit': '200'},
-  );
+  Future<JsonObject> groupMembers(Session session, String group) async =>
+      _withUsernames(
+        session,
+        await _request(
+          'GET',
+          '${_groupPath(group)}/members',
+          session: session,
+          query: {'limit': '200'},
+        ),
+      );
 
   Future<JsonObject> inviteGroupMember(
     Session session,

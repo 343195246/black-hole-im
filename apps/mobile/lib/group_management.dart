@@ -298,7 +298,12 @@ class _GroupDetailsState extends State<_GroupDetails> {
     ];
     return ListTile(
       contentPadding: EdgeInsets.zero,
-      title: Text(_name(member, 'user_id')),
+      title: Text(
+        _usernameLabel(
+          member['username'],
+          fallback: user == self ? '我' : '用户名暂不可用',
+        ),
+      ),
       subtitle: Text('${_role(role)}${user == self ? ' · 我' : ''}'),
       trailing: operations.isEmpty
           ? null
@@ -344,7 +349,7 @@ class _GroupContactPickerState extends State<_GroupContactPicker> {
         builder: (row) {
           final id = stringField(row, 'user_id');
           return ListTile(
-            title: Text(_name(row, 'user_id')),
+            title: Text(_usernameLabel(row['username'])),
             enabled: !widget.excluded.contains(id),
             onTap: widget.excluded.contains(id)
                 ? null

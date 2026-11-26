@@ -66,7 +66,12 @@ class _PhoneApi extends ImApi {
   Future<JsonObject> conversations(Session session, {String? page}) async => {
     'items': <JsonObject>[
       if (includeHistory)
-        {'conversation_id': 'fixture_chat', 'title': '测试会话', 'type': 'DIRECT'},
+        {
+          'conversation_id': 'fixture_chat',
+          'peer_user_id': 'usr_fixture_peer',
+          'peer_username': '测试好友',
+          'type': 'DIRECT',
+        },
     ],
   };
 
@@ -85,6 +90,7 @@ class _PhoneApi extends ImApi {
         final seq = newest - index;
         return {
           'message_id': 'message_$seq',
+          'sender_user_id': 'usr_fixture_peer',
           'seq': '$seq',
           'envelope': {'ciphertext': base64Encode(utf8.encode('消息 $seq'))},
         };
@@ -439,10 +445,20 @@ void main() {
       );
       await tester.tap(find.widgetWithText(FilledButton, '登录'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('测试会话'));
+      expect(find.text('fixture_chat'), findsNothing);
+      await tester.tap(find.text('测试好友'));
       await tester.pumpAndSettle();
       expect(api.historyCursors, [null]);
       expect(find.text('消息 100'), findsOneWidget);
+      final latest = find.ancestor(
+        of: find.text('消息 100'),
+        matching: find.byType(ListTile),
+      );
+      expect(
+        find.descendant(of: latest, matching: find.text('测试好友')),
+        findsOneWidget,
+      );
+      expect(find.text('usr_fixture_peer'), findsNothing);
       expect(find.text('消息 51'), findsNothing);
       expect(find.text('消息 50'), findsNothing);
       final list = find.byType(CustomScrollView);
