@@ -907,6 +907,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           group: group,
           peer: peer,
           realtime: _realtime?.updates,
+          recordHistory: _realtime?.recordHistory,
         ),
       ),
     );
@@ -1474,6 +1475,7 @@ class _Conversation extends StatefulWidget {
     required this.group,
     this.peer,
     this.realtime,
+    this.recordHistory,
   });
   final ImApi api;
   final Session session;
@@ -1482,6 +1484,7 @@ class _Conversation extends StatefulWidget {
   final bool group;
   final String? peer;
   final Stream<RealtimeUpdate>? realtime;
+  final void Function(List<JsonObject>)? recordHistory;
 
   @override
   State<_Conversation> createState() => _ConversationState();
@@ -1580,6 +1583,7 @@ class _ConversationState extends State<_Conversation>
       );
       if (!mounted || (older && _before != before)) return;
       final items = resultItems(page);
+      widget.recordHistory?.call(items);
       setState(() {
         // A disjoint latest page starts a new contiguous history window.
         if (!older &&

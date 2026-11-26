@@ -23,6 +23,7 @@ class RealtimeSession {
   final _updates = StreamController<RealtimeUpdate>.broadcast(sync: true);
   final _seen = <String>{};
   final _deliveries = <String>{};
+  final _historyDeliveries = <String>{};
   final _deliveryRequests = <String, String>{};
   final _random = Random();
   WebSocket? _socket;
@@ -31,6 +32,7 @@ class RealtimeSession {
   Timer? _heartbeat;
   Timer? _syncTimer;
   String? _cursor;
+  List<JsonObject> _lastEvents = [];
   bool _loadedCheckpoint = false;
   bool _restored = false;
   bool _foreground = false;
@@ -44,6 +46,19 @@ class RealtimeSession {
   int _request = 0;
 
   Stream<RealtimeUpdate> get updates => _updates.stream;
+
+  void recordHistory(List<JsonObject> items) {
+    if (_closed) return;
+    for (final row in items) {
+      final id = row['message_id'];
+      if (id is String && row['receipt_pending'] == true &&
+          row['is_own'] == false && row['content_state'] == 'AVAILABLE' &&
+          !_deliveries.contains(id)) {
+        _historyDeliveries.add(id);
+      }
+    }
+    if (_historyDeliveries.isNotEmpty) _scheduleSync();
+  }
 
   void setForeground(bool value) {
     if (_closed || (value && _invalidSession) || value == _foreground) return;
@@ -257,6 +272,9 @@ class RealtimeSession {
         _loadedCheckpoint = true;
         if (checkpoint?['cursor'] case final String cursor when cursor.isNotEmpty) {
           _cursor = cursor;
+          if (checkpoint?['items'] case final List items) {
+            _lastEvents = items.whereType<JsonObject>().toList();
+          }
           _restored = true;
           if (checkpoint?['deliveries'] case final List deliveries) {
             _deliveries.addAll(deliveries.whereType<String>());
@@ -264,6 +282,14 @@ class RealtimeSession {
         }
       }
       if (_cursor == null) await _snapshot();
+      if (_foreground && !_closed && _cursor != null && _historyDeliveries.isNotEmpty) {
+        final ids = _historyDeliveries.toSet();
+        await _api.saveSyncCheckpoint(_session, _cursor!, _lastEvents, {..._deliveries, ...ids});
+        if (!_foreground || _closed) return;
+        _deliveries.addAll(ids);
+        _historyDeliveries.removeAll(ids);
+        _sendDeliveries();
+      }
       while (_foreground && !_closed && _cursor != null) {
         final cursor = _cursor!;
         final page = await _api.syncEvents(_session, cursor);
@@ -279,17 +305,21 @@ class RealtimeSession {
           stringField(item, 'event');
           if (item['data'] is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
         }
+        final historyDeliveries = _historyDeliveries.toList();
         final deliveries = <String>{
+          ...historyDeliveries,
           for (final item in items)
             if (item['event'] == 'message.receive' &&
                 item['data']['is_own'] == false &&
                 item['data']['content_state'] == 'AVAILABLE' &&
+                item['data']['receipt_pending'] != false &&
                 item['data']['message_id'] is String)
               item['data']['message_id'] as String,
         };
         await _api.saveSyncCheckpoint(_session, next, items, {..._deliveries, ...deliveries});
         if (!_foreground || _closed) return;
         _deliveries.addAll(deliveries);
+        _historyDeliveries.removeAll(historyDeliveries);
         if (_restored) {
           _restored = false;
           _updates.add(const RealtimeUpdate.reset());
@@ -302,6 +332,7 @@ class RealtimeSession {
           _updates.add(RealtimeUpdate(item['event'] as String, item['data'] as JsonObject));
         }
         _cursor = next;
+        _lastEvents = items;
         _sendDeliveries();
         if (!hasMore) break;
       }
@@ -364,6 +395,7 @@ class RealtimeSession {
     _seen.clear();
     _updates.add(const RealtimeUpdate.reset());
     _cursor = watermark;
+    _lastEvents = [];
   }
 }
 

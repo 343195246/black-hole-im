@@ -36,10 +36,17 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   const requests = [];
   const updates = [];
   let checkpoint;
+  let failHistorySave = false;
   const realtime = new Realtime({
     realtimeCredentials: () => ({ url: 'ws://127.0.0.1:8080/v1/ws', token: 'local-token', device: 'dev_1' }),
     async loadSyncCheckpoint() { return checkpoint; },
-    async saveSyncCheckpoint(value) { checkpoint = structuredClone(value); },
+    async saveSyncCheckpoint(value) {
+      if (failHistorySave && value.deliveries.includes('history-one')) {
+        failHistorySave = false;
+        throw new Error('Simulated disk failure');
+      }
+      checkpoint = structuredClone(value);
+    },
     async syncSnapshot(token) {
       requests.push(['snapshot', token]);
       if (!token) snapshotNumber++;
@@ -90,6 +97,14 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   assert.equal(delivery.messageDelivered.messageId, 'message-one');
   assert.deepEqual(checkpoint.deliveries, ['message-one']);
   sockets[0].emit({ requestId: delivery.requestId, commandOk: {} });
+  failHistorySave = true;
+  const historyRow = { message_id: 'history-one', receipt_pending: true, is_own: false, content_state: 'AVAILABLE' };
+  realtime.recordHistory([historyRow, historyRow, { ...historyRow, message_id: 'own', is_own: true }]);
+  await until(() => !failHistorySave && !realtime.run.draining);
+  assert.ok(!sockets[0].commands.some(command => command.messageDelivered?.messageId === 'history-one'));
+  realtime.recordHistory([historyRow]);
+  await until(() => sockets[0].commands.some(command => command.messageDelivered?.messageId === 'history-one'));
+  assert.deepEqual(checkpoint.deliveries, ['history-one']);
 
   expired = true;
   sockets[0].close();
@@ -103,4 +118,7 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   realtime.start();
   await until(() => requests.length > 0);
   assert.deepEqual(requests[0], ['sync', 'baseline-2']);
+  sockets[2].open();
+  sockets[2].emit({ connectionAuthenticated: { deviceId: 'dev_1' } });
+  await until(() => sockets[2].commands.some(command => command.messageDelivered?.messageId === 'history-one'));
 });

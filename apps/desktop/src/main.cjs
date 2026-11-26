@@ -294,6 +294,12 @@ app.whenReady().then(async () => {
         rememberConversation({ conversation_id: args.conversationId, ...data });
         return { ok: true, data };
       }
+      if (command === 'history') {
+        const run = realtime.run;
+        const data = await api.history(args);
+        if (run) realtime.recordHistory(data.items, run);
+        return { ok: true, data };
+      }
       if (command === 'list' && args === 'conversations') {
         const data = await api.list(args);
         for (const conversation of data.items) rememberConversation(conversation);

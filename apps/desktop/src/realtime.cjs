@@ -22,7 +22,8 @@ class Realtime {
     if (this.run) return;
     const run = {
       seen: new Set(), liveHints: new Set(), conversations: new Map(),
-      deliveries: new Set(), deliveryRequests: new Map(), retryDelay: 1000,
+      deliveries: new Set(), deliveryRequests: new Map(), historyDeliveries: new Set(),
+      lastEvents: [], retryDelay: 1000,
     };
     this.run = run;
     this.connect(run);
@@ -147,6 +148,17 @@ class Realtime {
     });
   }
 
+  recordHistory(items, run = this.run) {
+    if (!run || run !== this.run) return;
+    for (const row of items) {
+      if (row.receipt_pending === true && row.is_own === false &&
+          row.content_state === 'AVAILABLE' && !run.deliveries.has(row.message_id)) {
+        run.historyDeliveries.add(row.message_id);
+      }
+    }
+    if (run.historyDeliveries.size) this.wake(run);
+  }
+
   async drain(run) {
     while (run.dirty && this.run === run) {
       run.dirty = false;
@@ -158,6 +170,7 @@ class Realtime {
           if (typeof checkpoint?.cursor === 'string' && Array.isArray(checkpoint.conversations) &&
               Array.isArray(checkpoint.events)) {
             run.cursor = checkpoint.cursor;
+            run.lastEvents = checkpoint.events;
             run.conversations = new Map(checkpoint.conversations.map(item => [item.conversation_id, item]));
             if (Array.isArray(checkpoint.deliveries)) run.deliveries = new Set(checkpoint.deliveries);
             run.restored = true;
@@ -183,7 +196,18 @@ class Realtime {
           if (this.run !== run) return;
           this.publish({ snapshot: items, reset: run.hadSnapshot === true });
           run.cursor = cursor;
+          run.lastEvents = [];
           run.hadSnapshot = true;
+        }
+        if (run.historyDeliveries.size) {
+          const ids = [...run.historyDeliveries];
+          await this.saveCheckpoint(run, run.cursor, run.lastEvents, ids);
+          if (this.run !== run) return;
+          for (const id of ids) {
+            run.deliveries.add(id);
+            run.historyDeliveries.delete(id);
+          }
+          this.sendDeliveries(run);
         }
         let more;
         do {
@@ -201,9 +225,11 @@ class Realtime {
             pageIds.add(item.event_id);
             return true;
           });
-          const deliveries = [];
+          const historyDeliveries = [...run.historyDeliveries];
+          const deliveries = [...historyDeliveries];
           for (const { event, data } of events) {
-            if (event === 'message.receive' && data.is_own === false && data.content_state === 'AVAILABLE') {
+            if (event === 'message.receive' && data.is_own === false &&
+                data.content_state === 'AVAILABLE' && data.receipt_pending !== false) {
               deliveries.push(data.message_id);
             }
             if (event !== 'conversation.updated') continue;
@@ -214,6 +240,7 @@ class Realtime {
           await this.saveCheckpoint(run, page.next_cursor, events, deliveries);
           if (this.run !== run) return;
           for (const id of deliveries) run.deliveries.add(id);
+          for (const id of historyDeliveries) run.historyDeliveries.delete(id);
           for (const item of events) {
             run.seen.add(item.event_id);
             if (run.seen.size > 2048) run.seen.delete(run.seen.values().next().value);
@@ -223,6 +250,7 @@ class Realtime {
             liveEventIds: events.filter(item => run.liveHints.delete(item.event_id)).map(item => item.event_id),
           });
           run.cursor = page.next_cursor;
+          run.lastEvents = events;
           this.sendDeliveries(run);
           more = page.has_more;
         } while (more);

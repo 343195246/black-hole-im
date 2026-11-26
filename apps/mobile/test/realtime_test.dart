@@ -12,6 +12,10 @@ void main() {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final sockets = <WebSocket>[];
     final authFrames = <List<int>>[];
+    final historyReceipts = <WebSocket>[];
+    final historyReported = Completer<void>();
+    final historyReplayed = Completer<void>();
+    final historyId = utf8.encode('history-message');
     final cursors = <String>[];
     final pages = <String?>[];
     final received = <String>[];
@@ -25,6 +29,13 @@ void main() {
         sockets.add(socket);
         socket.listen((value) {
           final frame = value as List<int>;
+          if (frame.length >= historyId.length &&
+              utf8.decode(frame.sublist(frame.length - historyId.length), allowMalformed: true) == 'history-message') {
+            historyReceipts.add(socket);
+            if (!historyReported.isCompleted) historyReported.complete();
+            if (sockets.indexOf(socket) == 2 && !historyReplayed.isCompleted) historyReplayed.complete();
+            return;
+          }
           if (frame.length < 2 ||
               frame.sublist(frame.length - 2).join(',') == '90,0')
             return;
@@ -125,6 +136,16 @@ void main() {
         'sample-token',
       );
       expect(received, ['snapshot', 'message.receive']);
+      final row = {
+        'message_id': 'history-message', 'receipt_pending': true,
+        'is_own': false, 'content_state': 'AVAILABLE',
+      };
+      realtime.recordHistory([row, row]);
+      await historyReported.future.timeout(const Duration(seconds: 5));
+      final persisted = await api.loadSyncCheckpoint(
+        const Session('sample-token', 'device', DeviceStatus.active),
+      );
+      expect(persisted?['deliveries'], ['history-message']);
       expiration = true;
       await sockets.first.close(WebSocketStatus.goingAway);
       await second.future.timeout(const Duration(seconds: 5));
@@ -147,6 +168,8 @@ void main() {
       try {
         restarted.setForeground(true);
         await restored.timeout(const Duration(seconds: 5));
+        await historyReplayed.future.timeout(const Duration(seconds: 5));
+        expect(historyReceipts.where((socket) => socket == sockets.first), hasLength(1));
         expect(cursors.first, 'final');
         expect(pages, [null, 'next', null]);
       } finally {

@@ -1,5 +1,6 @@
 import { Injectable, Module } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
+import { deviceFingerprint, isSigningIdentity, signedDeviceNonce } from './device-proof.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, first, identifier, invalid, newId, nowSeconds,
@@ -320,16 +321,37 @@ export class Identity {
     const expires = later(2);
     await this.db.pool.query(`INSERT INTO im.device_auth_challenges(app_id,id,device_hint,purpose,nonce_digest,expires_at)
       VALUES($1,$2,$3,$4,$5,$6)`, [this.config.app, id, device, purpose, this.tokens.digest('fixture-nonce', nonce), expires]);
-    return { challenge_id: id, nonce: nonce.toString('base64'), expires_at: expires };
+    return { challenge_id: id, nonce: nonce.toString('base64'), expires_at: expires, app_id: this.config.app };
   }
 
-  private async useProof(tx: Queryable, purpose: string, device: string, proof?: DeviceProof) {
+  private async proofIdentity(tx: Queryable, device: string) {
+    const existing = await first<{ public_identity: Buffer }>(tx, `SELECT public_identity FROM im.device_verifications
+      WHERE app_id=$1 AND device_id=$2 ORDER BY expires_at DESC,id DESC LIMIT 1`, [this.config.app, device]);
+    return existing?.public_identity;
+  }
+
+  private async useProof(tx: Queryable, purpose: string, device: string, proof?: DeviceProof,
+    options: { signer?: string; identity?: Buffer; binding?: string[]; requireSigned?: boolean } = {}) {
     const bad = () => fail(400, 'VERIFICATION_INVALID', 'The device challenge is invalid.');
     if (!proof || !identifier.test(proof.challenge_id) || proof.payload.length < 1 || proof.payload.length > 128) throw bad();
+    const signer = options.signer ?? device;
+    const stored = await this.proofIdentity(tx, signer);
+    if (stored && isSigningIdentity(stored) && options.identity && !stored.equals(options.identity)) throw bad();
+    const identity = options.identity ?? stored;
+    let nonce = proof.payload;
+    if (identity && isSigningIdentity(identity)) {
+      const verified = signedDeviceNonce(proof.payload, identity, [
+        this.config.app, purpose, proof.challenge_id, signer, device, ...(options.binding ?? []),
+      ]);
+      if (!verified) throw bad();
+      nonce = verified;
+    } else if (options.requireSigned) {
+      throw bad();
+    }
     const result = await tx.query(`UPDATE im.device_auth_challenges SET consumed_at=now()
       WHERE app_id=$1 AND id=$2 AND device_hint=$3 AND purpose=$4 AND nonce_digest=$5
       AND consumed_at IS NULL AND expires_at>now()`,
-    [this.config.app, proof.challenge_id, device, purpose, this.tokens.digest('fixture-nonce', proof.payload)]);
+    [this.config.app, proof.challenge_id, device, purpose, this.tokens.digest('fixture-nonce', nonce)]);
     if (result.rowCount !== 1) throw bad();
   }
 
@@ -353,8 +375,8 @@ export class Identity {
     const status = await this.db.mutate(async tx => {
       const current = await this.sessionPrincipal(tx, p.session_id, false);
       if (current.status !== 'PENDING_VERIFICATION') throw fail(409, 'STATE_CONFLICT', 'Device is already verified.');
-      await this.useProof(tx, 'REGISTER_DEVICE', p.device_id, proof);
-      const fingerprint = createHash('sha256').update(identity).digest('hex');
+      const fingerprint = deviceFingerprint(identity);
+      await this.useProof(tx, 'REGISTER_DEVICE', p.device_id, proof, { identity, binding: [fingerprint] });
       await tx.query('DELETE FROM im.device_verifications WHERE app_id=$1 AND device_id=$2 AND approved_at IS NULL', [app, p.device_id]);
       await tx.query(`INSERT INTO im.device_verifications(app_id,id,device_id,fingerprint,public_identity,expires_at)
         VALUES($1,$2,$3,$4,$5,$6)`, [app, id, p.device_id, fingerprint, identity, expires]);
@@ -389,7 +411,14 @@ export class Identity {
       const { status } = await required<{ status: string }>(tx,
         'SELECT status FROM im.user_devices WHERE app_id=$1 AND id=$2 AND user_id=$3', [this.config.app, device, p.user_id]);
       if (status !== 'PENDING_VERIFICATION') throw fail(409, 'STATE_CONFLICT', 'Device is not awaiting approval.');
-      await this.useProof(tx, 'APPROVE_DEVICE', device, proof);
+      const target = await first<{ public_identity: Buffer; fingerprint: string }>(tx,
+        `SELECT public_identity,fingerprint FROM im.device_verifications
+        WHERE app_id=$1 AND id=$2 AND device_id=$3 AND approved_at IS NULL AND expires_at>now()`,
+        [this.config.app, verification, device]);
+      if (!target) throw fail(400, 'VERIFICATION_INVALID', 'The device verification is invalid.');
+      await this.useProof(tx, 'APPROVE_DEVICE', device, proof, {
+        signer: p.device_id, binding: [verification, target.fingerprint], requireSigned: isSigningIdentity(target.public_identity),
+      });
       await this.activate(tx, p.user_id, device, verification, p.device_id);
     });
     return { device_id: device, status: 'ACTIVE' };

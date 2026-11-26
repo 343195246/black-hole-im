@@ -8,10 +8,27 @@ import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { FixtureConfig, Tokens, contractFile } from '../dist/core.js';
 import { DocsController } from '../dist/http.js';
+import { signedDeviceNonce } from '../dist/device-proof.js';
 import { canonicalDirect, sendInput } from '../dist/messages.js';
 import { sealText, sealedTextKey } from '../dist/sealed-text.js';
 import { Sync } from '../dist/sync.js';
 import { decodeCommand, directFromWire } from '../dist/wire.js';
+
+test('device proof verifies the shared vector and binds every context field', async () => {
+  const fixture = JSON.parse(await readFile(contractFile('fixtures/device-proof.json'), 'utf8'));
+  const identity = Buffer.from(fixture.identity, 'base64');
+  const payload = Buffer.from(fixture.payload, 'base64');
+  const nonce = Buffer.from(fixture.nonce, 'base64');
+  assert.deepEqual(signedDeviceNonce(payload, identity, fixture.context), nonce);
+  assert.equal(signedDeviceNonce(nonce, identity, fixture.context), undefined);
+  for (const index of fixture.context.keys()) {
+    const changed = [...fixture.context];
+    changed[index] += '_changed';
+    assert.equal(signedDeviceNonce(payload, identity, changed), undefined);
+  }
+  payload[payload.length - 1] ^= 1;
+  assert.equal(signedDeviceNonce(payload, identity, fixture.context), undefined);
+});
 
 test('REST and Protobuf match the published direct-message fingerprint', async () => {
   const fixtures = JSON.parse(await readFile(contractFile('fixtures/send-message.json'), 'utf8'));

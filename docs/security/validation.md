@@ -18,6 +18,14 @@ node tests/integration/signal-probe.mjs (Join-Path $signalProbe.FullName 'node_m
 
 Flutter 原生绑定、Electron 安装包、设备证明、密钥持久化和 MLS 群聊仍需按下列矩阵验收。组件采用前须确认项目许可与候选组件许可的兼容性。
 
+## 设备签名挑战原型
+
+联调环境可用合成账号登记以 ASCII `BHDP1` 开头的身份材料，后接 32 字节 Ed25519 公钥。此格式启用签名校验。已登记该格式的设备登录、续期和使用设备授权操作时，须用对应私钥签名。严格联调模式下，批准此类新设备的授权设备也须提供签名。
+
+签名输入为 UTF-8 编码的紧凑 JSON 数组。依次写入 `blackhole-device-proof-v1`、挑战返回的 `app_id`、用途、挑战 ID、签名设备 ID、目标设备 ID、用途相关字段和挑战返回的 Base64 nonce。登记时的用途字段为完整身份材料的 SHA-256 小写十六进制指纹。审批时依次写入待审批记录 ID 和目标设备指纹。其他用途没有附加字段。将原始 nonce 与 64 字节签名拼接后做 Base64 编码，提交给现有证明对象的 `payload`。服务端同事务消费挑战并执行操作。
+
+[共享测试向量](../../contracts/fixtures/device-proof.json) 用公开测试种子验证 Node 和 Flutter 生成相同签名。严格联调冒烟覆盖登记、登录、续期、重放拒绝和审批指纹绑定。发行客户端的签名接入、平台密钥存储和三端真机互通仍需完成。
+
 ## 原型交付与选型门槛
 
 1. 分别交付 Flutter Android/iOS 真机构建和 Electron Windows 安装包。记录候选库版本、原生绑定、工具链及本地密钥存储方式。协议适配层使用固定接口，支持替换候选库。

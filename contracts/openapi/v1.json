@@ -87,9 +87,10 @@
                       "properties": {
                         "challenge_id": {"$ref":"#/components/schemas/Id"},
                         "nonce": {"$ref":"#/components/schemas/OpaqueBytes"},
+                        "app_id": {"$ref":"#/components/schemas/Id"},
                         "expires_at": {"$ref":"#/components/schemas/Time"}
                       },
-                      "required": ["challenge_id","nonce","expires_at"]
+                      "required": ["challenge_id","nonce","expires_at","app_id"]
                     }
                   },
                   "required": ["data"]
@@ -3025,6 +3026,7 @@
               "is_own": {"type":"boolean"},
               "delivered_at": {"$ref":"#/components/schemas/Time"},
               "read_by_peer": {"type":"boolean"},
+              "receipt_pending": {"type":"boolean","description":"当前接收设备尚未确认送达。"},
               "encryption_mode": {"type":"string","enum":["E2EE"]},
               "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
               "attachment_ids": {"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10},

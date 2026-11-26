@@ -1,0 +1,14 @@
+{
+  "seed": "nWGxne/9WmC6hEr0kuwsxEREnFaXsyaRlwO6wDHK5/Y=",
+  "identity": "QkhEUDHNqdJQP9gXXYZX1uSjVwSogOY83/gdGC7hT9XUhC+pRw==",
+  "context": [
+    "fixture-app",
+    "REGISTER_DEVICE",
+    "challenge_fixture",
+    "dev_fixture",
+    "dev_fixture",
+    "205b2c37b238922c367b098507a58f8dafc39e38dd3a2a69b54d01940e897104"
+  ],
+  "nonce": "bm9uY2VfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+  "payload": "bm9uY2VfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWbRJ+vshhkjHGjWO5SAsQEz5EI78QIc+/ASNauj2zSozHRLwKoC9ox3GqC66dQbz8L33ca1zLboLCnEA6WlMvME"
+}

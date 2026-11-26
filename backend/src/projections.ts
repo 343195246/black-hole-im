@@ -12,6 +12,7 @@ export type MessageView = Ack & {
   content_state: 'AVAILABLE' | 'LOCAL_ONLY' | 'RECALLED' | 'KEY_UNAVAILABLE';
   is_own: boolean;
   delivered_at?: Date;
+  receipt_pending?: boolean;
   read_by_peer?: boolean;
   recalled_at?: Date;
   envelope?: { recipient_device_id: string; ciphertext: string };
@@ -22,6 +23,7 @@ type MessageRow = Ack & {
   sender_user_id: string; sender_device_id: string; protocol_version: number;
   recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[]; delivered_at: Date | null;
   read_by_peer: boolean | null;
+  receipt_pending: boolean;
 };
 
 const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
@@ -36,6 +38,9 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
       WHERE s.app_id=m.app_id AND s.conversation_id=m.conversation_id
         AND s.user_id=CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END)
   END AS read_by_peer,
+  m.sender_user_id<>$2 AND NOT EXISTS (
+    SELECT 1 FROM im.message_receipts r WHERE r.app_id=m.app_id AND r.message_id=m.id AND r.device_id=$3
+  ) AS receipt_pending,
   ARRAY(SELECT a.id FROM im.message_attachments a WHERE a.app_id=m.app_id AND a.message_id=m.id ORDER BY a.id) AS attachment_ids
   FROM im.messages m
   JOIN im.conversations c ON c.app_id=m.app_id AND c.id=m.conversation_id AND c.kind='DIRECT'
@@ -44,7 +49,7 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
 function messageView(row: MessageRow, p: Principal): MessageView {
-  const { ciphertext, recalled_at, attachment_ids, delivered_at, read_by_peer, ...fields } = row;
+  const { ciphertext, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, ...fields } = row;
   const message = { ...fields, encryption_mode: 'E2EE' as const, is_own: row.sender_user_id === p.user_id };
   if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
   const receipts = {
@@ -53,6 +58,7 @@ function messageView(row: MessageRow, p: Principal): MessageView {
   };
   if (ciphertext?.length) return {
     ...message, ...receipts, content_state: 'AVAILABLE', attachment_ids,
+    ...(!message.is_own && { receipt_pending }),
     envelope: { recipient_device_id: p.device_id, ciphertext: ciphertext.toString('base64') },
   };
   if (row.sender_device_id === p.device_id) {

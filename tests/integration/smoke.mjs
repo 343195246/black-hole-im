@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomInt, randomUUID, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rmdir, truncate, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -46,7 +46,26 @@ async function request(path, { method = 'GET', body, token, status = 200, errorC
 
 const suffix = randomUUID().slice(0, 8);
 
-async function submitDevice(login, requestAt = request) {
+function deviceSigner() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const identity = Buffer.concat([Buffer.from('BHDP1'), publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)]);
+  return {
+    identity: identity.toString('base64'),
+    fingerprint: createHash('sha256').update(identity).digest('hex'),
+    proof(challenge, purpose, signer, target, ...binding) {
+      const content = Buffer.from(JSON.stringify([
+        'blackhole-device-proof-v1', challenge.app_id, purpose, challenge.challenge_id,
+        signer, target, ...binding, challenge.nonce,
+      ]));
+      return {
+        challenge_id: challenge.challenge_id,
+        payload: Buffer.concat([Buffer.from(challenge.nonce, 'base64'), sign(null, content, privateKey)]).toString('base64'),
+      };
+    },
+  };
+}
+
+async function submitDevice(login, requestAt = request, signer) {
   assert.equal(login.device_status, 'PENDING_VERIFICATION');
   const token = login.access_token;
   await requestAt('/v1/conversations', { token, status: 403, errorCode: 'DEVICE_NOT_VERIFIED' });
@@ -56,11 +75,15 @@ async function submitDevice(login, requestAt = request) {
   return requestAt('/v1/devices/' + login.device_id + '/verification', {
     method: 'PUT',
     token,
-    body: { public_identity: randomBytes(32).toString('base64'), device_proof: { challenge_id: challenge.challenge_id, payload: challenge.nonce } }
+    body: {
+      public_identity: signer?.identity ?? randomBytes(32).toString('base64'),
+      device_proof: signer ? signer.proof(challenge, 'REGISTER_DEVICE', login.device_id, login.device_id, signer.fingerprint) :
+        { challenge_id: challenge.challenge_id, payload: challenge.nonce },
+    },
   });
 }
 
-async function register(prefix, { origin = base, fixtureProfile = health.fixture_profile } = {}) {
+async function register(prefix, { origin = base, fixtureProfile = health.fixture_profile, signer } = {}) {
   const requestAt = (path, options) => request(path, { ...options, origin });
   const development = fixtureProfile === 'development';
   const phone = '+1999' + randomInt(100_000_000, 999_999_999);
@@ -114,7 +137,7 @@ async function register(prefix, { origin = base, fixtureProfile = health.fixture
   const login = await requestAt('/v1/auth/login', {
     method: 'POST', body: { username_or_phone: phone, password, device_name: prefix + ' test device' }
   });
-  const activation = await submitDevice(login, requestAt);
+  const activation = await submitDevice(login, requestAt, signer);
   assert.equal(activation.status, 'ACTIVE');
   return { phone, username, password, token: login.access_token, userId: profile.user_id, deviceId: login.device_id };
 }
@@ -211,6 +234,55 @@ const health = await request('/healthz');
 assert.equal(health?.fixture_mode, true, 'The API must explicitly report fixture mode.');
 assert.ok(['development', 'strict'].includes(health.fixture_profile), 'Use an up-to-date fixture server.');
 const development = health.fixture_profile === 'development';
+
+const signer = deviceSigner();
+const signedAccount = await register('signed', { signer });
+const challengeFor = (purpose, device) => request('/v1/auth/device-challenges', {
+  method: 'POST', body: { purpose, device_id: device }, status: 201,
+});
+const signedLogin = {
+  username_or_phone: signedAccount.phone, password: signedAccount.password,
+  device_id: signedAccount.deviceId, device_name: 'Signed fixture',
+};
+const loginChallenge = await challengeFor('LOGIN', signedAccount.deviceId);
+assert.equal(loginChallenge.app_id, health.app_id);
+const relogin = (proof, status = 200) => request('/v1/auth/login', {
+  method: 'POST', body: { ...signedLogin, device_proof: proof },
+  status, errorCode: status === 400 ? 'VERIFICATION_INVALID' : undefined,
+});
+await relogin({ challenge_id: loginChallenge.challenge_id, payload: loginChallenge.nonce }, 400);
+await relogin(signer.proof({ ...loginChallenge, app_id: 'other' }, 'LOGIN', signedAccount.deviceId, signedAccount.deviceId), 400);
+const loginProof = signer.proof(loginChallenge, 'LOGIN', signedAccount.deviceId, signedAccount.deviceId);
+const signedSession = await relogin(loginProof);
+await relogin(loginProof, 400);
+const refreshChallenge = await challengeFor('REFRESH', signedAccount.deviceId);
+const refreshed = await request('/v1/auth/refresh', {
+  method: 'POST', body: {
+    refresh_token: signedSession.refresh_token,
+    device_proof: signer.proof(refreshChallenge, 'REFRESH', signedAccount.deviceId, signedAccount.deviceId),
+  },
+});
+assert.equal(refreshed.device_id, signedAccount.deviceId);
+if (!development) {
+  const pending = await request('/v1/auth/login', {
+    method: 'POST', body: { ...signedLogin, device_id: undefined },
+  });
+  const newSigner = deviceSigner();
+  const enrollment = await submitDevice(pending, request, newSigner);
+  assert.equal(enrollment.status, 'PENDING_VERIFICATION');
+  const approval = await challengeFor('APPROVE_DEVICE', pending.device_id);
+  const approve = (fingerprint, status = 200) => request('/v1/devices/' + pending.device_id + '/verify', {
+    method: 'POST', token: signedAccount.token, status,
+    errorCode: status === 400 ? 'VERIFICATION_INVALID' : undefined,
+    body: { verification_id: enrollment.verification_id, approval_proof: signer.proof(
+      approval, 'APPROVE_DEVICE', signedAccount.deviceId, pending.device_id, enrollment.verification_id, fingerprint,
+    ) },
+  });
+  await approve(signer.fingerprint, 400);
+  assert.equal((await approve(newSigner.fingerprint)).status, 'ACTIVE');
+}
+console.log('Passed: signed device enrollment, login, refresh, replay rejection and strict approval binding.');
+
 const sender = await register('sender');
 const recipient = await register('receiver');
 const secondDevice = await approveSecondary(recipient);
@@ -314,6 +386,7 @@ assert.equal(sync.items.filter(event => event.event === 'message.receive' && eve
 for (const device of recipientDevices.slice(1)) {
   const deviceHistory = await request('/v1/conversations/' + opened.conversation_id + '/messages', { token: device.token });
   assert.equal(deviceHistory.items[0].envelope.recipient_device_id, device.deviceId);
+  assert.equal(deviceHistory.items[0].receipt_pending, true);
 }
 if (viaSocket) {
   const senderSnapshot = await request('/v1/sync/snapshot', { token: sender.token });
@@ -326,6 +399,7 @@ if (viaSocket) {
   assert.ok(senderHistory.items[0].delivered_at);
   const receiverHistory = await request('/v1/conversations/' + opened.conversation_id + '/messages', { token: recipient.token });
   assert.equal(receiverHistory.items[0].is_own, false);
+  assert.equal(receiverHistory.items[0].receipt_pending, false);
   assert.equal(receiverHistory.items[0].delivered_at, undefined);
   const senderEvents = await request('/v1/sync?cursor=' + encodeURIComponent(senderSnapshot.sync_cursor), { token: sender.token });
   assert.equal(senderEvents.items.filter(event => event.event === 'message.delivered' &&
