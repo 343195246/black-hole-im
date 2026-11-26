@@ -63,6 +63,10 @@ npm --prefix tests/integration run smoke
 
 测试会在本地库留下隔离的测试记录。需要会话在 API 重启后继续有效时，在 `.env` 中配置固定的私有 `IM_SIGNING_KEY`。默认 API 地址是 `http://127.0.0.1:8080`，WebSocket 地址是同一端口的 `/v1/ws`。
 
+验证跨应用隔离时，在同一联调库另启一个实例，使用不同的 `IM_APP_ID` 和端口，以及相同的签名密钥和合成短信验证码。运行冒烟测试时，通过 `IM_TEST_SECOND_API` 指定第二个回环 API。测试覆盖跨应用凭证、历史、发送、附件授权、同步游标和快照分页令牌。
+
+设置 `IM_TEST_ATTACHMENT_LIMIT=1` 可追加 100 MB 附件完整收发及超限拒绝测试。
+
 浏览器打开 [Swagger UI](http://127.0.0.1:8080/docs) 查看并试调 REST 接口，也可下载 [OpenAPI JSON](http://127.0.0.1:8080/openapi.json)。页面读取仓库的 `contracts/openapi/v1.json`，并使用当前服务端口。需要加载其他 OpenAPI 文件时可通过 `IM_OPENAPI_FILE` 指定绝对路径。文档包含规划接口，当前联调版尚未实现的接口返回 `501`。
 
 ## 启动客户端

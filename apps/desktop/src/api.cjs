@@ -76,6 +76,7 @@ class DesktopApi {
   #origin;
   #fixtures;
   #deviceStore;
+  #localState;
   #trace;
   #loginPhone;
   #session;
@@ -86,10 +87,11 @@ class DesktopApi {
   #local = new Map();
   #attachments = new Map();
 
-  constructor({ url, fixtures, deviceStore, trace }) {
+  constructor({ url, fixtures, deviceStore, localState, trace }) {
     this.#origin = endpoint(url, fixtures);
     this.#fixtures = fixtures;
     this.#deviceStore = deviceStore;
+    this.#localState = fixtures ? localState : undefined;
     this.#trace = trace;
   }
 
@@ -253,7 +255,13 @@ class DesktopApi {
         body.device_proof = await this.#proof('LOGIN', body.device_id);
       }
     }
-    this.#session = await this.#request('/v1/auth/login', { method: 'POST', body });
+    const session = await this.#request('/v1/auth/login', { method: 'POST', body });
+    try {
+      this.#pending = new Map(await this.#localState?.load(this.#localStateKey(session)) ?? []);
+    } catch {
+      throw new DesktopError('LOCAL_OUTBOX_UNAVAILABLE');
+    }
+    this.#session = session;
     this.#sessionGeneration++;
     this.#loginPhone = phone;
     if (development) return { ...this.#sessionView(), fixture_profile: 'development' };
@@ -306,12 +314,15 @@ class DesktopApi {
   list(section) {
     const paths = {
       conversations: '/v1/conversations', contacts: '/v1/contacts',
-      inbox: '/v1/friend-requests?direction=INBOUND', devices: '/v1/devices',
+      inbox: '/v1/friend-requests?direction=INBOUND', outgoing: '/v1/friend-requests?direction=OUTBOUND&state=PENDING',
+      devices: '/v1/devices',
       blocks: '/v1/blocks',
     };
-    if (typeof section === 'object' && section?.kind === 'blocks' &&
+    if (typeof section === 'object' && ['blocks', 'outgoing'].includes(section?.kind) &&
         typeof section.pageToken === 'string' && section.pageToken.length <= 4096) {
-      return this.#request(paths.blocks + '?page_token=' + encodeURIComponent(section.pageToken), { auth: true });
+      const path = paths[section.kind];
+      return this.#request(path + (path.includes('?') ? '&' : '?') +
+        'page_token=' + encodeURIComponent(section.pageToken), { auth: true });
     }
     if (!Object.hasOwn(paths, section)) throw new DesktopError('REQUEST_INVALID');
     return this.#request(paths[section], { auth: true });
@@ -379,7 +390,7 @@ class DesktopApi {
   }
 
   decideGroupInvite({ inviteId, decision }) {
-    if (!['ACCEPT', 'REJECT'].includes(decision)) throw new DesktopError('REQUEST_INVALID');
+    if (!['ACCEPT', 'REJECT', 'CANCEL'].includes(decision)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/group-invites/' + id(inviteId) + '/decision', {
       method: 'POST', auth: true, body: { decision },
     });
@@ -443,20 +454,32 @@ class DesktopApi {
     const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '');
     const page = await this.#request(path, { auth: true });
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    return { ...page, items: page.items.map(row => this.#projectMessage(row, conversation)) };
+    const items = await Promise.all(page.items.map(row => this.#projectMessage(row, conversation)));
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    return { ...page, items };
   }
 
   async syncPage(cursor) {
     const generation = this.#sessionGeneration;
     const page = await this.#request('/v1/sync?limit=100&cursor=' + encodeURIComponent(cursor), { auth: true });
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    return { ...page, items: page.items.map(item => item.event === 'message.receive'
-      ? { ...item, data: this.#projectMessage(item.data) } : item) };
+    const items = await Promise.all(page.items.map(async item => item.event === 'message.receive'
+      ? { ...item, data: await this.#projectMessage(item.data) } : item));
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    return { ...page, items };
   }
 
   syncSnapshot(token) {
     return this.#request('/v1/sync/snapshot?limit=200' +
       (token ? '&page_token=' + encodeURIComponent(token) : ''), { auth: true });
+  }
+
+  loadSyncCheckpoint() {
+    return this.#localState?.loadSync(this.#localStateKey(this.#session));
+  }
+
+  saveSyncCheckpoint(state) {
+    return this.#localState?.saveSync(this.#localStateKey(this.#session), state);
   }
 
   realtimeCredentials() {
@@ -466,7 +489,8 @@ class DesktopApi {
     return { url: url.href, token: this.#session.access_token, device: this.#session.device_id };
   }
 
-  #projectMessage({ envelope, ...row }, conversation = row.conversation_id) {
+  async #projectMessage({ envelope, ...row }, conversation = row.conversation_id) {
+    const generation = this.#sessionGeneration;
     let fixture_text;
     if (this.#fixtures && this.#loginPhone !== undefined && row.protocol_version === 1) {
       fixture_text = envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
@@ -476,7 +500,8 @@ class DesktopApi {
           row.client_message_id === draft.body.client_message_id) {
         fixture_text = draft.text;
         this.#local.set(row.message_id, draft.text);
-        this.#pending.delete(conversation);
+        await this.#forgetDraft(conversation, draft, this.#session);
+        if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
       }
     }
     const attachment = parseAttachment(fixture_text, row.attachment_ids);
@@ -550,8 +575,7 @@ class DesktopApi {
         method: 'POST', auth: true, body: { object_version_id: version },
       });
       const draft = await this.#createDraft(conversation,
-        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id);
-      draft.attachmentType = metadata.type;
+        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type);
       return await this.#commitDraft(conversation, draft);
     } finally {
       this.#sending.delete(conversation);
@@ -622,34 +646,63 @@ class DesktopApi {
     return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message));
   }
 
-  async #createDraft(conversation, message, attachment) {
+  #localStateKey(session) {
+    return createHash('sha256').update(this.#origin + '|' + id(session.device_id)).digest('hex');
+  }
+
+  async #createDraft(conversation, message, attachment, attachmentType) {
+    const session = this.#session;
+    const generation = this.#sessionGeneration;
     const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
       conversation_id: conversation, claim_id: randomUUID(),
     } });
     if (!claim.bundles?.length) throw new DesktopError('KEY_PACKAGE_UNAVAILABLE');
     const ciphertext = Buffer.from(message, 'utf8').toString('base64');
     const recipients = claim.bundles.map(bundle => bundle.device_id);
-    if (attachment) recipients.push(this.#session.device_id);
-    const draft = { text: message, attachment, body: {
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    if (attachment) recipients.push(session.device_id);
+    const draft = { text: message, attachment, attachmentType, body: {
       conversation_id: conversation, client_message_id: randomUUID(),
       encryption_mode: 'E2EE', protocol_version: 1, device_set_version: claim.device_set_version,
       envelopes: recipients.map(recipient_device_id => ({ recipient_device_id, ciphertext })),
       ...(attachment && { attachment_ids: [attachment] }),
     } };
+    try {
+      await this.#localState?.save(this.#localStateKey(session), draft);
+    } catch {
+      throw new DesktopError('LOCAL_OUTBOX_UNAVAILABLE');
+    }
+    if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
     this.#pending.set(conversation, draft);
     return draft;
   }
 
   async #commitDraft(conversation, draft) {
+    const session = this.#session;
+    const generation = this.#sessionGeneration;
     try {
       const ack = await this.#request('/v1/messages', { method: 'POST', auth: true, body: draft.body });
-      this.#pending.delete(conversation);
-      this.#local.set(ack.message_id, draft.text);
+      if (generation === this.#sessionGeneration) this.#local.set(ack.message_id, draft.text);
+      await this.#forgetDraft(conversation, draft, session);
       return ack;
     } catch (error) {
-      if (error.status >= 400 && error.status < 500 && error.status !== 429) this.#pending.delete(conversation);
+      if (error.status >= 400 && error.status < 500 && error.status !== 401 &&
+          error.status !== 429 && error.code !== 'DEVICE_REVOKED') {
+        await this.#forgetDraft(conversation, draft, session);
+      }
       throw error;
     }
+  }
+
+  async #forgetDraft(conversation, draft, session) {
+    if (this.#pending.get(conversation) !== draft) return;
+    try {
+      await this.#localState?.remove(this.#localStateKey(session), draft);
+    } catch {
+      // Preserve the exact request for an idempotent retry if cleanup fails.
+      return;
+    }
+    if (this.#pending.get(conversation) === draft) this.#pending.delete(conversation);
   }
 }
 

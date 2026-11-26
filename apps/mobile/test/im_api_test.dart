@@ -5,6 +5,55 @@ import 'package:black_hole_im/api/im_api.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a restarted client retries the exact persisted fixture request', () async {
+    final directory = await Directory.systemTemp.createTemp('blackhole-outbox-test-');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <JsonObject>[];
+    server.listen((request) async {
+      request.response.headers.contentType = ContentType.json;
+      if (request.uri.path == '/healthz') {
+        request.response.write('{"data":{"fixture_mode":true}}');
+      } else {
+        requests.add(jsonDecode(await utf8.decoder.bind(request).join()) as JsonObject);
+        if (requests.length == 1) {
+          request.response.statusCode = 503;
+          request.response.write('{"error":{"code":"TEMPORARILY_UNAVAILABLE"}}');
+        } else {
+          request.response.write('{"data":{"message_id":"msg_1"}}');
+        }
+      }
+      await request.response.close();
+    });
+    ImApi client() => ImApi(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      allowFixture: true,
+      localState: () async => directory,
+    );
+    final first = client();
+    final restarted = client();
+    const session = Session('test-token', 'device-1', DeviceStatus.active);
+    final draft = {
+      'conversation_id': 'conv_1',
+      'client_message_id': fixtureUuid(),
+      'envelopes': [{'ciphertext': base64Encode(utf8.encode('合成消息'))}],
+    };
+    try {
+      await expectLater(first.sendFixture(session, draft), throwsA(isA<ImApiError>()));
+      first.close();
+      final restored = await restarted.pendingFixtureMessage(session, 'conv_1');
+      expect(restored, draft);
+      expect(restarted.fixtureDraftText(restored!), '合成消息');
+      await restarted.sendFixture(session, restored);
+      expect(requests, [draft, draft]);
+      expect(await restarted.pendingFixtureMessage(session, 'conv_1'), isNull);
+    } finally {
+      first.close();
+      restarted.close();
+      await server.close(force: true);
+      await directory.delete(recursive: true);
+    }
+  });
+
   test('SMS and password authentication use the public v1 contract', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final requests = <JsonObject>[];

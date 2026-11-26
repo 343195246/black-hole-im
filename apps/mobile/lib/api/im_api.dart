@@ -87,6 +87,8 @@ class ImApiError implements Exception {
     'STATE_CONFLICT' => '当前记录状态已变更，请刷新后重试。',
     'RECALL_WINDOW_EXPIRED' => '已超过消息撤回时限。',
     'FIXTURE_REQUIRED' => '此操作需要服务端开启联调模式。',
+    'LOCAL_STATE_UNAVAILABLE' => '无法保存或读取本地待发记录。',
+    'RETRY_PREVIOUS_MESSAGE' => '请先重试上一条待发消息。',
     'NETWORK' => '无法连接服务，请检查网络后重试。',
     'CONFIGURATION' => '请配置 HTTPS 服务地址或本地调试地址。',
     _ when status == 401 || status == 403 => '当前会话无法访问，请重新登录。',
@@ -100,6 +102,7 @@ class ImApi {
     required this.baseUri,
     required this.allowFixture,
     this.enableRealtime = false,
+    this.localState,
     HttpClient? client,
   }) : _client = client ?? HttpClient() {
     if (baseUri.host.isEmpty ||
@@ -121,11 +124,13 @@ class ImApi {
   final Uri baseUri;
   final bool allowFixture;
   final bool enableRealtime;
+  final Future<Directory> Function()? localState;
   final HttpClient _client;
   final _fixtureDevices = <String, String>{};
   Session? _rotatedSession;
   String? _refreshFamily;
   final _refreshing = <String, Future<void>>{};
+  final _submittingDrafts = <String>{};
 
   void close() => _client.close(force: true);
 
@@ -274,7 +279,8 @@ class ImApi {
   Future<Session> login(String phone, String password) async {
     if (!_phoneNumber.hasMatch(phone))
       throw const ImApiError('REQUEST_INVALID');
-    final device = _fixtureDevices[phone];
+    final device = _fixtureDevices[phone] ??
+        (allowFixture ? await _readLocal('device', phone) : null);
     final body = <String, dynamic>{
       'username_or_phone': phone,
       'password': password,
@@ -289,10 +295,16 @@ class ImApi {
       final session = Session.fromJson(
         await _request('POST', '/v1/auth/login', body: body),
       );
-      if (allowFixture) _fixtureDevices[phone] = session.deviceId;
+      if (allowFixture) {
+        _fixtureDevices[phone] = session.deviceId;
+        await _writeLocal('device', phone, session.deviceId);
+      }
       return session;
     } on ImApiError catch (error) {
-      if (error.code == 'DEVICE_REVOKED') _fixtureDevices.remove(phone);
+      if (error.code == 'DEVICE_REVOKED') {
+        _fixtureDevices.remove(phone);
+        await _writeLocal('device', phone, null);
+      }
       rethrow;
     }
   }
@@ -626,19 +638,25 @@ class ImApi {
     body: {'target_user_id': user},
   );
 
-  Future<JsonObject> requests(Session session, {String? page}) => _request(
+  Future<JsonObject> requests(Session session, {String? page, bool outgoing = false}) => _request(
     'GET',
     '/v1/friend-requests',
     session: session,
-    query: {'direction': 'INBOUND', 'state': 'PENDING', ..._page(page)},
+    query: {'direction': outgoing ? 'OUTBOUND' : 'INBOUND', 'state': 'PENDING', ..._page(page)},
   );
 
   Future<void> decideRequest(Session session, String id, bool accept) =>
+      _decideRequest(session, id, accept ? 'ACCEPT' : 'REJECT');
+
+  Future<void> cancelRequest(Session session, String id) =>
+      _decideRequest(session, id, 'CANCEL');
+
+  Future<void> _decideRequest(Session session, String id, String decision) =>
       _request(
         'POST',
         '/v1/friend-requests/${Uri.encodeComponent(id)}/decision',
         session: session,
-        body: {'decision': accept ? 'ACCEPT' : 'REJECT'},
+        body: {'decision': decision},
       );
 
   Future<String> openDirect(Session session, String peer) async => stringField(
@@ -907,8 +925,116 @@ class ImApi {
   }
 
   Future<JsonObject> sendFixture(Session session, JsonObject body) async {
+    final conversation = stringField(body, 'conversation_id');
+    final key = '${session.deviceId}|$conversation';
+    if (!_submittingDrafts.add(key)) {
+      throw const ImApiError('RETRY_PREVIOUS_MESSAGE');
+    }
+    try {
+      return await _submitFixtureDraft(session, body, key);
+    } finally {
+      _submittingDrafts.remove(key);
+    }
+  }
+
+  Future<JsonObject> _submitFixtureDraft(Session session, JsonObject body, String key) async {
+    final encoded = jsonEncode(body);
+    final existing = await _readLocal('outbox', key);
+    if (existing != null && existing != encoded) {
+      throw const ImApiError('RETRY_PREVIOUS_MESSAGE');
+    }
+    if (existing == null) await _writeLocal('outbox', key, encoded);
     await requireFixtureServer();
-    return _request('POST', '/v1/messages', session: session, body: body);
+    JsonObject ack;
+    try {
+      ack = await _request('POST', '/v1/messages', session: session, body: body);
+    } on ImApiError catch (error) {
+      if (error.status != null && error.status! >= 400 && error.status! < 500 &&
+          error.status != 401 && error.status != 429 && error.code != 'DEVICE_REVOKED') {
+        await _writeLocal('outbox', key, null);
+      }
+      rethrow;
+    }
+    try {
+      await _writeLocal('outbox', key, null);
+    } on ImApiError {
+      // A retained request can be replayed with its existing identifier.
+    }
+    return ack;
+  }
+
+  Future<JsonObject?> pendingFixtureMessage(Session session, String conversation) async {
+    final encoded = await _readLocal('outbox', '${session.deviceId}|$conversation');
+    if (encoded == null) return null;
+    try {
+      final draft = jsonDecode(encoded);
+      if (draft is JsonObject && draft['conversation_id'] == conversation) return draft;
+    } on FormatException {
+      throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+    }
+    throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+  }
+
+  String fixtureDraftText(JsonObject draft) {
+    final envelope = (draft['envelopes'] as List).first as JsonObject;
+    return utf8.decode(base64Decode(stringField(envelope, 'ciphertext')));
+  }
+
+  Future<JsonObject?> loadSyncCheckpoint(Session session) async {
+    try {
+      final encoded = await _readLocal('sync', session.deviceId);
+      final value = encoded == null ? null : jsonDecode(encoded);
+      return value is JsonObject ? value : null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<void> saveSyncCheckpoint(
+    Session session, String cursor, List<JsonObject> events, Set<String> deliveries,
+  ) => _writeLocal('sync', session.deviceId, jsonEncode({
+    'cursor': cursor, 'items': events, 'deliveries': deliveries.toList(),
+  }));
+
+  Future<File?> _localFile(String type, String key) async {
+    if (!allowFixture || localState == null) return null;
+    try {
+      final directory = await localState!();
+      final hash = sha256.convert(utf8.encode('${baseUri.origin}|$type|$key'));
+      return File('${directory.path}${Platform.pathSeparator}blackhole-$hash');
+    } on Exception {
+      throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+    }
+  }
+
+  Future<String?> _readLocal(String type, String key) async {
+    final file = await _localFile(type, key);
+    try {
+      if (file == null || !await file.exists()) return null;
+      return await file.readAsString();
+    } on FileSystemException {
+      throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+    }
+  }
+
+  Future<void> _writeLocal(String type, String key, String? value) async {
+    final file = await _localFile(type, key);
+    if (file == null) return;
+    try {
+      if (value == null) {
+        if (await file.exists()) await file.delete();
+      } else {
+        final temporary = File('${file.path}.${fixtureUuid()}.tmp');
+        try {
+          await temporary.writeAsString(value, flush: true);
+          await temporary.rename(file.path);
+        } finally {
+          if (await temporary.exists()) await temporary.delete();
+        }
+      }
+    } on FileSystemException {
+      throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+    }
   }
 
   static Map<String, String> _page(String? token) => {

@@ -13,7 +13,7 @@ const active = {
 };
 const ack = { message_id: 'msg_1', conversation_id: 'conv_1', seq: '1' };
 
-async function start(t, handler, trace) {
+async function start(t, handler, trace, createClient) {
   const server = createServer(async (request, response) => {
     const buffers = [];
     for await (const buffer of request) buffers.push(buffer);
@@ -26,12 +26,13 @@ async function start(t, handler, trace) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return new DesktopApi({
+  const options = {
     url: 'http://127.0.0.1:' + server.address().port,
     fixtures: true,
     deviceStore: { get: async () => null, set: async () => {} },
     trace,
-  });
+  };
+  return createClient ? createClient(options) : new DesktopApi(options);
 }
 
 test('insecure and remote fixture endpoints are rejected', () => {
@@ -239,8 +240,14 @@ test('recovery binds with device proof and password reset has no authorization h
 
 test('ambiguous submission reuses identical payload and does not expose tokens', async t => {
   const attempts = [];
+  const drafts = new Map();
+  const localState = {
+    async load() { return Array.from(drafts.values(), draft => [draft.body.conversation_id, structuredClone(draft)]); },
+    async save(_key, draft) { drafts.set(draft.body.client_message_id, structuredClone(draft)); },
+    async remove(_key, draft) { drafts.delete(draft.body.client_message_id); },
+  };
   let claims = 0;
-  const api = await start(t, (request, body, data) => {
+  const create = await start(t, (request, body, data) => {
     switch (request.url) {
       case '/healthz': return data({ fixture_mode: true });
       case '/v1/auth/login':
@@ -256,16 +263,22 @@ test('ambiguous submission reuses identical payload and does not expose tokens',
         return data(ack);
       default: return data('RESOURCE_NOT_FOUND', 404);
     }
-  });
+  }, undefined, options => () => new DesktopApi({ ...options, localState }));
+  const api = create();
   await assert.rejects(api.login({ phone: '+15551234567', password: 'abcde' }), { code: 'REQUEST_INVALID' });
   assert.deepEqual(await api.login({ phone: '+15551234567', password: 'abcdef' }), {
     device_id: 'dev_1', device_status: 'ACTIVE',
   });
   await assert.rejects(api.send({ conversationId: 'conv_1', message: '测试' }), { code: 'TEMPORARILY_UNAVAILABLE' });
+  assert.equal(drafts.size, 1);
+  const restarted = create();
+  await restarted.login({ phone: '+15551234567', password: 'abcdef' });
+  assert.equal(restarted.pending('conv_1'), '测试');
   assert.equal(api.pending('conv_1'), '测试');
   await assert.rejects(api.send({ conversationId: 'conv_1', message: 'different' }), { code: 'RETRY_PREVIOUS_MESSAGE' });
-  assert.deepEqual(await api.send({ conversationId: 'conv_1', message: '测试' }), ack);
-  assert.equal(api.pending('conv_1'), null);
+  assert.deepEqual(await restarted.send({ conversationId: 'conv_1', message: '测试' }), ack);
+  assert.equal(restarted.pending('conv_1'), null);
+  assert.equal(drafts.size, 0);
   assert.equal(claims, 1);
   assert.deepEqual(attempts[0], attempts[1]);
 });

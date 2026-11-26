@@ -123,6 +123,9 @@ export function eventFrame(event: StreamEvent) {
       return frame({ messageReceive: {
         identity: ackFields(m), senderUserId: m.sender_user_id, senderDeviceId: m.sender_device_id,
         encryptionMode: m.encryption_mode, protocolVersion: m.protocol_version, contentState: m.content_state,
+        isOwn: m.is_own,
+        ...(m.delivered_at && { deliveredAt: timestamp(m.delivered_at) }),
+        ...(m.read_by_peer !== undefined && { readByPeer: m.read_by_peer }),
         ...(m.attachment_ids && { attachmentIds: m.attachment_ids }),
         ...(m.envelope && { envelope: { recipientDeviceId: m.envelope.recipient_device_id, ciphertext: m.envelope.ciphertext } }),
         ...(m.recalled_at && { recalledAt: timestamp(m.recalled_at) }),

@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test('authenticates the socket and restores a paginated snapshot after reconnect', () async {
+    final directory = await Directory.systemTemp.createTemp('blackhole-sync-test-');
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final sockets = <WebSocket>[];
     final authFrames = <List<int>>[];
@@ -103,6 +104,7 @@ void main() {
     final api = ImApi(
       baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
       allowFixture: true,
+      localState: () async => directory,
     );
     final realtime = RealtimeSession(
       api,
@@ -135,11 +137,27 @@ void main() {
         'snapshot',
         'message.view_deleted',
       ]);
+      realtime.close();
+      cursors.clear();
+      final restarted = RealtimeSession(
+        api,
+        const Session('sample-token', 'device', DeviceStatus.active),
+      );
+      final restored = restarted.updates.firstWhere((update) => update.event == 'snapshot');
+      try {
+        restarted.setForeground(true);
+        await restored.timeout(const Duration(seconds: 5));
+        expect(cursors.first, 'final');
+        expect(pages, [null, 'next', null]);
+      } finally {
+        restarted.close();
+      }
     } finally {
       realtime.close();
       await subscription.cancel();
       api.close();
       await server.close(force: true);
+      await directory.delete(recursive: true);
     }
   });
 }

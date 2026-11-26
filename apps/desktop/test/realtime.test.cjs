@@ -35,8 +35,11 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   let nextEvents = [];
   const requests = [];
   const updates = [];
+  let checkpoint;
   const realtime = new Realtime({
     realtimeCredentials: () => ({ url: 'ws://127.0.0.1:8080/v1/ws', token: 'local-token', device: 'dev_1' }),
+    async loadSyncCheckpoint() { return checkpoint; },
+    async saveSyncCheckpoint(value) { checkpoint = structuredClone(value); },
     async syncSnapshot(token) {
       requests.push(['snapshot', token]);
       if (!token) snapshotNumber++;
@@ -63,7 +66,9 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
     }
     assert.fail('Sync did not complete');
   }
-  const event = id => ({ event_id: id, event: 'message.receive', data: { message_id: id } });
+  const event = id => ({
+    event_id: id, event: 'message.receive', data: { message_id: id, is_own: false, content_state: 'AVAILABLE' },
+  });
 
   realtime.start();
   assert.equal(sockets[0].url, 'ws://127.0.0.1:8080/v1/ws');
@@ -81,6 +86,10 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   await until(() => updates.some(update => update.events?.length));
   assert.deepEqual(updates.find(update => update.events).liveEventIds, ['message-one']);
   assert.deepEqual(updates.find(update => update.events).events, [event('message-one')]);
+  const delivery = sockets[0].commands.find(command => command.messageDelivered);
+  assert.equal(delivery.messageDelivered.messageId, 'message-one');
+  assert.deepEqual(checkpoint.deliveries, ['message-one']);
+  sockets[0].emit({ requestId: delivery.requestId, commandOk: {} });
 
   expired = true;
   sockets[0].close();
@@ -90,4 +99,8 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   assert.ok(updates.some(update => update.ready === false));
   realtime.stop();
   assert.equal(sockets[1].readyState, 3);
+  requests.length = 0;
+  realtime.start();
+  await until(() => requests.length > 0);
+  assert.deepEqual(requests[0], ['sync', 'baseline-2']);
 });

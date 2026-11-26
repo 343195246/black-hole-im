@@ -10,6 +10,9 @@ export type MessageView = Ack & {
   encryption_mode: 'E2EE';
   protocol_version: number;
   content_state: 'AVAILABLE' | 'LOCAL_ONLY' | 'RECALLED' | 'KEY_UNAVAILABLE';
+  is_own: boolean;
+  delivered_at?: Date;
+  read_by_peer?: boolean;
   recalled_at?: Date;
   envelope?: { recipient_device_id: string; ciphertext: string };
   attachment_ids?: string[];
@@ -17,11 +20,22 @@ export type MessageView = Ack & {
 
 type MessageRow = Ack & {
   sender_user_id: string; sender_device_id: string; protocol_version: number;
-  recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[];
+  recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[]; delivered_at: Date | null;
+  read_by_peer: boolean | null;
 };
 
 const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
   m.sender_user_id,m.sender_device_id,m.protocol_version,m.recalled_at,en.ciphertext,
+  CASE WHEN m.sender_user_id=$2 THEN
+    (SELECT min(r.delivered_at) FROM im.message_receipts r JOIN im.user_devices d
+      ON d.app_id=r.app_id AND d.id=r.device_id
+      WHERE r.app_id=m.app_id AND r.message_id=m.id AND d.user_id<>$2)
+  END AS delivered_at,
+  CASE WHEN m.sender_user_id=$2 THEN
+    (SELECT s.read_through_seq>=m.seq FROM im.conversation_user_state s
+      WHERE s.app_id=m.app_id AND s.conversation_id=m.conversation_id
+        AND s.user_id=CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END)
+  END AS read_by_peer,
   ARRAY(SELECT a.id FROM im.message_attachments a WHERE a.app_id=m.app_id AND a.message_id=m.id ORDER BY a.id) AS attachment_ids
   FROM im.messages m
   JOIN im.conversations c ON c.app_id=m.app_id AND c.id=m.conversation_id AND c.kind='DIRECT'
@@ -30,15 +44,21 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
 function messageView(row: MessageRow, p: Principal): MessageView {
-  const { ciphertext, recalled_at, attachment_ids, ...fields } = row;
-  const message = { ...fields, encryption_mode: 'E2EE' as const };
+  const { ciphertext, recalled_at, attachment_ids, delivered_at, read_by_peer, ...fields } = row;
+  const message = { ...fields, encryption_mode: 'E2EE' as const, is_own: row.sender_user_id === p.user_id };
   if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
+  const receipts = {
+    ...(delivered_at && { delivered_at }),
+    ...(typeof read_by_peer === 'boolean' && { read_by_peer }),
+  };
   if (ciphertext?.length) return {
-    ...message, content_state: 'AVAILABLE', attachment_ids,
+    ...message, ...receipts, content_state: 'AVAILABLE', attachment_ids,
     envelope: { recipient_device_id: p.device_id, ciphertext: ciphertext.toString('base64') },
   };
-  if (row.sender_device_id === p.device_id) return { ...message, content_state: 'LOCAL_ONLY', ...(attachment_ids.length ? { attachment_ids } : {}) };
-  return { ...message, content_state: 'KEY_UNAVAILABLE' };
+  if (row.sender_device_id === p.device_id) {
+    return { ...message, ...receipts, content_state: 'LOCAL_ONLY', ...(attachment_ids.length ? { attachment_ids } : {}) };
+  }
+  return { ...message, ...receipts, content_state: 'KEY_UNAVAILABLE' };
 }
 
 export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false) {

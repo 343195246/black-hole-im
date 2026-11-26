@@ -13,6 +13,29 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let localState = FlutterMethodChannel(
+      name: "blackhole/local-state",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    localState.setMethodCallHandler { call, result in
+      guard call.method == "directory" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      do {
+        let manager = FileManager.default
+        var directory = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                        appropriateFor: nil, create: true)
+          .appendingPathComponent("BlackHoleLocalState", isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try directory.setResourceValues(attributes)
+        result(directory.path)
+      } catch {
+        result(FlutterError(code: "LOCAL_STATE_UNAVAILABLE", message: nil, details: nil))
+      }
+    }
     let channel = FlutterMethodChannel(
       name: "blackhole/video-poster",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()

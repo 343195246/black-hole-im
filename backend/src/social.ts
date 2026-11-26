@@ -85,9 +85,11 @@ export class Social {
     if (!['INBOUND', 'OUTBOUND'].includes(direction) || (state && !['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELED', 'EXPIRED'].includes(state))) {
       throw invalid();
     }
-    return (await this.db.pool.query<FriendRequest & { sender_username: string }>(`
-      SELECT f.id AS request_id,f.sender_id,u.username AS sender_username,f.target_user_id,${effectiveState} AS state,f.expires_at
+    return (await this.db.pool.query<FriendRequest & { sender_username: string; target_username: string }>(`
+      SELECT f.id AS request_id,f.sender_id,u.username AS sender_username,f.target_user_id,
+        target.username AS target_username,${effectiveState} AS state,f.expires_at
       FROM im.friend_requests f JOIN im.users u ON u.app_id=f.app_id AND u.id=f.sender_id
+      JOIN im.users target ON target.app_id=f.app_id AND target.id=f.target_user_id
       WHERE f.app_id=$1 AND f.id>$2 AND (CASE WHEN $3='INBOUND' THEN f.target_user_id ELSE f.sender_id END)=$4
         AND ($5='' OR (${effectiveState})=$5)
       ORDER BY f.id LIMIT $6`, [this.config.app, after, direction, p.user_id, state, limit])).rows;

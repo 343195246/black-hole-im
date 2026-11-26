@@ -24,6 +24,7 @@ const _accent = Color(0xffb8336a);
 const _accentSoft = Color(0xfffdf2f7);
 const _accentInk = Color(0xff6b1d3e);
 const _videoPosterChannel = MethodChannel('blackhole/video-poster');
+const _localStateChannel = MethodChannel('blackhole/local-state');
 
 Future<Uint8List?> _videoPoster(String? path) async {
   if (path == null) return null;
@@ -53,6 +54,11 @@ void main() {
           baseUri: Uri.parse(address),
           allowFixture: fixture,
           enableRealtime: true,
+          localState: fixture ? () async {
+            final path = await _localStateChannel.invokeMethod<String>('directory');
+            if (path == null) throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+            return Directory(path);
+          } : null,
         ),
       ),
     );
@@ -777,6 +783,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   final _query = TextEditingController();
   Future<JsonObject>? _results;
   late Future<JsonObject> _requests;
+  late Future<JsonObject> _outgoingRequests;
   bool _loadingMoreRows = false;
   bool _creatingGroup = false;
   RealtimeSession? _realtime;
@@ -845,13 +852,18 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     final future = _load();
     setState(() {
       _rows = future;
-      if (_tab == 1) _requests = api.requests(session);
+      if (_tab == 1) _loadFriendRequests();
     });
     try {
       await future;
     } on ImApiError {
       // The inline result shows the error.
     }
+  }
+
+  void _loadFriendRequests() {
+    _requests = api.requests(session);
+    _outgoingRequests = api.requests(session, outgoing: true);
   }
 
   @override
@@ -1095,6 +1107,34 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 ),
               ),
             ),
+            const Text('发出的待处理申请', style: TextStyle(fontWeight: FontWeight.w700)),
+            _Rows(
+              rows: _outgoingRequests,
+              empty: '暂无发出的待处理申请',
+              footer: (page) => page['next_page_token'] is String
+                  ? TextButton(
+                      onPressed: () {
+                        final token = stringField(page, 'next_page_token');
+                        setState(() {
+                          _outgoingRequests = api.requests(
+                            session, page: token, outgoing: true,
+                          );
+                        });
+                      },
+                      child: const Text('下一页'),
+                    )
+                  : const SizedBox.shrink(),
+              builder: (row) => ListTile(
+                title: Text(row['target_username'] as String? ?? stringField(row, 'target_user_id')),
+                trailing: TextButton(
+                  onPressed: () => _action(
+                    () => api.cancelRequest(session, stringField(row, 'request_id')),
+                    '已取消申请',
+                  ),
+                  child: const Text('取消申请'),
+                ),
+              ),
+            ),
           ],
           _Rows(
             key: ValueKey(_tab),
@@ -1268,7 +1308,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       onDestinationSelected: (index) => setState(() {
         _tab = index;
         _rows = _load();
-        if (index == 1) _requests = api.requests(session);
+        if (index == 1) _loadFriendRequests();
       }),
       destinations: const [
         NavigationDestination(
@@ -1493,7 +1533,16 @@ class _ConversationState extends State<_Conversation>
   Future<void> _checkFixture() async {
     try {
       await widget.api.requireFixtureServer();
-      if (mounted) setState(() => _fixture = true);
+      final draft = await widget.api.pendingFixtureMessage(widget.session, widget.id);
+      if (mounted) {
+        setState(() {
+          _pending = draft;
+          if (draft != null && draft['attachment_ids'] == null) {
+            _composer.text = widget.api.fixtureDraftText(draft);
+          }
+          _fixture = true;
+        });
+      }
     } on ImApiError {
       // Sending requires an explicitly configured fixture server.
     }
@@ -1610,6 +1659,17 @@ class _ConversationState extends State<_Conversation>
       return;
     }
     final data = update.data;
+    if (update.event == 'message.delivered') {
+      final id = data['message_id'];
+      final row = _messageIndex[id];
+      if (row != null && row['content_state'] != 'RECALLED' && row['delivered_at'] == null) {
+        setState(() {
+          _messageIndex[id as String] = {...row, 'delivered_at': data['delivered_at']};
+          _rebuildMessageList();
+        });
+      }
+      return;
+    }
     if (data['conversation_id'] != widget.id) return;
     switch (update.event) {
       case 'message.receive':
@@ -1733,7 +1793,8 @@ class _ConversationState extends State<_Conversation>
       final ack = await widget.api.sendFixture(widget.session, body);
       if (!mounted) return;
       if (body['attachment_ids'] == null)
-        _ownMessages[stringField(ack, 'message_id')] = message;
+        _ownMessages[stringField(ack, 'message_id')] =
+            widget.api.fixtureDraftText(body);
       setState(() {
         _pending = null;
         if (body['attachment_ids'] == null) _composer.clear();
@@ -1741,7 +1802,8 @@ class _ConversationState extends State<_Conversation>
       await _refresh();
     } on ImApiError catch (error) {
       if (!mounted) return;
-      if (error.status != null && error.status! < 500 && error.status != 429) {
+      if (error.status != null && error.status! < 500 && error.status != 429 &&
+          error.status != 401 && error.code != 'DEVICE_REVOKED') {
         setState(() => _pending = null);
       } else {
         setState(() {});
@@ -1852,6 +1914,16 @@ class _ConversationState extends State<_Conversation>
 
   Widget _messageTile(JsonObject row) {
     final content = _message(row);
+    String? receipt;
+    if (row['content_state'] != 'RECALLED') {
+      if (row['read_by_peer'] == true ||
+          (_isOwnMessage(row) && _sequence(row) <= _peerReadThrough)) {
+        receipt = '已读';
+      } else if (row['delivered_at'] != null) {
+        receipt = '已送达';
+      }
+    }
+    const receiptStyle = TextStyle(color: _muted);
     final attachment = _fixture
         ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
         : null;
@@ -1859,12 +1931,18 @@ class _ConversationState extends State<_Conversation>
       return Row(
         children: [
           Expanded(
-            child: AttachmentMessage(
-              key: ValueKey(attachment.id),
-              attachment: attachment,
-              api: widget.api,
-              session: widget.session,
-              inlinePlayback: _inlinePlayback,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                AttachmentMessage(
+                  key: ValueKey(attachment.id),
+                  attachment: attachment,
+                  api: widget.api,
+                  session: widget.session,
+                  inlinePlayback: _inlinePlayback,
+                ),
+                if (receipt != null) Text(receipt, style: receiptStyle),
+              ],
             ),
           ),
           _messageMenu(row),
@@ -1876,12 +1954,8 @@ class _ConversationState extends State<_Conversation>
       title: Text(content.startsWith(attachmentMarker) ? '附件详情不可用' : content),
       trailing: _messageMenu(row),
       subtitle: Text(
-        _isOwnMessage(row) &&
-                _peerReadThrough > BigInt.zero &&
-                _sequence(row) <= _peerReadThrough
-            ? '已读'
-            : '${row['sender_user_id'] ?? ''}',
-        style: const TextStyle(color: _muted),
+        receipt ?? '${row['sender_user_id'] ?? ''}',
+        style: receiptStyle,
       ),
     );
   }

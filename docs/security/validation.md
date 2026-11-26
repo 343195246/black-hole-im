@@ -6,6 +6,18 @@
 
 单聊将 libsignal 纳入原型。它的上游说明 Signal 之外的使用不受支持。群聊将 OpenMLS 纳入原型，其上游对 Android/iOS 目标仅构建而未执行测试。两者须经过项目许可审查和首发端实测后才决定是否采用。[libsignal 项目说明](https://github.com/signalapp/libsignal) · [OpenMLS 平台说明](https://github.com/openmls/openmls#supported-platforms)
 
+## Windows 候选组件探针
+
+[单聊候选探针](../../tests/integration/signal-probe.mjs) 使用合成账号和内存密钥，在 Windows x64 的 Node.js 和 Electron Node 模式验证 libsignal 0.108.7 的离线预密钥握手、双向收发、篡改和重放拒绝。依赖安装在项目之外。下列命令从仓库根目录运行。
+
+```powershell
+$signalProbe = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('blackhole-signal-' + [guid]::NewGuid()))
+npm install --prefix $signalProbe.FullName --no-save --no-package-lock @signalapp/libsignal-client@0.108.7
+node tests/integration/signal-probe.mjs (Join-Path $signalProbe.FullName 'node_modules/@signalapp/libsignal-client')
+```
+
+Flutter 原生绑定、Electron 安装包、设备证明、密钥持久化和 MLS 群聊仍需按下列矩阵验收。组件采用前须确认项目许可与候选组件许可的兼容性。
+
 ## 原型交付与选型门槛
 
 1. 分别交付 Flutter Android/iOS 真机构建和 Electron Windows 安装包。记录候选库版本、原生绑定、工具链及本地密钥存储方式。协议适配层使用固定接口，支持替换候选库。

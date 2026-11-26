@@ -13,6 +13,10 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "blackhole/local-state").setMethodCallHandler { call, result ->
+            if (call.method == "directory") result.success(noBackupFilesDir.absolutePath)
+            else result.notImplemented()
+        }
         val channel = MethodChannel(
             messenger,
             "blackhole/video-poster",

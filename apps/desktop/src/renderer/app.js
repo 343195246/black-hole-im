@@ -22,6 +22,7 @@ const errors = {
   KEY_PACKAGE_UNAVAILABLE: '对方暂无可接收消息的设备。',
   DEVICE_SET_STALE: '接收设备已变化，请重新发送。',
   RETRY_PREVIOUS_MESSAGE: '请先按原内容重试上一条待确认消息。',
+  LOCAL_OUTBOX_UNAVAILABLE: '无法读取或保存本地待发记录。',
   SEND_IN_PROGRESS: '正在等待发送结果。',
   PAYLOAD_TOO_LARGE: '图片或文件不能超过 100 MB。',
   ATTACHMENT_NOT_READY: '附件校验失败或已不可用。',
@@ -270,6 +271,22 @@ async function refreshSection() {
       renderGroupPage(inviteList, '群邀请', invites, current, false);
       return;
     }
+    if (section === 'inbox') {
+      const [incoming, outgoing] = await Promise.all([call('list', 'inbox'), call('list', 'outgoing')]);
+      if (current !== state.view) return;
+      feedback('directory-feedback');
+      const incomingList = node('section');
+      const outgoingList = node('section');
+      incomingList.append(node('h2', 'group-list-title', '收到的申请'));
+      outgoingList.append(node('h2', 'group-list-title', '发出的待处理申请'));
+      list.replaceChildren(incomingList, outgoingList);
+      for (const [kind, target, page] of [['inbox', incomingList, incoming], ['outgoing', outgoingList, outgoing]]) {
+        if (!page.items.length) target.append(node('p', 'empty', '暂无申请。'));
+        for (const item of page.items) paintDirectoryItem(kind, item, target);
+        if (kind === 'outgoing') appendDirectoryPager(target, kind, page.next_page_token, current);
+      }
+      return;
+    }
     const result = section === 'contacts' && state.searchQuery ?
       await call('search', state.searchQuery) : await call('list', section);
     if (current !== state.view) return;
@@ -279,7 +296,6 @@ async function refreshSection() {
       const empty = {
         conversations: '暂无会话。添加联系人后即可发起聊天。',
         contacts: state.searchQuery ? '没有匹配的用户。' : '暂无联系人。输入完整用户名或用户 ID 搜索。',
-        inbox: '没有收到好友申请。',
         blocks: '暂无拉黑用户。',
         devices: '没有找到登录设备。',
       };
@@ -288,20 +304,20 @@ async function refreshSection() {
     const items = result.items ?? [];
     if (section === 'conversations') items.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
     for (const item of items) paintDirectoryItem(section, item, list);
-    if (section === 'blocks') appendBlockPager(list, result.next_page_token, current);
+    if (section === 'blocks') appendDirectoryPager(list, section, result.next_page_token, current);
   } catch (error) {
     if (current === state.view) feedback('directory-feedback', errors[error.message] ?? '加载未完成，请刷新后重试。', true);
   }
 }
 
-function appendBlockPager(list, token, version) {
+function appendDirectoryPager(list, kind, token, version) {
   if (!token) return;
   const more = makeButton('加载更多', async () => {
-    const page = await call('list', { kind: 'blocks', pageToken: token });
+    const page = await call('list', { kind, pageToken: token });
     if (version !== state.view) return;
     more.remove();
-    for (const item of page.items ?? []) paintDirectoryItem('blocks', item, list);
-    appendBlockPager(list, page.next_page_token, version);
+    for (const item of page.items ?? []) paintDirectoryItem(kind, item, list);
+    appendDirectoryPager(list, kind, page.next_page_token, version);
   });
   list.append(more);
 }
@@ -346,11 +362,15 @@ function paintDirectoryItem(section, item, list) {
       await call('unblockContact', item.user_id);
       await refreshSection();
     })]);
-  } else if (section === 'inbox') {
+  } else if (section === 'inbox' || section === 'outgoing') {
     const decide = decision => async () => {
       await call('decide', { requestId: item.request_id, decision });
       await refreshSection();
     };
+    if (section === 'outgoing') {
+      row(list, item.target_username || item.target_user_id, '待处理', [makeButton('取消申请', decide('CANCEL'))]);
+      return;
+    }
     const username = item.sender_username || state.contacts.get(item.sender_id)?.username || '用户名暂不可用';
     row(list, username, ({ PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', CANCELED: '已取消', EXPIRED: '已过期' })[item.state] ?? item.state,
       item.state === 'PENDING' ? [makeButton('接受', decide('ACCEPT')), makeButton('拒绝', decide('REJECT'))] : []);
@@ -1143,7 +1163,9 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
     const entry = timelineRows[index];
     const attachment = entry.fixture_attachment;
     const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
-    const presentation = JSON.stringify([content, attachment]);
+    const receipt = entry.content_state === 'RECALLED' ? '' :
+      entry.read_by_peer ? '已读' : entry.delivered_at ? '已送达' : '';
+    const presentation = JSON.stringify([content, attachment, receipt]);
     let item = existing.get(entry.message_id);
     const position = previous ? previous.nextElementSibling : beforeRows.nextElementSibling;
     if (item?.dataset.presentation !== presentation) {
@@ -1156,6 +1178,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       const date = new Date(entry.committed_at);
       const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
       meta.append(document.createTextNode(time ? time + ' · ' : ''), node('span', 'seq', '#' + entry.seq));
+      if (receipt) meta.append(document.createTextNode(' · ' + receipt));
       if (attachment) addAttachment(item, attachment);
       else item.append(node('p', 'message-bubble', content));
       item.append(meta);
@@ -1262,9 +1285,23 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
         state.messages.set(data.message_id, { ...row, content_state: 'RECALLED', fixture_attachment: undefined });
         changed = true;
       }
+    } else if (item.event === 'message.delivered') {
+      const row = state.messages.get(data.message_id);
+      if (row && row.content_state !== 'RECALLED' && !row.delivered_at) {
+        state.messages.set(data.message_id, { ...row, delivered_at: data.delivered_at });
+        changed = true;
+      }
     } else if (item.event === 'message.read') {
       directoryChanged ||= state.section === 'conversations';
-      if (selected && data.reader_user_id && data.reader_user_id !== state.selected.peer_user_id &&
+      if (selected && data.reader_user_id === state.selected.peer_user_id && data.read_through_seq) {
+        const through = BigInt(data.read_through_seq);
+        for (const [id, row] of state.messages) {
+          if (row.is_own && !row.read_by_peer && BigInt(row.seq) <= through) {
+            state.messages.set(id, { ...row, read_by_peer: true });
+            changed = true;
+          }
+        }
+      } else if (selected && data.reader_user_id && data.reader_user_id !== state.selected.peer_user_id &&
           (!state.latestRead || BigInt(data.read_through_seq) > BigInt(state.latestRead))) {
         state.latestRead = data.read_through_seq;
       }

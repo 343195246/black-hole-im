@@ -1,6 +1,6 @@
-const { app, BrowserWindow, dialog, ipcMain, net, Notification, protocol, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, Notification, protocol, safeStorage, session } = require('electron');
 const { randomUUID } = require('node:crypto');
-const { mkdir, readFile, rename, stat, writeFile } = require('node:fs/promises');
+const { mkdir, readdir, readFile, rename, stat, unlink, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
@@ -34,6 +34,61 @@ function localDevices() {
       const temporary = join(directory, randomUUID() + '.tmp');
       await writeFile(temporary, id, { flag: 'wx', mode: 0o600 });
       await rename(temporary, join(directory, key));
+    },
+  };
+}
+
+function localOutbox() {
+  const root = join(app.getPath('userData'), 'fixture-outbox');
+  const filename = (key, draft) => join(root, key, draft.body.client_message_id + '.draft');
+  async function read(file) {
+    const sealed = await readFile(file);
+    return JSON.parse(safeStorage.decryptString(sealed));
+  }
+
+  async function save(directory, file, value) {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure storage is unavailable.');
+    const sealed = safeStorage.encryptString(JSON.stringify(value));
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const temporary = join(directory, randomUUID() + '.tmp');
+    try {
+      await writeFile(temporary, sealed, { flag: 'wx', mode: 0o600, flush: true });
+      await rename(temporary, file);
+    } finally {
+      await unlink(temporary).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
+  }
+
+  return {
+    async load(key) {
+      const directory = join(root, key);
+      const files = await readdir(directory).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      return Promise.all(files.filter(name => /^[a-f0-9-]{36}\.draft$/.test(name)).map(async name => {
+        const draft = await read(join(directory, name));
+        return [draft.body.conversation_id, draft];
+      }));
+    },
+    save(key, draft) {
+      return save(join(root, key), filename(key, draft), draft);
+    },
+    async remove(key, draft) {
+      await unlink(filename(key, draft)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    },
+    loadSync(key) {
+      return read(join(root, key, 'sync.state')).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+    },
+    saveSync(key, state) {
+      return save(join(root, key), join(root, key, 'sync.state'), state);
     },
   };
 }
@@ -109,7 +164,7 @@ app.whenReady().then(async () => {
       }
     }
   } : undefined;
-  const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), trace });
+  const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), localState: fixtures ? localOutbox() : undefined, trace });
   const notificationSettings = new Map();
   function rememberConversation(data) {
     if (data?.conversation_id) notificationSettings.set(data.conversation_id, {

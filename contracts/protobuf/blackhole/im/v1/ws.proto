@@ -108,6 +108,9 @@ message MessageView {
     GroupMessageContent group = 9;
     google.protobuf.Timestamp recalled_at = 10;
   }
+  optional bool is_own = 11;
+  google.protobuf.Timestamp delivered_at = 12;
+  optional bool read_by_peer = 13;
 }
 
 message GroupMessageContent {

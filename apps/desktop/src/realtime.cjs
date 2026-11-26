@@ -20,7 +20,10 @@ class Realtime {
 
   start() {
     if (this.run) return;
-    const run = { seen: new Set(), liveHints: new Set(), retryDelay: 1000 };
+    const run = {
+      seen: new Set(), liveHints: new Set(), conversations: new Map(),
+      deliveries: new Set(), deliveryRequests: new Map(), retryDelay: 1000,
+    };
     this.run = run;
     this.connect(run);
     this.wake(run);
@@ -55,8 +58,11 @@ class Realtime {
     const current = () => this.run === run && run.socket === socket;
     const send = data => {
       if (!current() || socket.readyState !== 1) return;
-      socket.send(this.frames.client.encode({ version: 1, requestId: randomUUID(), ...data }).finish());
+      const requestId = randomUUID();
+      socket.send(this.frames.client.encode({ version: 1, requestId, ...data }).finish());
+      return requestId;
     };
+    run.send = send;
     run.deadline = setTimeout(() => { if (current()) socket.close(); }, 8000);
     socket.addEventListener('open', () => {
       send({ connectionAuth: { accessToken: credentials.token } });
@@ -79,6 +85,14 @@ class Realtime {
             else send({ connectionHeartbeat: {} });
           }, interval);
           this.wake(run);
+          this.sendDeliveries(run);
+        } else if ((frame.commandOk || frame.error) && run.deliveryRequests.has(frame.requestId)) {
+          const id = run.deliveryRequests.get(frame.requestId);
+          run.deliveryRequests.delete(frame.requestId);
+          if (frame.commandOk || ['FORBIDDEN', 'RESOURCE_NOT_FOUND'].includes(frame.error.code)) {
+            run.deliveries.delete(id);
+            this.sendDeliveries(run);
+          }
         } else if (frame.syncRequired || frame.eventId) {
           if (frame.eventId && run.caughtUp) {
             run.liveHints.add(frame.eventId);
@@ -97,6 +111,7 @@ class Realtime {
       clearTimeout(run.deadline);
       run.socket = undefined;
       run.authenticated = false;
+      run.deliveryRequests.clear();
       run.caughtUp = false;
       run.liveHints.clear();
       this.reportAvailability(run);
@@ -136,6 +151,18 @@ class Realtime {
     while (run.dirty && this.run === run) {
       run.dirty = false;
       try {
+        if (!run.loadedCheckpoint) {
+          const checkpoint = await Promise.resolve(this.api.loadSyncCheckpoint?.()).catch(() => null);
+          if (this.run !== run) return;
+          run.loadedCheckpoint = true;
+          if (typeof checkpoint?.cursor === 'string' && Array.isArray(checkpoint.conversations) &&
+              Array.isArray(checkpoint.events)) {
+            run.cursor = checkpoint.cursor;
+            run.conversations = new Map(checkpoint.conversations.map(item => [item.conversation_id, item]));
+            if (Array.isArray(checkpoint.deliveries)) run.deliveries = new Set(checkpoint.deliveries);
+            run.restored = true;
+          }
+        }
         if (!run.cursor) {
           const items = [];
           let pageToken;
@@ -149,6 +176,11 @@ class Realtime {
             pageToken = page.next_page_token;
             items.push(...page.items);
           } while (pageToken);
+          run.conversations = new Map(items.filter(item => item.type === 'CONVERSATION')
+            .map(item => [item.data?.conversation_id, item.data])
+            .filter(([id]) => id));
+          await this.saveCheckpoint(run, cursor, []);
+          if (this.run !== run) return;
           this.publish({ snapshot: items, reset: run.hadSnapshot === true });
           run.cursor = cursor;
           run.hadSnapshot = true;
@@ -158,10 +190,31 @@ class Realtime {
           const page = await this.api.syncPage(run.cursor);
           if (this.run !== run) return;
           if (!page.next_cursor || (page.has_more && run.cursor === page.next_cursor)) throw new Error('Invalid sync page');
-          const events = [];
-          for (const item of page.items) {
-            if (run.seen.has(item.event_id)) continue;
-            events.push(item);
+          if (run.restored) {
+            this.publish({ snapshot: Array.from(run.conversations.values(), data => ({ type: 'CONVERSATION', data })) });
+            run.restored = false;
+            run.hadSnapshot = true;
+          }
+          const pageIds = new Set();
+          const events = page.items.filter(item => {
+            if (run.seen.has(item.event_id) || pageIds.has(item.event_id)) return false;
+            pageIds.add(item.event_id);
+            return true;
+          });
+          const deliveries = [];
+          for (const { event, data } of events) {
+            if (event === 'message.receive' && data.is_own === false && data.content_state === 'AVAILABLE') {
+              deliveries.push(data.message_id);
+            }
+            if (event !== 'conversation.updated') continue;
+            const id = data.conversation_id;
+            if (data.visible === false) run.conversations.delete(id);
+            else run.conversations.set(id, { ...run.conversations.get(id), ...(data.conversation ?? data) });
+          }
+          await this.saveCheckpoint(run, page.next_cursor, events, deliveries);
+          if (this.run !== run) return;
+          for (const id of deliveries) run.deliveries.add(id);
+          for (const item of events) {
             run.seen.add(item.event_id);
             if (run.seen.size > 2048) run.seen.delete(run.seen.values().next().value);
           }
@@ -170,6 +223,7 @@ class Realtime {
             liveEventIds: events.filter(item => run.liveHints.delete(item.event_id)).map(item => item.event_id),
           });
           run.cursor = page.next_cursor;
+          this.sendDeliveries(run);
           more = page.has_more;
         } while (more);
         run.caughtUp = true;
@@ -180,6 +234,7 @@ class Realtime {
         this.reportAvailability(run);
         if (error.status === 410 && run.cursor) {
           run.cursor = undefined;
+          run.restored = false;
           run.seen.clear();
           run.liveHints.clear();
           run.caughtUp = false;
@@ -189,6 +244,25 @@ class Realtime {
           this.publish({ error: error.code });
         }
       }
+    }
+  }
+
+  saveCheckpoint(run, cursor, events, deliveries = []) {
+    return this.api.saveSyncCheckpoint?.({
+      cursor, conversations: [...run.conversations.values()], events,
+      deliveries: [...new Set([...run.deliveries, ...deliveries])],
+    });
+  }
+
+  sendDeliveries(run) {
+    if (!run.authenticated || run.restored || !run.cursor) return;
+    const inFlight = new Set(run.deliveryRequests.values());
+    for (const messageId of run.deliveries) {
+      if (run.deliveryRequests.size >= 10) break;
+      if (inFlight.has(messageId)) continue;
+      const requestId = run.send({ messageDelivered: { messageId } });
+      if (!requestId) break;
+      run.deliveryRequests.set(requestId, messageId);
     }
   }
 }
