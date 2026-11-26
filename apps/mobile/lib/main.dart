@@ -54,11 +54,16 @@ void main() {
           baseUri: Uri.parse(address),
           allowFixture: fixture,
           enableRealtime: true,
-          localState: fixture ? () async {
-            final path = await _localStateChannel.invokeMethod<String>('directory');
-            if (path == null) throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
-            return Directory(path);
-          } : null,
+          localState: fixture
+              ? () async {
+                  final path = await _localStateChannel.invokeMethod<String>(
+                    'directory',
+                  );
+                  if (path == null)
+                    throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+                  return Directory(path);
+                }
+              : null,
         ),
       ),
     );
@@ -124,6 +129,7 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
           scrolledUnderElevation: 0,
         ),
         dividerColor: _border,
+        dividerTheme: const DividerThemeData(color: _border, thickness: 1),
         filledButtonTheme: FilledButtonThemeData(
           style: FilledButton.styleFrom(
             backgroundColor: _ink,
@@ -584,7 +590,7 @@ class _AuthScreenState extends State<_AuthScreen> {
                                 widget.api,
                                 prefilledPhone: _phoneAccount(
                                   _loginPrefix,
-                                    _loginPhone.text,
+                                  _loginPhone.text,
                                 ),
                               ),
                         child: const Text('忘记密码'),
@@ -777,10 +783,22 @@ class _Inbox extends StatefulWidget {
   State<_Inbox> createState() => _InboxState();
 }
 
+enum _ChatFilter {
+  all('全部'),
+  unread('未读'),
+  direct('单聊'),
+  group('群聊');
+
+  const _ChatFilter(this.label);
+  final String label;
+}
+
 class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   int _tab = 0;
   late Future<JsonObject> _rows = _load();
   final _query = TextEditingController();
+  final _chatSearch = TextEditingController();
+  _ChatFilter _chatFilter = _ChatFilter.all;
   Future<JsonObject>? _results;
   late Future<JsonObject> _requests;
   late Future<JsonObject> _outgoingRequests;
@@ -831,8 +849,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             'contact.updated',
             'block.updated',
           }.contains(update.event),
-          2 => update.event == 'device.updated',
-          _ => update.event == 'block.updated',
+          _ => update.event == 'device.updated',
         };
     if (!relevant || _realtimeRefresh != null) return;
     _realtimeRefresh = Timer(const Duration(milliseconds: 350), () {
@@ -844,9 +861,18 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   Future<JsonObject> _load() => switch (_tab) {
     0 => api.conversations(session),
     1 => api.contacts(session),
-    3 => api.blocks(session),
     _ => api.devices(session),
   };
+
+  void _selectTab(int index) {
+    if (index == _tab) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _tab = index;
+      _rows = _load();
+      if (index == 1) _loadFriendRequests();
+    });
+  }
 
   Future<void> _reload() async {
     final future = _load();
@@ -873,6 +899,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     unawaited(_realtimeSubscription?.cancel());
     _realtime?.close();
     _query.dispose();
+    _chatSearch.dispose();
     super.dispose();
   }
 
@@ -898,6 +925,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     String? peer,
     String encryptionMode = 'E2EE',
   }) async {
+    FocusScope.of(context).unfocus();
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _Conversation(
@@ -931,6 +959,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       }, '会话已更新');
 
   Future<void> _openGroup(String id) async {
+    FocusScope.of(context).unfocus();
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _GroupDetails(
@@ -983,7 +1012,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     await _action(
       () => operation == '移除好友'
           ? api.removeContact(session, user)
-          : api.setBlocked(session, user, operation == '拉黑'),
+          : api.setBlocked(session, user, true),
       '已${operation}',
     );
   }
@@ -991,24 +1020,20 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   Future<void> _loadMoreRows(JsonObject current) async {
     final token = current['next_page_token'];
     if (_loadingMoreRows || token is! String || token.isEmpty) return;
-    final tab = _tab;
     final source = _rows;
     setState(() => _loadingMoreRows = true);
     try {
-      final tail = tab == 0
-          ? await api.conversations(session, page: token)
-          : await api.blocks(session, page: token);
-      if (!mounted || _tab != tab || !identical(source, _rows)) return;
-      final idField = tab == 0 ? 'conversation_id' : 'user_id';
+      final tail = await api.conversations(session, page: token);
+      if (!mounted || _tab != 0 || !identical(source, _rows)) return;
       final rows = {
         for (final row in [...resultItems(current), ...resultItems(tail)])
-          row[idField]: row,
+          row['conversation_id']: row,
       };
       setState(() {
         _rows = Future.value({...tail, 'items': rows.values.toList()});
       });
     } on ImApiError catch (error) {
-      if (mounted && _tab == tab && identical(source, _rows)) {
+      if (mounted && _tab == 0 && identical(source, _rows)) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(error.message)));
       }
@@ -1017,10 +1042,38 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     }
   }
 
+  Iterable<JsonObject> _filterChats(Iterable<JsonObject> rows) {
+    final query = _chatSearch.text.trim().toLowerCase().replaceFirst(
+      RegExp(r'^@'),
+      '',
+    );
+    final matching = rows.where((row) {
+      if (!_conversationTitle(row).toLowerCase().contains(query)) return false;
+      return switch (_chatFilter) {
+        _ChatFilter.all => true,
+        _ChatFilter.unread => (row['unread_count'] as num? ?? 0) > 0,
+        _ChatFilter.direct => row['type'] == 'DIRECT',
+        _ChatFilter.group => row['type'] == 'GROUP',
+      };
+    });
+    return [
+      ...matching.where((row) => row['pinned'] == true),
+      ...matching.where((row) => row['pinned'] != true),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Colors.white,
     appBar: AppBar(
-      title: const _Brand(),
+      centerTitle: false,
+      title: Row(
+        children: [
+          const Icon(Icons.trip_origin, color: _accent, size: 22),
+          const SizedBox(width: 8),
+          Text(['会话', '联系人', '设置'][_tab]),
+        ],
+      ),
       actions: [
         if (_tab == 0) ...[
           IconButton(
@@ -1033,33 +1086,60 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             onPressed: _creatingGroup ? null : _createGroup,
             icon: const Icon(Icons.group_add_outlined),
           ),
-        ],
-        if (_tab == 2)
           IconButton(
-            tooltip: '查询举报',
-            onPressed: () => _lookupReport(context, api, session),
-            icon: const Icon(Icons.receipt_long_outlined),
+            tooltip: '发起会话',
+            onPressed: () => _selectTab(1),
+            icon: const Icon(Icons.edit_outlined),
           ),
-        IconButton(
-          tooltip: '刷新',
-          onPressed: _reload,
-          icon: const Icon(Icons.refresh),
-        ),
+        ],
       ],
     ),
     body: RefreshIndicator(
       onRefresh: _reload,
       child: ListView(
+        key: PageStorageKey('inbox-$_tab'),
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(20),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
         children: [
-          Text(
-            ['会话', '联系人', '设备', '黑名单'][_tab],
-            style: Theme.of(context).textTheme.headlineSmall
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 16),
           if (api.allowFixture) const _FixtureNotice(),
+          if (_tab == 0) ...[
+            TextField(
+              controller: _chatSearch,
+              textInputAction: TextInputAction.search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: '搜索会话名称',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _chatSearch.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: '清空会话搜索',
+                        onPressed: () => setState(_chatSearch.clear),
+                        icon: const Icon(Icons.close),
+                      ),
+                fillColor: _ground,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final filter in _ChatFilter.values)
+                    ChoiceChip(
+                      label: Text(filter.label),
+                      showCheckmark: false,
+                      side: const BorderSide(color: _border),
+                      shape: const StadiumBorder(),
+                      selected: _chatFilter == filter,
+                      selectedColor: _accentSoft,
+                      onSelected: (_) => setState(() => _chatFilter = filter),
+                    ),
+                ],
+              ),
+            ),
+          ],
           if (_tab == 1) ...[
             TextField(
               controller: _query,
@@ -1089,74 +1169,133 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            const SizedBox(height: 16),
-            const Text('好友申请', style: TextStyle(fontWeight: FontWeight.w700)),
-            _Rows(
-              rows: _requests,
-              empty: '暂无待处理申请',
-              builder: (row) => ListTile(
-                title: Text(_usernameLabel(row['sender_username'])),
-                trailing: Wrap(
-                  children: [
-                    TextButton(
-                      onPressed: () => _action(
-                        () => api.decideRequest(
-                          session,
-                          stringField(row, 'request_id'),
-                          true,
-                        ),
-                        '已接受申请',
-                      ),
-                      child: const Text('接受'),
-                    ),
-                    TextButton(
-                      onPressed: () => _action(
-                        () => api.decideRequest(
-                          session,
-                          stringField(row, 'request_id'),
-                          false,
-                        ),
-                        '已拒绝申请',
-                      ),
-                      child: const Text('拒绝'),
-                    ),
-                  ],
+            const SizedBox(height: 8),
+            ExpansionTile(
+              key: const PageStorageKey('friend-requests'),
+              title: const Text('好友申请'),
+              tilePadding: const EdgeInsets.symmetric(horizontal: 8),
+              childrenPadding: const EdgeInsets.symmetric(horizontal: 8),
+              expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '收到的申请',
+                  style: TextStyle(fontWeight: FontWeight.w700),
                 ),
-              ),
-            ),
-            const Text('发出的待处理申请', style: TextStyle(fontWeight: FontWeight.w700)),
-            _Rows(
-              rows: _outgoingRequests,
-              empty: '暂无发出的待处理申请',
-              footer: (page) => page['next_page_token'] is String
-                  ? TextButton(
-                      onPressed: () {
-                        final token = stringField(page, 'next_page_token');
-                        setState(() {
-                          _outgoingRequests = api.requests(
-                            session, page: token, outgoing: true,
-                          );
-                        });
-                      },
-                      child: const Text('下一页'),
-                    )
-                  : const SizedBox.shrink(),
-              builder: (row) => ListTile(
-                title: Text(_usernameLabel(row['target_username'])),
-                trailing: TextButton(
-                  onPressed: () => _action(
-                    () => api.cancelRequest(session, stringField(row, 'request_id')),
-                    '已取消申请',
+                _Rows(
+                  rows: _requests,
+                  empty: '暂无待处理申请',
+                  builder: (row) => ListTile(
+                    title: Text(_usernameLabel(row['sender_username'])),
+                    trailing: Wrap(
+                      children: [
+                        TextButton(
+                          onPressed: () => _action(
+                            () => api.decideRequest(
+                              session,
+                              stringField(row, 'request_id'),
+                              true,
+                            ),
+                            '已接受申请',
+                          ),
+                          child: const Text('接受'),
+                        ),
+                        TextButton(
+                          onPressed: () => _action(
+                            () => api.decideRequest(
+                              session,
+                              stringField(row, 'request_id'),
+                              false,
+                            ),
+                            '已拒绝申请',
+                          ),
+                          child: const Text('拒绝'),
+                        ),
+                      ],
+                    ),
                   ),
-                  child: const Text('取消申请'),
                 ),
+                const Text(
+                  '发出的待处理申请',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                _Rows(
+                  rows: _outgoingRequests,
+                  empty: '暂无发出的待处理申请',
+                  footer: (page) => page['next_page_token'] is String
+                      ? TextButton(
+                          onPressed: () {
+                            final token = stringField(page, 'next_page_token');
+                            setState(() {
+                              _outgoingRequests = api.requests(
+                                session,
+                                page: token,
+                                outgoing: true,
+                              );
+                            });
+                          },
+                          child: const Text('下一页'),
+                        )
+                      : const SizedBox.shrink(),
+                  builder: (row) => ListTile(
+                    title: Text(_usernameLabel(row['target_username'])),
+                    trailing: TextButton(
+                      onPressed: () => _action(
+                        () => api.cancelRequest(
+                          session,
+                          stringField(row, 'request_id'),
+                        ),
+                        '已取消申请',
+                      ),
+                      child: const Text('取消申请'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (_tab == 2) ...[
+            _settingsTile(Icons.block_outlined, '黑名单', () {
+              Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => _BlockedUsers(
+                    api: api,
+                    session: session,
+                    updates: _realtime?.updates,
+                  ),
+                ),
+              );
+            }),
+            _settingsTile(
+              Icons.receipt_long_outlined,
+              '查询举报',
+              () => _lookupReport(context, api, session),
+            ),
+            if (api.allowFixture) ...[
+              _settingsTile(
+                Icons.email_outlined,
+                '绑定恢复邮箱',
+                () => _openRecovery(context, api, session: session),
+              ),
+              _settingsTile(
+                Icons.key_outlined,
+                '生成或更换恢复码',
+                () => _openRecoveryCode(context, api, session),
+              ),
+            ],
+            const Divider(height: 20),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Text(
+                '登录设备',
+                style: TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
           ],
           _Rows(
             key: ValueKey(_tab),
             rows: _rows,
-            footer: _tab == 0 || _tab == 3
+            transform: _tab == 0 ? _filterChats : null,
+            footer: _tab == 0
                 ? (page) => page['next_page_token'] is String
                       ? TextButton(
                           onPressed: _loadingMoreRows
@@ -1166,24 +1305,35 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         )
                       : const SizedBox.shrink()
                 : null,
-            empty: ['暂无会话，可以从联系人开启聊天', '暂无联系人', '暂无设备记录', '暂无拉黑的用户'][_tab],
+            empty: [
+              _chatFilter != _ChatFilter.all ||
+                      _chatSearch.text.trim().isNotEmpty
+                  ? '当前列表没有匹配的会话'
+                  : '暂无会话，可从联系人发起聊天',
+              '暂无联系人',
+              '暂无设备记录',
+            ][_tab],
             builder: (row) {
               switch (_tab) {
                 case 0:
                   final id = stringField(row, 'conversation_id');
                   final groupId = row['group_id'];
                   final isGroup = row['type'] == 'GROUP';
-                  final title = isGroup
-                      ? _usernameLabel(row['group_name'], fallback: '群聊')
-                      : _usernameLabel(
-                          row['peer_username'],
-                          fallback: _usernameLabel(
-                            row['title'],
-                            fallback: '单聊',
-                          ),
-                        );
+                  final title = _conversationTitle(row);
+                  final unread = (row['unread_count'] as num? ?? 0).toInt();
                   return ListTile(
-                    title: Text(title),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: _ChatAvatar(title, group: isGroup),
+                    title: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: unread > 0
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
                     subtitle: Text(
                       [
                         if (isGroup)
@@ -1194,28 +1344,67 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                           '秘密聊天（联调）',
                         if (row['pinned'] == true) '已置顶',
                         if (row['muted'] == true) '免打扰',
-                        if ((row['unread_count'] as num? ?? 0) > 0)
-                          '${row['unread_count']} 条未读',
                       ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    trailing: PopupMenuButton<String>(
-                      tooltip: '会话设置',
-                      onSelected: (value) => _action(() async {
-                        await api.updateConversationSettings(
-                          session,
-                          id,
-                          pinned: value == 'pin' ? row['pinned'] != true : null,
-                          muted: value == 'mute' ? row['muted'] != true : null,
-                        );
-                      }, '会话设置已更新'),
-                      itemBuilder: (_) => [
-                        PopupMenuItem(
-                          value: 'pin',
-                          child: Text(row['pinned'] == true ? '取消置顶' : '置顶'),
-                        ),
-                        PopupMenuItem(
-                          value: 'mute',
-                          child: Text(row['muted'] == true ? '关闭免打扰' : '开启免打扰'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (unread > 0)
+                          Semantics(
+                            label: '$unread 条未读',
+                            excludeSemantics: true,
+                            child: Container(
+                              constraints: const BoxConstraints(minWidth: 24),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: row['muted'] == true ? _ground : _accent,
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: Text(
+                                unread > 99 ? '99+' : '$unread',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: row['muted'] == true
+                                      ? _muted
+                                      : Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                        PopupMenuButton<String>(
+                          tooltip: '会话设置',
+                          onSelected: (value) => _action(() async {
+                            await api.updateConversationSettings(
+                              session,
+                              id,
+                              pinned: value == 'pin'
+                                  ? row['pinned'] != true
+                                  : null,
+                              muted: value == 'mute'
+                                  ? row['muted'] != true
+                                  : null,
+                            );
+                          }, '会话设置已更新'),
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              value: 'pin',
+                              child: Text(
+                                row['pinned'] == true ? '取消置顶' : '置顶',
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'mute',
+                              child: Text(
+                                row['muted'] == true ? '关闭免打扰' : '开启免打扰',
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -1233,6 +1422,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 case 1:
                   final user = stringField(row, 'user_id');
                   return ListTile(
+                    leading: _ChatAvatar(_usernameLabel(row['username'])),
                     title: Text(_usernameLabel(row['username'])),
                     trailing: PopupMenuButton<String>(
                       tooltip: '联系人操作',
@@ -1256,19 +1446,11 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     ),
                     onTap: () => _openContactChat(row, 'CLOUD'),
                   );
-                case 3:
-                  final user = stringField(row, 'user_id');
-                  return ListTile(
-                    title: Text(_usernameLabel(row['username'])),
-                    trailing: TextButton(
-                      onPressed: () => _contactAction(user, '解除拉黑'),
-                      child: const Text('解除拉黑'),
-                    ),
-                  );
                 default:
                   final id = stringField(row, 'device_id');
                   final here = id == session.deviceId;
                   return ListTile(
+                    leading: const Icon(Icons.devices_outlined),
                     title: Text(
                       _usernameLabel(row['device_name'], fallback: id),
                     ),
@@ -1324,16 +1506,6 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
               }
             },
           ),
-          if (_tab == 2 && api.allowFixture) ...[
-            ListTile(
-              title: const Text('绑定恢复邮箱'),
-              onTap: () => _openRecovery(context, api, session: session),
-            ),
-            ListTile(
-              title: const Text('生成或更换恢复码'),
-              onTap: () => _openRecoveryCode(context, api, session),
-            ),
-          ],
           if (_tab == 2)
             TextButton(onPressed: widget.onLogout, child: const Text('退出登录')),
         ],
@@ -1343,22 +1515,34 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       selectedIndex: _tab,
       backgroundColor: Colors.white,
       indicatorColor: _accentSoft,
-      onDestinationSelected: (index) => setState(() {
-        _tab = index;
-        _rows = _load();
-        if (index == 1) _loadFriendRequests();
-      }),
+      onDestinationSelected: _selectTab,
       destinations: const [
         NavigationDestination(
           icon: Icon(Icons.chat_bubble_outline),
+          selectedIcon: Icon(Icons.chat_bubble, color: _accentInk),
           label: '会话',
         ),
-        NavigationDestination(icon: Icon(Icons.people_outline), label: '联系人'),
-        NavigationDestination(icon: Icon(Icons.devices_outlined), label: '设备'),
-        NavigationDestination(icon: Icon(Icons.block), label: '黑名单'),
+        NavigationDestination(
+          icon: Icon(Icons.people_outline),
+          selectedIcon: Icon(Icons.people, color: _accentInk),
+          label: '联系人',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.settings_outlined),
+          selectedIcon: Icon(Icons.settings, color: _accentInk),
+          label: '设置',
+        ),
       ],
     ),
   );
+
+  Widget _settingsTile(IconData icon, String title, VoidCallback onTap) =>
+      ListTile(
+        leading: Icon(icon),
+        title: Text(title),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: onTap,
+      );
 
   void _search() {
     final query = _query.text.trim();
@@ -1381,6 +1565,128 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       );
     }
   }
+}
+
+class _BlockedUsers extends StatefulWidget {
+  const _BlockedUsers({required this.api, required this.session, this.updates});
+
+  final ImApi api;
+  final Session session;
+  final Stream<RealtimeUpdate>? updates;
+
+  @override
+  State<_BlockedUsers> createState() => _BlockedUsersState();
+}
+
+class _BlockedUsersState extends State<_BlockedUsers> {
+  late Future<JsonObject> _rows = _load();
+  StreamSubscription<RealtimeUpdate>? _subscription;
+  bool _loadingMore = false;
+
+  Future<JsonObject> _load({String? page}) =>
+      widget.api.blocks(widget.session, page: page);
+
+  @override
+  void initState() {
+    super.initState();
+    _subscription = widget.updates?.listen((update) {
+      if (update.event == 'snapshot' || update.event == 'block.updated') {
+        unawaited(_refresh());
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_subscription?.cancel());
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    final future = _load();
+    setState(() => _rows = future);
+    try {
+      await future;
+    } on ImApiError {
+      // The list shows the error inline.
+    }
+  }
+
+  Future<void> _loadMore(JsonObject data, String token) async {
+    final source = _rows;
+    setState(() => _loadingMore = true);
+    try {
+      final next = await _load(page: token);
+      if (!mounted || !identical(source, _rows)) return;
+      final rows = {
+        for (final row in [...resultItems(data), ...resultItems(next)])
+          row['user_id']: row,
+      };
+      setState(
+        () => _rows = Future.value({...next, 'items': rows.values.toList()}),
+      );
+    } on ImApiError catch (error) {
+      if (mounted && identical(source, _rows)) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  Future<void> _unblock(JsonObject row) async {
+    if (!await _confirmOperation(context, '解除拉黑') || !mounted) return;
+    try {
+      await widget.api.setBlocked(
+        widget.session,
+        stringField(row, 'user_id'),
+        false,
+      );
+      if (mounted) await _refresh();
+    } on ImApiError catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('黑名单')),
+    backgroundColor: Colors.white,
+    body: RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          _Rows(
+            rows: _rows,
+            empty: '暂无拉黑的用户',
+            footer: (page) => switch (page['next_page_token']) {
+              final String token when token.isNotEmpty => TextButton(
+                onPressed: _loadingMore ? null : () => _loadMore(page, token),
+                child: Text(_loadingMore ? '正在加载…' : '加载更多'),
+              ),
+              _ => const SizedBox.shrink(),
+            },
+            builder: (row) {
+              final username = _usernameLabel(row['username']);
+              return ListTile(
+                leading: _ChatAvatar(username),
+                title: Text(username),
+                trailing: TextButton(
+                  onPressed: () => _unblock(row),
+                  child: const Text('解除拉黑'),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 class _ApprovalDialog extends StatefulWidget {
@@ -1418,6 +1724,43 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
 String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}) =>
     value is String && value.isNotEmpty ? value : fallback;
 
+String _conversationTitle(JsonObject row) => row['type'] == 'GROUP'
+    ? _usernameLabel(row['group_name'], fallback: '群聊')
+    : _usernameLabel(
+        row['peer_username'],
+        fallback: _usernameLabel(row['title'], fallback: '单聊'),
+      );
+
+class _ChatAvatar extends StatelessWidget {
+  const _ChatAvatar(this.title, {this.group = false, this.radius = 20});
+
+  final String title;
+  final bool group;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = title.trim();
+    return ExcludeSemantics(
+      child: CircleAvatar(
+        radius: radius,
+        backgroundColor: group
+            ? const Color(0xffeeeaf5)
+            : const Color(0xfff8e6ee),
+        foregroundColor: group ? const Color(0xff584474) : _accentInk,
+        child: group
+            ? const Icon(Icons.group_outlined, size: 18)
+            : Text(
+                label.isEmpty
+                    ? '·'
+                    : String.fromCharCode(label.runes.first).toUpperCase(),
+                maxLines: 1,
+              ),
+      ),
+    );
+  }
+}
+
 String _deviceLabel(Object? code) => switch (code) {
   'ACTIVE' => '已授权',
   'PENDING_VERIFICATION' => '待验证',
@@ -1432,11 +1775,13 @@ class _Rows extends StatelessWidget {
     required this.empty,
     required this.builder,
     this.footer,
+    this.transform,
   });
   final Future<JsonObject> rows;
   final String empty;
   final Widget Function(JsonObject) builder;
   final Widget Function(JsonObject)? footer;
+  final Iterable<JsonObject> Function(Iterable<JsonObject>)? transform;
 
   @override
   Widget build(BuildContext context) => FutureBuilder<JsonObject>(
@@ -1453,20 +1798,28 @@ class _Rows extends StatelessWidget {
         );
       }
       final data = state.data;
-      final items = data?['items'];
-      if (items is! List || items.isEmpty) {
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 18),
-          child: Text(empty, style: const TextStyle(color: _muted)),
-        );
-      }
+      if (data == null) return const SizedBox.shrink();
+      final raw = data['items'];
+      final items = raw is List
+          ? raw.whereType<JsonObject>()
+          : const <JsonObject>[];
+      final visible = (transform?.call(items) ?? items).toList();
       return Column(
         children: [
-          for (final row in items.whereType<JsonObject>()) ...[
+          if (visible.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Text(
+                empty,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: _muted),
+              ),
+            ),
+          for (final row in visible) ...[
             builder(row),
             const Divider(height: 1),
           ],
-          if (footer != null && data != null) footer!(data),
+          if (footer != null) footer!(data),
         ],
       );
     },
@@ -1521,6 +1874,7 @@ class _Conversation extends StatefulWidget {
 class _ConversationState extends State<_Conversation>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  final _historyScroll = ScrollController();
   final _ownMessages = <String, String>{};
   final _inlinePlayback = InlineVideoPlayback();
   final _messageIndex = <String, JsonObject>{};
@@ -1543,6 +1897,7 @@ class _ConversationState extends State<_Conversation>
   String? _uploadKind;
   int? _uploadPercent;
   bool _fixture = false;
+  bool _showLatest = false;
 
   @override
   void initState() {
@@ -1564,7 +1919,10 @@ class _ConversationState extends State<_Conversation>
   Future<void> _checkFixture() async {
     try {
       await widget.api.requireFixtureServer();
-      final draft = await widget.api.pendingFixtureMessage(widget.session, widget.id);
+      final draft = await widget.api.pendingFixtureMessage(
+        widget.session,
+        widget.id,
+      );
       if (mounted) {
         setState(() {
           _pending = draft;
@@ -1586,6 +1944,7 @@ class _ConversationState extends State<_Conversation>
     _readTimer?.cancel();
     _inlinePlayback.dispose();
     _composer.dispose();
+    _historyScroll.dispose();
     super.dispose();
   }
 
@@ -1694,9 +2053,14 @@ class _ConversationState extends State<_Conversation>
     if (update.event == 'message.delivered') {
       final id = data['message_id'];
       final row = _messageIndex[id];
-      if (row != null && row['content_state'] != 'RECALLED' && row['delivered_at'] == null) {
+      if (row != null &&
+          row['content_state'] != 'RECALLED' &&
+          row['delivered_at'] == null) {
         setState(() {
-          _messageIndex[id as String] = {...row, 'delivered_at': data['delivered_at']};
+          _messageIndex[id as String] = {
+            ...row,
+            'delivered_at': data['delivered_at'],
+          };
           _rebuildMessageList();
         });
       }
@@ -1827,8 +2191,8 @@ class _ConversationState extends State<_Conversation>
       final ack = await widget.api.sendFixture(widget.session, body);
       if (!mounted) return;
       if (body['attachment_ids'] == null)
-        _ownMessages[stringField(ack, 'message_id')] =
-            widget.api.fixtureDraftText(body);
+        _ownMessages[stringField(ack, 'message_id')] = widget.api
+            .fixtureDraftText(body);
       setState(() {
         _pending = null;
         if (body['attachment_ids'] == null) _composer.clear();
@@ -1836,8 +2200,11 @@ class _ConversationState extends State<_Conversation>
       await _refresh();
     } on ImApiError catch (error) {
       if (!mounted) return;
-      if (error.status != null && error.status! < 500 && error.status != 429 &&
-          error.status != 401 && error.code != 'DEVICE_REVOKED') {
+      if (error.status != null &&
+          error.status! < 500 &&
+          error.status != 429 &&
+          error.status != 401 &&
+          error.code != 'DEVICE_REVOKED') {
         setState(() => _pending = null);
       } else {
         setState(() {});
@@ -1915,6 +2282,7 @@ class _ConversationState extends State<_Conversation>
             DateTime.now().difference(timestamp) < const Duration(minutes: 2));
     return PopupMenuButton<String>(
       tooltip: '消息操作',
+      icon: const Icon(Icons.more_horiz, size: 20),
       onSelected: (value) {
         if (value == 'report') {
           final message = _message(row);
@@ -1949,22 +2317,22 @@ class _ConversationState extends State<_Conversation>
 
   Widget _messageTile(JsonObject row) {
     final content = _message(row);
+    final own = _isOwnMessage(row);
     String? receipt;
     if (row['content_state'] != 'RECALLED') {
       if (row['read_by_peer'] == true ||
-          (_isOwnMessage(row) && _sequence(row) <= _peerReadThrough)) {
+          (own && _sequence(row) <= _peerReadThrough)) {
         receipt = '已读';
       } else if (row['delivered_at'] != null) {
         receipt = '已送达';
       }
     }
-    const receiptStyle = TextStyle(color: _muted);
     final sender = row['sender_user_id'];
     final caption =
         receipt ??
         _usernameLabel(
           row['sender_username'],
-          fallback: _isOwnMessage(row)
+          fallback: own
               ? '我'
               : !widget.group && sender != null && sender == widget.peer
               ? widget.title
@@ -1973,33 +2341,71 @@ class _ConversationState extends State<_Conversation>
     final attachment = _fixture
         ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
         : null;
-    if (attachment != null) {
-      return Row(
+    final timestamp = DateTime.tryParse('${row['committed_at']}')?.toLocal();
+    final time = timestamp == null
+        ? null
+        : MaterialLocalizations.of(context).formatTimeOfDay(
+            TimeOfDay.fromDateTime(timestamp),
+            alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+          );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        mainAxisAlignment: own
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                AttachmentMessage(
-                  key: ValueKey(attachment.id),
-                  attachment: attachment,
-                  api: widget.api,
-                  session: widget.session,
-                  inlinePlayback: _inlinePlayback,
+          if (own) _messageMenu(row),
+          Flexible(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: own ? const Color(0xfff8e6ee) : Colors.white,
+                border: Border.all(color: const Color(0xffeee6ea)),
+                borderRadius: BorderRadius.only(
+                  topLeft: Radius.circular(own ? 14 : 4),
+                  topRight: Radius.circular(own ? 4 : 14),
+                  bottomLeft: const Radius.circular(14),
+                  bottomRight: const Radius.circular(14),
                 ),
-                Text(caption, style: receiptStyle),
-              ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (attachment != null)
+                      AttachmentMessage(
+                        key: ValueKey(attachment.id),
+                        attachment: attachment,
+                        api: widget.api,
+                        session: widget.session,
+                        inlinePlayback: _inlinePlayback,
+                      )
+                    else
+                      Text(
+                        content.startsWith(attachmentMarker)
+                            ? '附件详情不可用'
+                            : content,
+                      ),
+                    const SizedBox(height: 4),
+                    DefaultTextStyle(
+                      style: Theme.of(context).textTheme.labelSmall!
+                          .copyWith(color: _muted),
+                      child: Wrap(
+                        spacing: 6,
+                        children: [Text(caption), if (time != null) Text(time)],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
-          _messageMenu(row),
+          if (!own) _messageMenu(row),
         ],
-      );
-    }
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 2),
-      title: Text(content.startsWith(attachmentMarker) ? '附件详情不可用' : content),
-      trailing: _messageMenu(row),
-      subtitle: Text(caption, style: receiptStyle),
+      ),
     );
   }
 
@@ -2012,7 +2418,7 @@ class _ConversationState extends State<_Conversation>
       );
     }
     if (_messages.isEmpty) {
-      return const SliverToBoxAdapter(child: Text('暂无消息'));
+      return const SliverToBoxAdapter(child: Center(child: Text('暂无消息')));
     }
     return SliverList.builder(
       itemCount: _messages.length + (_before != null ? 1 : 0),
@@ -2034,9 +2440,9 @@ class _ConversationState extends State<_Conversation>
           );
         }
         final row = _messages[index];
-        return Column(
-          key: ValueKey(row['message_id']),
-          children: [_messageTile(row), const Divider(height: 1)],
+        return KeyedSubtree(
+          key: ValueKey(row['message_id'] as String),
+          child: _messageTile(row),
         );
       },
     );
@@ -2068,17 +2474,34 @@ class _ConversationState extends State<_Conversation>
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      centerTitle: false,
+      titleSpacing: 0,
+      title: Row(
         children: [
-          Text(widget.title, overflow: TextOverflow.ellipsis),
-          Text(
-            widget.group
-                ? '群聊'
-                : widget.encryptionMode == 'CLOUD'
-                ? '云聊天 · 历史按账号同步'
-                : '秘密聊天（联调）',
-            style: Theme.of(context).textTheme.labelSmall,
+          _ChatAvatar(widget.title, group: widget.group, radius: 16),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  widget.group
+                      ? '群聊'
+                      : widget.encryptionMode == 'CLOUD'
+                      ? '云聊天 · 历史按账号同步'
+                      : '秘密聊天（联调）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall
+                      ?.copyWith(color: _muted),
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -2093,39 +2516,73 @@ class _ConversationState extends State<_Conversation>
     body: Column(
       children: [
         Expanded(
-          child: NotificationListener<ScrollEndNotification>(
-            onNotification: (event) {
-              if (event.depth == 0 &&
-                  event.metrics.pixels > 0 &&
-                  event.metrics.extentAfter < 180 &&
-                  _olderError == null) {
-                scheduleMicrotask(() {
-                  if (mounted) unawaited(_loadHistory(older: true));
-                });
-              }
-              return false;
-            },
-            child: RefreshIndicator(
-              onRefresh: _refresh,
-              child: CustomScrollView(
-                reverse: true,
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 12,
-                    ),
-                    sliver: _historyList(),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              NotificationListener<ScrollNotification>(
+                onNotification: (event) {
+                  if (event.depth != 0) return false;
+                  final showLatest = event.metrics.extentBefore > 240;
+                  if (_showLatest != showLatest) {
+                    scheduleMicrotask(() {
+                      if (mounted && _historyScroll.hasClients) {
+                        final visible =
+                            _historyScroll.position.extentBefore > 240;
+                        if (_showLatest != visible)
+                          setState(() => _showLatest = visible);
+                      }
+                    });
+                  }
+                  if (event is ScrollEndNotification &&
+                      event.metrics.pixels > 0 &&
+                      event.metrics.extentAfter < 180 &&
+                      _olderError == null) {
+                    scheduleMicrotask(() {
+                      if (mounted) unawaited(_loadHistory(older: true));
+                    });
+                  }
+                  return false;
+                },
+                child: RefreshIndicator(
+                  onRefresh: _refresh,
+                  child: CustomScrollView(
+                    controller: _historyScroll,
+                    reverse: true,
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        sliver: _historyList(),
+                      ),
+                      if (_fixture)
+                        const SliverPadding(
+                          padding: EdgeInsets.fromLTRB(14, 12, 14, 0),
+                          sliver: SliverToBoxAdapter(child: _FixtureNotice()),
+                        ),
+                    ],
                   ),
-                  if (_fixture)
-                    const SliverPadding(
-                      padding: EdgeInsets.fromLTRB(20, 20, 20, 0),
-                      sliver: SliverToBoxAdapter(child: _FixtureNotice()),
-                    ),
-                ],
+                ),
               ),
-            ),
+              if (_showLatest)
+                PositionedDirectional(
+                  end: 16,
+                  bottom: 12,
+                  child: Material(
+                    shape: const CircleBorder(side: BorderSide(color: _border)),
+                    color: Colors.white,
+                    child: IconButton(
+                      tooltip: '回到最新消息',
+                      onPressed: () => _historyScroll.jumpTo(0),
+                      icon: const Icon(Icons.arrow_downward),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
         if (_historyLoaded && _historyError != null)
@@ -2153,11 +2610,16 @@ class _ConversationState extends State<_Conversation>
             ),
           ),
         if (_fixture && !widget.group)
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
+          DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              border: Border(top: BorderSide(color: _border)),
+            ),
+            child: SafeArea(
+              top: false,
+              minimum: const EdgeInsets.fromLTRB(6, 8, 12, 8),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   PopupMenuButton<FileType>(
                     tooltip: '添加媒体或文件',
@@ -2174,9 +2636,12 @@ class _ConversationState extends State<_Conversation>
                     child: TextField(
                       controller: _composer,
                       enabled: !_sending && _pending == null,
+                      minLines: 1,
+                      maxLines: 5,
                       maxLength: 2000,
                       decoration: const InputDecoration(
-                        labelText: '联调消息',
+                        hintText: '输入消息',
+                        fillColor: _ground,
                         counterText: '',
                       ),
                     ),
@@ -2184,6 +2649,7 @@ class _ConversationState extends State<_Conversation>
                   const SizedBox(width: 8),
                   FilledButton(
                     onPressed: _sending ? null : () => _send(),
+                    style: FilledButton.styleFrom(backgroundColor: _accent),
                     child: Text(
                       _sending
                           ? '发送中…'

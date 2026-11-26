@@ -72,14 +72,27 @@
       <button type="button" data-section="conversations" aria-current="page">会话</button>
       <button type="button" data-section="groups">群聊</button>
       <button type="button" data-section="contacts">联系人</button>
-      <button type="button" data-section="blocks">黑名单</button>
       <button type="button" data-section="inbox">好友申请</button>
+      <button type="button" data-section="blocks">黑名单</button>
       <button type="button" data-section="devices">设备</button>
     </nav>
     <section class="directory" aria-labelledby="directory-title">
       <div class="pane-heading">
-        <h1 id="directory-title">会话</h1>
+        <h1 id="directory-title" tabindex="-1">会话</h1>
         <button type="button" id="refresh-directory" class="quiet">刷新</button>
+      </div>
+      <div id="conversation-tools">
+        <div class="conversation-search">
+          <label class="visually-hidden" for="conversation-search">搜索会话名称</label>
+          <input type="search" id="conversation-search" placeholder="搜索会话名称" autocomplete="off" aria-keyshortcuts="Control+K Meta+K">
+          <kbd id="search-shortcut" aria-hidden="true">Ctrl K</kbd>
+        </div>
+        <div id="conversation-filters" class="conversation-filters" role="group" aria-label="筛选会话">
+          <button type="button" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" data-filter="unread" aria-pressed="false">未读</button>
+          <button type="button" data-filter="direct" aria-pressed="false">单聊</button>
+          <button type="button" data-filter="group" aria-pressed="false">群聊</button>
+        </div>
       </div>
       <form id="search-form" class="search-form" hidden>
         <label class="visually-hidden" for="search">用户名或用户 ID</label>
@@ -97,21 +110,23 @@
     <section class="thread" aria-labelledby="thread-title">
       <header class="thread-heading">
         <button type="button" id="back" class="quiet" aria-label="返回会话列表">返回</button>
-        <div><h2 id="thread-title">会话详情</h2><p id="thread-meta" class="meta"></p></div>
+        <span id="thread-avatar" class="avatar" aria-hidden="true" hidden></span>
+        <div class="thread-identity"><h2 id="thread-title" tabindex="-1">消息</h2><p id="thread-meta" class="meta"></p></div>
         <button type="button" id="thread-pinned" class="quiet" hidden>置顶</button>
         <button type="button" id="thread-muted" class="quiet" hidden>免打扰</button>
         <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
       </header>
       <div id="timeline" class="timeline" role="log" aria-label="消息记录">
-        <p class="empty">选择会话以查看消息，或从联系人发起聊天。</p>
+        <p class="empty thread-placeholder">选择会话查看消息</p>
       </div>
       <form id="composer" class="composer" hidden>
         <div class="compose-controls">
-          <label class="visually-hidden" for="message">测试消息</label>
-          <textarea id="message" placeholder="输入测试消息" rows="2" maxlength="4000" required></textarea>
-          <button type="button" id="send-attachment">媒体或文件</button>
-          <button type="submit" class="primary">发送</button>
+          <button type="button" id="send-attachment">添加附件</button>
+          <label class="visually-hidden" for="message">输入消息</label>
+          <textarea id="message" placeholder="输入消息" rows="2" maxlength="4000" aria-describedby="compose-hint" required></textarea>
+          <button type="submit" class="primary" id="send-message">发送</button>
         </div>
+        <p id="compose-hint" class="meta compose-hint">Enter 发送 · Shift + Enter 换行</p>
         <div id="attachment-upload-progress" class="transfer-progress" hidden>
           <label for="attachment-upload-meter"></label><progress id="attachment-upload-meter" max="100"></progress>
         </div>

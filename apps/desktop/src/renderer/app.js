@@ -33,6 +33,7 @@ const state = {
   account: null, mode: { fixtures: false }, section: 'conversations', selected: null,
   contacts: new Map(), messages: new Map(), view: 0, historyView: 0, before: null,
   latestRead: null, verification: null, searchQuery: '', retryDraft: null,
+  conversationPage: null, conversationFilter: 'all', drafts: new Map(),
 };
 let sendingAllowed = false;
 let realtimeReady = false;
@@ -235,8 +236,10 @@ function updateThreadSettings() {
 }
 
 async function selectSection(section) {
+  if (section !== state.section) element('directory-list').replaceChildren();
   state.section = section;
   state.searchQuery = '';
+  element('conversation-tools').hidden = section !== 'conversations';
   element('search-form').hidden = section !== 'contacts';
   element('create-group').hidden = section !== 'groups';
   element('directory-title').textContent = titles[section];
@@ -291,22 +294,82 @@ async function refreshSection() {
       await call('search', state.searchQuery) : await call('list', section);
     if (current !== state.view) return;
     feedback('directory-feedback');
+    if (section === 'conversations') {
+      state.conversationPage = result;
+      renderConversations();
+      return;
+    }
     list.replaceChildren();
     if (!result.items?.length) {
       const empty = {
-        conversations: '暂无会话。添加联系人后即可发起聊天。',
         contacts: state.searchQuery ? '没有匹配的用户。' : '暂无联系人。输入完整用户名或用户 ID 搜索。',
         blocks: '暂无拉黑用户。',
         devices: '没有找到登录设备。',
       };
       list.append(node('p', 'empty', empty[section]));
     }
-    const items = result.items ?? [];
-    if (section === 'conversations') items.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-    for (const item of items) paintDirectoryItem(section, item, list);
+    for (const item of result.items ?? []) paintDirectoryItem(section, item, list);
     if (section === 'blocks') appendDirectoryPager(list, section, result.next_page_token, current);
   } catch (error) {
     if (current === state.view) feedback('directory-feedback', errors[error.message] ?? '加载未完成，请刷新后重试。', true);
+  }
+}
+
+function conversationLabel(item) {
+  return item.type === 'DIRECT'
+    ? state.contacts.get(item.peer_user_id)?.username || item.peer_username || '用户名暂不可用'
+    : item.group_name || '群聊';
+}
+
+function setAvatar(avatar, label, group) {
+  avatar.textContent = group ? '群' : Array.from(label.trim())[0]?.toUpperCase() || '·';
+  avatar.dataset.group = group;
+  avatar.setAttribute('aria-hidden', 'true');
+}
+
+function renderConversations({ resetScroll = false } = {}) {
+  if (state.section !== 'conversations' || !state.conversationPage) return;
+  const list = element('directory-list');
+  const search = element('conversation-search');
+  const focused = document.activeElement?.dataset.conversationId;
+  const query = search.value.trim().toLowerCase().replace(/^@/, '');
+  const { items = [], next_page_token: next } = state.conversationPage;
+  const filtered = items.filter(item => {
+    if (query && !conversationLabel(item).toLowerCase().includes(query)) return false;
+    switch (state.conversationFilter) {
+      case 'unread': return item.unread_count > 0;
+      case 'direct': return item.type === 'DIRECT';
+      case 'group': return item.type === 'GROUP';
+      default: return true;
+    }
+  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+  const scrollTop = list.scrollTop;
+  list.replaceChildren();
+  if (!filtered.length) {
+    list.append(node('p', 'empty', query || state.conversationFilter !== 'all'
+      ? '当前列表没有匹配的会话。' : '暂无会话。可从联系人发起聊天。'));
+  }
+  for (const item of filtered) paintDirectoryItem('conversations', item, list);
+  if (next) {
+    const version = state.view;
+    list.append(makeButton('加载更多会话', async () => {
+      const page = await call('list', { kind: 'conversations', pageToken: next });
+      if (version !== state.view) return;
+      const merged = new Map([...items, ...page.items].map(item => [item.conversation_id, item]));
+      state.conversationPage = { ...page, items: [...merged.values()] };
+      renderConversations();
+    }));
+  }
+  list.scrollTop = resetScroll ? 0 : scrollTop;
+  if (focused) {
+    (list.querySelector(`[data-conversation-id="${CSS.escape(focused)}"]`) || search).focus({ preventScroll: true });
+  }
+}
+
+function updateSelectedConversation() {
+  for (const row of element('directory-list').querySelectorAll('[data-conversation-id]')) {
+    if (row.dataset.conversationId === state.selected?.conversation_id) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
   }
 }
 
@@ -325,22 +388,30 @@ function appendDirectoryPager(list, kind, token, version) {
 function paintDirectoryItem(section, item, list) {
   if (section === 'conversations') {
     conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
-    const label = item.type === 'DIRECT' ? contactLabel(item.peer_user_id) : (item.group_name || item.group_id);
+    const label = conversationLabel(item);
     const control = makeButton('', () => item.type === 'GROUP' ? openGroup(item.group_id) : openThread(item, label));
-    control.className = 'row';
+    control.className = 'row conversation-row';
+    control.dataset.conversationId = item.conversation_id;
     if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
     const identity = node('div', 'row-primary');
     const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : '群聊';
     const details = [mode, item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
     identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
-    control.append(identity);
-    if (item.unread_count) control.append(node('span', 'count', String(item.unread_count) + ' 条未读'));
+    const avatar = node('span', 'avatar');
+    setAvatar(avatar, label, item.type === 'GROUP');
+    control.append(avatar, identity);
+    if (item.unread_count > 0) {
+      const count = node('span', 'count', item.unread_count > 99 ? '99+' : String(item.unread_count));
+      count.dataset.muted = Boolean(item.muted);
+      count.append(node('span', 'visually-hidden', `，${item.unread_count} 条未读`));
+      control.append(count);
+    }
     list.append(control);
   } else if (section === 'contacts') {
     const known = state.contacts.has(item.user_id);
     const openContact = async encryptionMode => {
       const conversation = await call('open', { userId: item.user_id, encryptionMode });
-      await openThread({ ...conversation, peer_user_id: item.user_id }, contactLabel(item.user_id));
+      await openThread({ ...conversation, peer_user_id: item.user_id }, item.username || '用户名暂不可用');
     };
     const button = known ? makeButton('云聊天', () => openContact('CLOUD')) : makeButton('申请', async () => {
       await call('requestFriend', item.user_id);
@@ -500,27 +571,48 @@ function renderGroupMembers(list, group, page, version) {
 
 async function openThread(conversation, label) {
   closeMediaViewer();
+  const workspace = element('workspace');
+  workspace.dataset.thread = 'true';
+  if (state.selected?.conversation_id === conversation.conversation_id) {
+    element('thread-title').focus({ preventScroll: true });
+    return;
+  }
   element('attachment-upload-progress').hidden = true;
   state.selected = { ...conversationSettings.get(conversation.conversation_id), ...conversation };
+  updateSelectedConversation();
   updateThreadSettings();
   state.messages.clear();
   state.before = state.latestRead = null;
   state.retryDraft = null;
-  state.historyView++;
+  const version = ++state.historyView;
   element('thread-title').textContent = label;
   element('thread-meta').textContent = conversation.type !== 'DIRECT' ? '群聊' :
     conversation.encryption_mode === 'CLOUD' ? '云聊天 · 历史按账号同步' : '秘密聊天（联调）';
-  element('workspace').dataset.thread = 'true';
+  const avatar = element('thread-avatar');
+  setAvatar(avatar, label, conversation.type === 'GROUP');
+  avatar.hidden = false;
+  element('thread-title').focus({ preventScroll: true });
   resetTimeline('加载消息…');
   element('history-more').hidden = true;
   element('composer').hidden = !state.mode.fixtures || conversation.type !== 'DIRECT';
   sendingAllowed = !element('composer').hidden;
-  if (sendingAllowed) {
-    state.retryDraft = await call('pending', conversation.conversation_id);
-    element('message').value = state.retryDraft ?? '';
-  }
   feedback('thread-feedback');
-  await refreshHistory();
+  const history = refreshHistory();
+  if (sendingAllowed) {
+    const input = element('message');
+    input.value = state.drafts.get(conversation.conversation_id) ?? '';
+    input.readOnly = true;
+    try {
+      const pending = await call('pending', conversation.conversation_id);
+      if (version === state.historyView && pending != null) {
+        state.retryDraft = pending;
+        input.value = pending;
+      }
+    } finally {
+      if (version === state.historyView) input.readOnly = false;
+    }
+  }
+  await history;
 }
 
 function refreshHistory(older = false, background = false) {
@@ -1030,7 +1122,7 @@ function addAttachment(item, attachment) {
   const detail = node('div', 'attachment-detail');
   const fileGlyph = ({
     PDF: '▤', ZIP: '▣', RAR: '▣', '7Z': '▣', TAR: '▣', XLS: '▦', XLSX: '▦', CSV: '▦',
-    DOC: '≡', DOCX: '≡', TXT: '≡', MD: '≡', MP3: '♪', WAV: '♪', FLAC: '♪',
+    DOC: '≡', DOCX: '≡', TXT: '≡', MD: '≡', MP3: '≋', WAV: '≋', FLAC: '≋',
   })[extension] ?? '▱';
   const badge = node('span', 'attachment-format');
   badge.append(node('span', 'attachment-glyph', video ? '▶' : image ? '▧' : fileGlyph));
@@ -1087,7 +1179,7 @@ function addAttachment(item, attachment) {
 
 const timeline = element('timeline');
 const messageTimeFormat = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit', minute: '2-digit', hour12: false,
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 });
 const beforeRows = node('div', 'timeline-spacer');
 const afterRows = node('div', 'timeline-spacer');
@@ -1108,7 +1200,7 @@ function resetTimeline(message) {
   rowHeights.clear();
   rowOffsets = [16];
   for (const row of timeline.querySelectorAll('.message-row')) rowMeasurements.unobserve(row);
-  timeline.replaceChildren(node('p', 'empty', message));
+  timeline.replaceChildren(node('p', 'empty thread-placeholder', message));
   lastScrollTop = 0;
 }
 
@@ -1176,16 +1268,20 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       item = node('article', 'message-row');
       item.dataset.messageId = entry.message_id;
       item.dataset.presentation = presentation;
-      item.dataset.mine = entry.sender_device_id === state.account?.device_id ||
-        (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id);
+      item.dataset.mine = entry.is_own ?? (entry.sender_device_id === state.account?.device_id ||
+        (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id));
       const meta = node('p', 'meta');
       const date = new Date(entry.committed_at);
       const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
-      meta.append(document.createTextNode(time ? time + ' · ' : ''), node('span', 'seq', '#' + entry.seq));
-      if (receipt) meta.append(document.createTextNode(' · ' + receipt));
+      meta.textContent = [time, receipt].filter(Boolean).join(' · ');
       if (attachment) addAttachment(item, attachment);
       else item.append(node('p', 'message-bubble', content));
-      item.append(meta);
+      const footer = node('div', 'message-footer');
+      const menu = node('details', 'message-menu');
+      const summary = node('summary', '', '···');
+      summary.setAttribute('aria-label', '消息操作');
+      menu.append(summary);
+      footer.append(meta, menu);
       const actions = node('div', 'row-actions');
       const generation = state.historyView;
       if (item.dataset.mine === 'true' && entry.content_state !== 'RECALLED') {
@@ -1206,7 +1302,8 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       }, 'thread-feedback'));
       actions.append(makeButton('举报', async () => openReport('MESSAGE', entry.message_id, '消息 #' + entry.seq),
         'thread-feedback'));
-      item.append(actions);
+      menu.append(actions);
+      item.append(footer);
       rowMeasurements.observe(item);
     }
     if (item !== position) timeline.insertBefore(item, position);
@@ -1488,13 +1585,18 @@ click('logout', 'auth-feedback', async () => {
     state.historyView++;
     state.contacts.clear();
     state.messages.clear();
+    state.drafts.clear();
+    state.conversationPage = null;
+    element('conversation-search').value = '';
+    setConversationFilter('all');
     hiddenMessages.clear();
     conversationSettings.clear();
     updateThreadSettings();
     element('directory-list').replaceChildren();
-    resetTimeline('选择会话以查看消息，或从联系人发起聊天。');
+    resetTimeline('选择会话查看消息');
     element('composer').hidden = true;
-    element('thread-title').textContent = '会话详情';
+    element('thread-title').textContent = '消息';
+    element('thread-avatar').hidden = true;
     element('thread-meta').textContent = '';
     element('history-more').hidden = true;
     element('message').value = '';
@@ -1706,8 +1808,55 @@ for (const field of ['pinned', 'muted']) {
 click('back', 'thread-feedback', async () => {
   closeMediaViewer();
   element('workspace').dataset.thread = 'false';
-  element('directory-title').scrollIntoView({ block: 'nearest' });
+  const selected = element('directory-list').querySelector('[aria-current="true"]');
+  (selected || element('directory-title')).focus({ preventScroll: true });
 });
+
+function setConversationFilter(filter) {
+  state.conversationFilter = filter;
+  for (const button of element('conversation-filters').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.filter === filter));
+  }
+}
+
+const conversationSearch = element('conversation-search');
+const isMac = navigator.platform.startsWith('Mac');
+element('search-shortcut').textContent = isMac ? '⌘ K' : 'Ctrl K';
+conversationSearch.addEventListener('input', () => renderConversations({ resetScroll: true }));
+element('conversation-filters').addEventListener('click', event => {
+  const button = event.target.closest('[data-filter]');
+  if (!button) return;
+  setConversationFilter(button.dataset.filter);
+  renderConversations({ resetScroll: true });
+});
+document.addEventListener('keydown', event => {
+  if (event.isComposing || event.keyCode === 229 || element('workspace').hidden || document.querySelector('dialog[open]')) return;
+  if ((isMac ? event.metaKey : event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    element('workspace').dataset.thread = 'false';
+    if (state.section !== 'conversations') void selectSection('conversations');
+    conversationSearch.focus();
+    conversationSearch.select();
+  }
+});
+for (const target of [conversationSearch, element('directory-list')]) {
+  target.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229 || state.section !== 'conversations') return;
+    const rows = Array.from(element('directory-list').querySelectorAll('[data-conversation-id]'));
+    if (!rows.length) return;
+    if (event.target === conversationSearch && event.key === 'Enter') {
+      rows[0].click();
+      event.preventDefault();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const index = rows.indexOf(event.target);
+      if (index < 0 && event.target !== conversationSearch) return;
+      const next = index < 0 ? 0 : index + (event.key === 'ArrowDown' ? 1 : -1);
+      (rows[Math.min(next, rows.length - 1)] || conversationSearch).focus();
+      event.preventDefault();
+    }
+  });
+}
+
 submit('search-form', 'directory-feedback', async () => {
   state.searchQuery = element('search').value.trim();
   await refreshSection();
@@ -1718,19 +1867,33 @@ element('search').addEventListener('input', event => {
     void refreshSection();
   }
 });
+element('message').addEventListener('input', event => {
+  const id = state.selected?.conversation_id;
+  if (id) state.drafts.set(id, event.currentTarget.value);
+});
+element('message').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (!element('send-message').disabled && !event.currentTarget.readOnly && event.currentTarget.value.trim()) {
+    element('composer').requestSubmit(element('send-message'));
+  }
+});
 submit('composer', 'thread-feedback', async () => {
   if (!state.selected || !sendingAllowed) return;
   const input = element('message');
+  const message = input.value;
+  if (input.readOnly || !message.trim()) return;
   const conversationId = state.selected.conversation_id;
   try {
-    await call('send', { conversationId, message: input.value, encryptionMode: state.selected?.encryption_mode });
+    await call('send', { conversationId, message, encryptionMode: state.selected?.encryption_mode });
   } catch (error) {
     if (state.selected?.conversation_id === conversationId) state.retryDraft = await call('pending', conversationId);
     throw error;
   }
+  if (state.drafts.get(conversationId) === message) state.drafts.delete(conversationId);
   if (state.selected?.conversation_id === conversationId) {
     state.retryDraft = null;
-    input.value = '';
+    if (input.value === message) input.value = '';
     await refreshHistory();
   }
 });

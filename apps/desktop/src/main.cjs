@@ -120,7 +120,7 @@ function createWindow() {
   window = new BrowserWindow({
     title: 'Black Hole IM',
     width: 1180, height: 820, minWidth: 560, minHeight: 540,
-    backgroundColor: '#000000', autoHideMenuBar: true,
+    backgroundColor: '#f5eef1', autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
       devTools,

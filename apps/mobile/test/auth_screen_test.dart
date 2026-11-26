@@ -71,6 +71,7 @@ class _PhoneApi extends ImApi {
           'peer_username': '测试好友',
           'type': 'DIRECT',
           'encryption_mode': 'CLOUD',
+          'unread_count': 3,
         },
     ],
   };
@@ -446,15 +447,23 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, '登录'));
       await tester.pumpAndSettle();
       expect(find.text('fixture_chat'), findsNothing);
+      await tester.tap(find.widgetWithText(ChoiceChip, '群聊'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前列表没有匹配的会话'), findsOneWidget);
+      await tester.tap(find.widgetWithText(ChoiceChip, '未读'));
+      await tester.pumpAndSettle();
+      final search = find.widgetWithText(TextField, '搜索会话名称');
+      await tester.enterText(search, '无匹配');
+      await tester.pumpAndSettle();
+      expect(find.text('当前列表没有匹配的会话'), findsOneWidget);
+      await tester.enterText(search, '测试');
+      await tester.pumpAndSettle();
       await tester.tap(find.text('测试好友'));
       await tester.pumpAndSettle();
       expect(api.historyCursors, [null]);
       expect(find.text('云聊天 · 历史按账号同步'), findsOneWidget);
       expect(find.text('消息 100'), findsOneWidget);
-      final latest = find.ancestor(
-        of: find.text('消息 100'),
-        matching: find.byType(ListTile),
-      );
+      final latest = find.byKey(const ValueKey('message_100'));
       expect(
         find.descendant(of: latest, matching: find.text('测试好友')),
         findsOneWidget,
@@ -482,6 +491,19 @@ void main() {
       expect(api.historyCursors, [null, '51']);
       expect(tester.getTopLeft(oldest).dy, closeTo(pinned, 1));
       expect(position.maxScrollExtent, greaterThan(position.pixels + 500));
+      await tester.tap(find.byTooltip('回到最新消息'));
+      await tester.pumpAndSettle();
+      expect(position.pixels, 0);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('测试好友'), findsOneWidget);
+      expect(tester.widget<TextField>(search).controller!.text, '测试');
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '未读'))
+            .selected,
+        isTrue,
+      );
     },
   );
 

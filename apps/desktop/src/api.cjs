@@ -318,7 +318,7 @@ class DesktopApi {
       devices: '/v1/devices',
       blocks: '/v1/blocks',
     };
-    if (typeof section === 'object' && ['blocks', 'outgoing'].includes(section?.kind) &&
+    if (typeof section === 'object' && ['conversations', 'blocks', 'outgoing'].includes(section?.kind) &&
         typeof section.pageToken === 'string' && section.pageToken.length <= 4096) {
       const path = paths[section.kind];
       return this.#request(path + (path.includes('?') ? '&' : '?') +
