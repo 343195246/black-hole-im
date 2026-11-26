@@ -682,7 +682,10 @@ function formatBytes(size) {
 function releaseViewer() {
   viewerVersion++;
   const surface = element('viewer-media');
-  surface.querySelector('video')?.pause();
+  const video = surface.querySelector('video');
+  video?.pause();
+  video?.removeAttribute('src');
+  video?.load();
   surface.replaceChildren();
   surface.classList.remove('is-zoomed');
   const zoom = element('zoom-viewer-image');
@@ -691,7 +694,7 @@ function releaseViewer() {
   zoom.setAttribute('aria-pressed', 'false');
   element('viewer-progress').hidden = true;
   feedback('viewer-feedback');
-  if (viewer?.url) URL.revokeObjectURL(viewer.url);
+  if (viewer?.url) releaseVideoUrl(viewer.url);
   viewer = undefined;
 }
 
@@ -721,6 +724,27 @@ function updateViewerNavigation() {
   if (focused?.disabled) element('close-attachment-preview').focus();
 }
 
+function releaseVideoUrl(url) {
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+  else void call('closeVideo', url).catch(() => {});
+}
+
+function videoBufferIndicator() {
+  const indicator = node('span', 'media-buffer');
+  indicator.setAttribute('role', 'status');
+  indicator.append(node('span', 'visually-hidden', '正在缓冲视频'));
+  return indicator;
+}
+
+function observeVideoBuffer(video, indicator) {
+  for (const event of ['loadstart', 'waiting', 'seeking']) {
+    video.addEventListener(event, () => { if (video.hasAttribute('src')) indicator.hidden = false; });
+  }
+  for (const event of ['playing', 'canplay', 'ended', 'error']) {
+    video.addEventListener(event, () => { indicator.hidden = true; });
+  }
+}
+
 async function openMedia(attachment) {
   releaseViewer();
   const version = viewerVersion;
@@ -737,15 +761,21 @@ async function openMedia(attachment) {
   } else {
     surface.textContent = '正在加载媒体…';
   }
+  const buffer = attachment.type.startsWith('video/') ? videoBufferIndicator() : null;
+  if (buffer) surface.append(buffer);
   if (!dialog.open) dialog.showModal();
   updateInlinePlayback();
   updateViewerNavigation();
   try {
-    const preview = await call('previewAttachment', attachment.id);
-    if (version !== viewerVersion || !dialog.open) return;
-    const video = preview.type.startsWith('video/');
+    const url = attachment.streaming ? await call('openVideo', attachment.id) : await call('previewAttachment', attachment.id)
+      .then(preview => URL.createObjectURL(new Blob([preview.bytes], { type: preview.type })));
+    if (version !== viewerVersion || !dialog.open) {
+      releaseVideoUrl(url);
+      return;
+    }
+    const video = Boolean(buffer);
     const player = node(video ? 'video' : 'img');
-    viewer.url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
+    viewer.url = url;
     player.addEventListener('error', () => {
       if (version === viewerVersion) surface.textContent = '无法打开此媒体，可下载后查看。';
     }, { once: true });
@@ -754,14 +784,16 @@ async function openMedia(attachment) {
       player.playsInline = true;
       if (poster) player.poster = poster;
       player.setAttribute('aria-label', attachment.name);
+      observeVideoBuffer(player, buffer);
     } else {
       player.alt = attachment.name;
       player.addEventListener('load', () => {
         if (version === viewerVersion) element('zoom-viewer-image').hidden = false;
       }, { once: true });
     }
-    player.src = viewer.url;
     surface.replaceChildren(player);
+    if (buffer) surface.append(buffer);
+    player.src = url;
     if (video) void player.play().catch(() => {});
   } catch {
     if (version === viewerVersion) surface.textContent = '媒体加载失败，请关闭后重试。';
@@ -858,10 +890,10 @@ const thumbnailObserver = new IntersectionObserver(entries => {
   for (const entry of entries) {
     const cover = entry.target;
     if (cover.dataset.video === 'true') {
+      if (entry.intersectionRatio < 0.25) delete cover.dataset.videoFailed;
       if (entry.intersectionRatio > 0) visibleVideos.set(cover, entry.intersectionRatio);
       else {
         visibleVideos.delete(cover);
-        if (cover.dataset.videoFailed === 'download') delete cover.dataset.videoFailed;
       }
     } else if (entry.isIntersecting && !cover.dataset.thumbnailUrl) {
       pendingThumbnails.add(cover);
@@ -912,6 +944,7 @@ function releaseInlineVideo() {
   const { cover, video, url } = playingInline;
   playingInline = undefined;
   cover.classList.remove('is-playing', 'has-video-frame');
+  cover.querySelector('.media-buffer').hidden = true;
   video.pause();
   video.remove();
   if (video.currentTime) {
@@ -922,7 +955,7 @@ function releaseInlineVideo() {
   }
   video.removeAttribute('src');
   video.load();
-  URL.revokeObjectURL(url);
+  releaseVideoUrl(url);
 }
 
 function updateInlinePlayback() {
@@ -931,7 +964,7 @@ function updateInlinePlayback() {
   wantedInline = undefined;
   if (!document.hidden && !element('attachment-preview').open) {
     for (const [cover, ratio] of visibleVideos) {
-      if (!cover.isConnected || cover.dataset.videoFailed) continue;
+      if (!cover.isConnected || cover.dataset.videoFailed || ratio < 0.25) continue;
       if (ratio > best || (ratio === best && cover === playingInline?.cover)) {
         best = ratio;
         wantedInline = cover;
@@ -939,7 +972,8 @@ function updateInlinePlayback() {
     }
   }
   if (loadingInline && loadingInline.cover !== wantedInline) {
-    const { id } = loadingInline;
+    const { id, cover } = loadingInline;
+    cover.querySelector('.media-buffer').hidden = true;
     loadingInline = undefined;
     void call('cancelInlineVideo', id).catch(() => {});
   }
@@ -949,9 +983,8 @@ function updateInlinePlayback() {
     }
     return;
   }
-  playingInline?.video.pause();
-  if (!wantedInline || loadingInline) return;
   releaseInlineVideo();
+  if (!wantedInline || loadingInline) return;
   const request = { cover: wantedInline, id: ++nextInlineRequestId };
   loadingInline = request;
   void loadInlineVideo(request).finally(() => {
@@ -985,9 +1018,16 @@ function playInline(player) {
 
 async function loadInlineVideo(request) {
   const { cover, id } = request;
+  const buffer = cover.querySelector('.media-buffer');
+  buffer.hidden = false;
   try {
-    const preview = await call('loadInlineVideo', { id: cover.dataset.thumbnail, requestId: id });
-    if (loadingInline !== request || wantedInline !== cover || !cover.isConnected) return;
+    const url = cover.dataset.streaming === 'true' ? await call('openVideo', cover.dataset.thumbnail) :
+      await call('loadInlineVideo', { id: cover.dataset.thumbnail, requestId: id })
+        .then(preview => URL.createObjectURL(new Blob([preview.bytes], { type: preview.type })));
+    if (loadingInline !== request || wantedInline !== cover || !cover.isConnected) {
+      releaseVideoUrl(url);
+      return;
+    }
     const video = node('video', 'media-thumbnail inline-video');
     video.preload = 'auto';
     video.defaultMuted = true;
@@ -996,7 +1036,7 @@ async function loadInlineVideo(request) {
     video.setAttribute('aria-hidden', 'true');
     const existingPoster = cover.querySelector('.video-poster');
     if (existingPoster) video.poster = existingPoster.src;
-    const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
+    observeVideoBuffer(video, buffer);
     video.addEventListener('playing', () => {
       if (playingInline?.video === video && wantedInline === cover) cover.classList.add('is-playing', 'has-video-frame');
     });
@@ -1033,7 +1073,10 @@ async function loadInlineVideo(request) {
     video.src = url;
     cover.insertBefore(video, cover.querySelector('.media-play'));
   } catch {
-    if (loadingInline === request) cover.dataset.videoFailed = 'download';
+    if (loadingInline === request) {
+      buffer.hidden = true;
+      cover.dataset.videoFailed = 'download';
+    }
   }
 }
 
@@ -1149,7 +1192,13 @@ function addAttachment(item, attachment) {
     cover.title = title;
     cover.append(node('span', 'media-play', video ? '▶' : '▧'),
       node('span', 'media-overlay-info', (video ? '视频' : '图片') + ' · ' + formatBytes(attachment.size)));
-    if (video) showVideoPoster(cover, attachment.poster || recentVideoPosters.get(attachment.id));
+    if (video) {
+      const buffer = videoBufferIndicator();
+      buffer.hidden = true;
+      cover.append(buffer);
+      cover.dataset.streaming = String(Boolean(attachment.streaming));
+      showVideoPoster(cover, attachment.poster || recentVideoPosters.get(attachment.id));
+    }
     card.prepend(cover);
     if (attachment.inline) {
       cover.dataset.video = String(Boolean(video));

@@ -7,6 +7,8 @@ const attachmentMarker = 'BLACKHOLE-ATTACHMENT-1:';
 const maxAttachmentSize = 100000000;
 const maxAttachmentPreview = 8000000;
 const maxVideoPosterSize = 1800;
+const videoChunkSize = 512 * 1024;
+const attachmentTagSize = 16;
 const _mediaTypes = {
   'png': 'image/png',
   'jpg': 'image/jpeg',
@@ -37,8 +39,10 @@ class FixtureAttachment {
     this.size,
     this.type,
     this.key,
-    this.nonce,
-  );
+    this.nonce, {
+    this.chunkedVideo = false,
+    this.poster,
+  });
 
   final String id;
   final String name;
@@ -46,10 +50,16 @@ class FixtureAttachment {
   final String? type;
   final List<int> key;
   final List<int> nonce;
+  final bool chunkedVideo;
+  final Uint8List? poster;
 
   bool get isVideo => type?.startsWith('video/') ?? false;
   bool get isImage => type?.startsWith('image/') ?? false;
   bool get canPreview => isVideo || (isImage && size <= maxAttachmentPreview);
+  int get ciphertextSize =>
+      size +
+      attachmentTagSize *
+          (chunkedVideo ? (size + videoChunkSize - 1) ~/ videoChunkSize : 1);
 
   static FixtureAttachment? fromPayload(String? text, Object? ids) {
     if (text == null || !text.startsWith(attachmentMarker) || ids is! List)
@@ -75,13 +85,24 @@ class FixtureAttachment {
       final secret = base64Decode(key);
       final iv = base64Decode(nonce);
       if (secret.length != 32 || iv.length != 12) return null;
+      final type = attachmentMediaType(name);
+      final chunked = value.containsKey('video_chunks');
+      if (chunked &&
+          (value['video_chunks'] != 1 ||
+              type?.startsWith('video/') != true ||
+              size == 0))
+        return null;
       return FixtureAttachment(
         entryId,
         _safeName(name),
         size,
-        attachmentMediaType(name),
+        type,
         secret,
         iv,
+        chunkedVideo: chunked,
+        poster: type?.startsWith('video/') == true
+            ? _videoPoster(value['poster'])
+            : null,
       );
     } on FormatException {
       return null;
@@ -89,17 +110,61 @@ class FixtureAttachment {
   }
 
   Future<Uint8List> open(Uint8List bytes) async {
-    if (bytes.length != size + 16)
+    if (bytes.length != ciphertextSize)
       throw const FormatException('Invalid attachment size');
+    if (!chunkedVideo) return _decrypt(bytes, nonce);
+    final plain = BytesBuilder(copy: false);
+    const stride = videoChunkSize + attachmentTagSize;
+    for (var start = 0; start < bytes.length; start += stride) {
+      final end = (start + stride).clamp(0, bytes.length);
+      plain.add(
+        await openVideoChunk(
+          Uint8List.sublistView(bytes, start, end),
+          start ~/ stride,
+        ),
+      );
+    }
+    return plain.takeBytes();
+  }
+
+  Future<Uint8List> openVideoChunk(Uint8List bytes, int index) =>
+      _decrypt(bytes, _chunkNonce(nonce, index));
+
+  Future<Uint8List> _decrypt(Uint8List bytes, List<int> iv) async {
+    final length = bytes.length - attachmentTagSize;
     final plain = await _cipher.decrypt(
       SecretBox(
-        Uint8List.sublistView(bytes, 0, size),
-        nonce: nonce,
-        mac: Mac(Uint8List.sublistView(bytes, size)),
+        Uint8List.sublistView(bytes, 0, length),
+        nonce: iv,
+        mac: Mac(Uint8List.sublistView(bytes, length)),
       ),
       secretKey: SecretKeyData(key),
     );
     return plain is Uint8List ? plain : Uint8List.fromList(plain);
+  }
+}
+
+Uint8List _chunkNonce(List<int> base, int index) {
+  final nonce = Uint8List.fromList(base);
+  ByteData.sublistView(nonce).setUint32(8, index);
+  return nonce;
+}
+
+Uint8List? _videoPoster(Object? value) {
+  if (value is! String || value.length > maxVideoPosterSize * 4 ~/ 3)
+    return null;
+  try {
+    final bytes = base64Decode(value);
+    return bytes.length >= 5 &&
+            bytes[0] == 0xff &&
+            bytes[1] == 0xd8 &&
+            bytes[2] == 0xff &&
+            bytes[bytes.length - 2] == 0xff &&
+            bytes.last == 0xd9
+        ? bytes
+        : null;
+  } on FormatException {
+    return null;
   }
 }
 
@@ -110,21 +175,38 @@ sealFixtureAttachment(
   Uint8List? poster,
 }) async {
   final key = await _cipher.newSecretKey();
-  final box = await _cipher.encrypt(plain, secretKey: key);
   final name = _safeName(filename);
   final type = attachmentMediaType(name);
+  final chunked = plain.isNotEmpty && type?.startsWith('video/') == true;
+  final nonce = _cipher.newNonce();
+  final sealed = BytesBuilder(copy: false);
+  if (chunked) {
+    for (var offset = 0; offset < plain.length; offset += videoChunkSize) {
+      final end = (offset + videoChunkSize).clamp(0, plain.length);
+      final box = await _cipher.encrypt(
+        Uint8List.sublistView(plain, offset, end),
+        secretKey: key,
+        nonce: _chunkNonce(nonce, offset ~/ videoChunkSize),
+      );
+      sealed
+        ..add(box.cipherText)
+        ..add(box.mac.bytes);
+    }
+  } else {
+    final box = await _cipher.encrypt(plain, secretKey: key, nonce: nonce);
+    sealed
+      ..add(box.cipherText)
+      ..add(box.mac.bytes);
+  }
   return (
-    bytes:
-        (BytesBuilder(copy: false)
-              ..add(box.cipherText)
-              ..add(box.mac.bytes))
-            .takeBytes(),
+    bytes: sealed.takeBytes(),
     metadata: {
       'name': name,
       'size': plain.length,
       'type': type,
       'key': base64Encode(await key.extractBytes()),
-      'nonce': base64Encode(box.nonce),
+      'nonce': base64Encode(nonce),
+      if (chunked) 'video_chunks': 1,
       if (type?.startsWith('video/') == true &&
           poster != null &&
           poster.length <= maxVideoPosterSize)

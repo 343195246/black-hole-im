@@ -195,6 +195,11 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-radius:
 .media-cover:has(img.media-thumbnail):not([data-video="true"]) .media-play { opacity: 0; }
 .media-cover:hover .media-play, .media-cover:focus-visible .media-play { opacity: 1; }
 .media-cover.is-playing:not(:hover, :focus-visible) .media-play { opacity: 0; }
+.media-cover:has(.media-buffer:not([hidden])) .media-play { opacity: 0; }
+.media-buffer { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; color: white; background: #0a0a0ae6; pointer-events: none; }
+.media-buffer::before { content: ''; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #ffffff50; border-top-color: white; animation: media-spin .8s linear infinite; }
+@keyframes media-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .media-buffer::before { animation: none; } }
 .media-overlay-info { bottom: 8px; left: 8px; padding: 2px 8px; font-size: 12px; }
 .attachment-card[data-kind="media"] .attachment-actions { padding: 0; }
 .attachment-card[data-kind="media"] .attachment-actions button { top: 8px; right: 8px; width: 36px; padding: 0; }
@@ -221,7 +226,7 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-radius:
 .viewer-toolbar p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-body { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px; }
 .viewer-body button { width: 38px; padding: 0; font-size: 24px; }
-#viewer-media { height: 100%; min-height: 0; display: grid; place-items: center; text-align: center; }
+#viewer-media { position: relative; height: 100%; min-height: 0; display: grid; place-items: center; text-align: center; }
 #viewer-media img, #viewer-media video { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 #viewer-media.is-zoomed { display: block; overflow: auto; }
 #viewer-media.is-zoomed img { margin: auto; }

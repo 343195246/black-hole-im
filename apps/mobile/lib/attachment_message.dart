@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 
 import 'api/fixture_attachment.dart';
+import 'api/fixture_video_source.dart';
 import 'api/im_api.dart';
 
 String formatAttachmentSize(int bytes) {
@@ -118,10 +119,13 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   Future<Uint8List>? _thumbnail;
   VideoPlayerController? _video;
   Directory? _videoDirectory;
+  FixtureVideoSource? _videoSource;
   final _coverKey = GlobalKey();
   final _videoTile = Object();
   ScrollPosition? _scrollPosition;
   Future<void>? _preparingVideo;
+  Completer<void>? _cancelVideoLoad;
+  HttpClient? _videoDownload;
   bool _visibilityScheduled = false;
   bool _viewing = false;
   bool _inlineFailed = false;
@@ -129,10 +133,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   FixtureAttachment get _item => widget.attachment;
   bool get _media => _item.isImage || _item.isVideo;
-  bool get _autoplay =>
-      _item.isVideo &&
-      _item.size <= maxAttachmentPreview &&
-      widget.inlinePlayback != null;
+  bool get _autoplay => _item.isVideo && widget.inlinePlayback != null;
 
   String get _extension => _item.name.contains('.')
       ? _item.name.split('.').last.toUpperCase()
@@ -192,11 +193,11 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   }
 
   void _scheduleVisibility() {
-    if (_visibilityScheduled || _inlineFailed) return;
+    if (_visibilityScheduled) return;
     _visibilityScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _visibilityScheduled = false;
-      if (!mounted || _inlineFailed) return;
+      if (!mounted) return;
       final box = _coverKey.currentContext?.findRenderObject();
       if (box is! RenderBox || !box.hasSize || box.size.isEmpty) return;
       final viewport = RenderAbstractViewport.maybeOf(box);
@@ -204,10 +205,12 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       final visible =
           (box.localToGlobal(Offset.zero, ancestor: viewport) & box.size)
               .intersect(viewport.paintBounds);
-      widget.inlinePlayback!.update(
-        _videoTile,
-        visible.isEmpty ? 0 : visible.height / box.size.height,
-      );
+      final height = viewport.paintBounds.height;
+      final fraction = visible.isEmpty
+          ? 0.0
+          : visible.height / box.size.height.clamp(0, height);
+      if (fraction < 0.5) _inlineFailed = false;
+      widget.inlinePlayback!.update(_videoTile, _inlineFailed ? 0 : fraction);
     });
   }
 
@@ -217,6 +220,17 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     final playback = widget.inlinePlayback!;
     final active = playback.value == _videoTile;
     final video = _video;
+    if (!active) _interruptVideoLoad();
+    if (!active && _item.chunkedVideo && _videoSource != null) {
+      final source = _videoSource;
+      setState(() {
+        _playingInline = false;
+        _video = null;
+        _videoSource = null;
+      });
+      unawaited(_disposeVideo(video, null, source));
+      return;
+    }
     if (video != null) {
       if (_playingInline != active) {
         _playingInline = active;
@@ -227,9 +241,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         try {
           await _prepareVideo();
         } on Exception {
-          if (!mounted) return;
-          _inlineFailed = true;
-          playback.update(_videoTile, 0);
+          if (mounted && playback.value == _videoTile && !_viewing) {
+            setState(() => _inlineFailed = true);
+            playback.update(_videoTile, 0);
+          }
         }
       });
     }
@@ -256,13 +271,21 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  void _interruptVideoLoad() {
+    final pending = _cancelVideoLoad;
+    if (pending != null && !pending.isCompleted) pending.complete();
+    _videoDownload?.close(force: true);
+  }
+
   Future<void> _disposeVideo(
     VideoPlayerController? video,
-    Directory? directory,
-  ) async {
+    Directory? directory, [
+    FixtureVideoSource? source,
+  ]) async {
     try {
       await video?.dispose();
     } finally {
+      await source?.close();
       if (directory != null) {
         try {
           for (final file in await directory.list().toList()) {
@@ -279,20 +302,30 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   void dispose() {
     _scrollPosition?.removeListener(_scheduleVisibility);
+    _interruptVideoLoad();
     if (_autoplay) {
       final playback = widget.inlinePlayback!;
       playback.removeListener(_syncInlineVideo);
       // Removing a visible child during sliver layout can select a new player.
       scheduleMicrotask(() => playback.update(_videoTile, 0));
     }
-    unawaited(_disposeVideo(_video, _videoDirectory));
+    unawaited(_disposeVideo(_video, _videoDirectory, _videoSource));
     super.dispose();
   }
 
   Future<void> _prepareVideo({bool userInitiated = false}) {
     if (_video != null) return Future.value();
-    return _preparingVideo ??= _loadVideo(userInitiated)
-        .whenComplete(() => _preparingVideo = null);
+    if (_preparingVideo case final pending?) return pending;
+    final cancel = Completer<void>();
+    _cancelVideoLoad = cancel;
+    final pending = _loadVideo(userInitiated, cancel).whenComplete(() {
+      _cancelVideoLoad = null;
+      if (mounted) setState(() => _preparingVideo = null);
+    });
+    setState(() {
+      _preparingVideo = pending;
+    });
+    return pending;
   }
 
   void _reportProgress(int loaded, int total) {
@@ -300,15 +333,31 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     if (mounted && _percent != percent) setState(() => _percent = percent);
   }
 
-  Future<void> _loadVideo(bool userInitiated) async {
-    final bytes = await widget.api.downloadFixtureAttachment(
-      widget.session,
-      _item,
-      onProgress: userInitiated ? _reportProgress : null,
-    );
-    if (!mounted || (!_viewing && widget.inlinePlayback?.value != _videoTile)) {
+  Future<void> _loadVideo(bool userInitiated, Completer<void> cancel) async {
+    if (_item.chunkedVideo) {
+      await _loadStreamedVideo(cancel);
       return;
     }
+    final client = HttpClient();
+    _videoDownload = client;
+    Uint8List? bytes;
+    try {
+      bytes = await Future.any<Uint8List?>([
+        widget.api.downloadFixtureAttachment(
+          widget.session,
+          _item,
+          onProgress: userInitiated ? _reportProgress : null,
+          transport: client,
+        ),
+        cancel.future.then((_) => null),
+      ]);
+    } on Exception {
+      if (!cancel.isCompleted) rethrow;
+    } finally {
+      client.close(force: true);
+      _videoDownload = null;
+    }
+    if (bytes == null || cancel.isCompleted || !_shouldLoadVideo) return;
     final directory = await Directory.systemTemp.createTemp(
       'black-hole-video-',
     );
@@ -326,7 +375,9 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       );
       await file.writeAsBytes(bytes);
       controller = VideoPlayerController.file(file);
-      await controller.initialize().timeout(const Duration(seconds: 15));
+      await Future.any([controller.initialize(), cancel.future])
+          .timeout(const Duration(seconds: 15));
+      if (cancel.isCompleted) return;
       await controller.setVolume(0);
       if (!mounted ||
           (!_viewing && widget.inlinePlayback?.value != _videoTile)) {
@@ -338,8 +389,52 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       });
       adopted = true;
       if (_autoplay) _syncInlineVideo();
+    } on Exception {
+      if (!cancel.isCompleted) rethrow;
     } finally {
       if (!adopted) await _disposeVideo(controller, directory);
+    }
+  }
+
+  bool get _shouldLoadVideo =>
+      mounted && (_viewing || widget.inlinePlayback?.value == _videoTile);
+
+  Future<void> _loadStreamedVideo(Completer<void> cancel) async {
+    final source = await widget.api.openFixtureVideo(widget.session, _item);
+    VideoPlayerController? controller;
+    var adopted = false;
+    try {
+      if (cancel.isCompleted || !_shouldLoadVideo) return;
+      _videoSource = source;
+      controller = VideoPlayerController.networkUrl(source.url);
+      await Future.any([controller.initialize(), cancel.future])
+          .timeout(const Duration(seconds: 45));
+      if (cancel.isCompleted) return;
+      await controller.setVolume(0);
+      if (!_shouldLoadVideo || _videoSource != source) return;
+      final player = controller;
+      player.addListener(() {
+        if (mounted && _video == player && !_viewing && player.value.hasError) {
+          setState(() {
+            _inlineFailed = true;
+            _playingInline = false;
+            _video = null;
+            _videoSource = null;
+          });
+          widget.inlinePlayback?.update(_videoTile, 0);
+          unawaited(_disposeVideo(player, null, source));
+        }
+      });
+      setState(() => _video = player);
+      adopted = true;
+      if (_autoplay) _syncInlineVideo();
+    } on Exception {
+      if (!cancel.isCompleted && _videoSource == source) rethrow;
+    } finally {
+      if (!adopted) {
+        if (_videoSource == source) _videoSource = null;
+        await _disposeVideo(controller, null, source);
+      }
     }
   }
 
@@ -384,8 +479,11 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   Future<void> _openMedia() async {
     if (_viewing || _busy) return;
     final playback = widget.inlinePlayback;
-    if (playback != null && !playback.openViewer(_videoTile)) return;
     setState(() => _viewing = true);
+    if (playback != null && !playback.openViewer(_videoTile)) {
+      setState(() => _viewing = false);
+      return;
+    }
     _playingInline = false;
     try {
       if (_image == null && _video == null) await _load(save: false);
@@ -435,7 +533,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     if (_autoplay) _scheduleVisibility();
     final colors = Theme.of(context).colorScheme;
     final label = _item.isVideo ? '播放视频' : '查看图片';
-    final image = _image;
+    final image = _image ?? _item.poster;
     final video = _viewing ? null : _video;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -465,7 +563,9 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                       child: VideoPlayer(video),
                     ),
                   ),
-                if (image == null && video == null)
+                if (video == null &&
+                    _preparingVideo == null &&
+                    (image == null || _item.isVideo))
                   Center(
                     child: CircleAvatar(
                       radius: 24,
@@ -486,6 +586,17 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                     ),
                   ),
                 ),
+                if (_item.isVideo && video == null && _preparingVideo != null)
+                  const _VideoBuffer(),
+                if (video != null)
+                  ValueListenableBuilder<VideoPlayerValue>(
+                    valueListenable: video,
+                    builder: (context, value, child) =>
+                        value.isBuffering && _playingInline
+                        ? child!
+                        : const SizedBox.shrink(),
+                    child: const _VideoBuffer(),
+                  ),
                 Positioned(
                   left: 8,
                   bottom: 8,
@@ -578,6 +689,28 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
             ),
     );
   }
+}
+
+class _VideoBuffer extends StatelessWidget {
+  const _VideoBuffer();
+
+  @override
+  Widget build(BuildContext context) => const IgnorePointer(
+    child: Center(
+      child: CircleAvatar(
+        radius: 22,
+        backgroundColor: Colors.black87,
+        child: SizedBox.square(
+          dimension: 22,
+          child: CircularProgressIndicator(
+            color: Colors.white,
+            strokeWidth: 2,
+            semanticsLabel: '正在缓冲视频',
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 class _MediaViewer extends StatefulWidget {
@@ -727,7 +860,13 @@ class _MediaViewerState extends State<_MediaViewer> {
                 child: Center(
                   child: AspectRatio(
                     aspectRatio: value.aspectRatio,
-                    child: child,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        child!,
+                        if (value.isBuffering) const _VideoBuffer(),
+                      ],
+                    ),
                   ),
                 ),
               ),

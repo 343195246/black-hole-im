@@ -540,13 +540,23 @@ class MediaController {
   }
 
   @Get('blob/download/:token')
-  async read(@Param('token') token: string, @Res() res: Response) {
-    const { stream, size } = await this.media.read(token);
+  async read(@Param('token') token: string, @Req() req: Request, @Res() res: Response) {
+    const { stream, size, length, range } = await this.media.read(token, req.get('Range'));
+    res.set('Accept-Ranges', 'bytes');
+    if (!stream) {
+      res.set('Content-Range', `bytes */${size}`).status(416).end();
+      return;
+    }
+    if (range) res.set('Content-Range', `bytes ${range.start}-${range.end}/${size}`).status(206);
     res.set({
-      'Content-Type': 'application/octet-stream', 'Content-Length': size,
+      'Content-Type': 'application/octet-stream', 'Content-Length': length!, 'Cache-Control': 'no-store',
       'Content-Disposition': 'attachment', 'X-Content-Type-Options': 'nosniff',
     });
-    await pipeline(stream, res);
+    try {
+      await pipeline(stream, res);
+    } catch (error) {
+      if (!res.destroyed) throw error;
+    }
   }
 }
 

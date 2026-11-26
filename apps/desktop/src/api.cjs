@@ -1,6 +1,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFile, stat, writeFile } = require('node:fs/promises');
-const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline } = require('./attachments.cjs');
+const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
+  videoChunkSize, tagSize, ciphertextSize, unpackChunk } = require('./attachments.cjs');
 
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const ids = /^[A-Za-z0-9_-]{1,128}$/;
@@ -57,7 +58,7 @@ function transferProgress(callback, type, size) {
   let last;
   const kind = type?.startsWith('video/') ? 'video' : type?.startsWith('image/') ? 'image' : 'file';
   return (loaded, phase = 'transfer') => {
-    const percent = phase === 'transfer' ? Math.min(100, Math.floor(loaded * 100 / (size + 16))) : null;
+    const percent = phase === 'transfer' ? Math.min(100, Math.floor(loaded * 100 / size)) : null;
     if (phase === 'transfer' && percent === last) return;
     last = percent;
     callback?.({ kind, percent, phase });
@@ -86,6 +87,7 @@ class DesktopApi {
   #pending = new Map();
   #local = new Map();
   #attachments = new Map();
+  #videoChunks = new Map();
 
   constructor({ url, fixtures, deviceStore, localState, trace }) {
     this.#origin = endpoint(url, fixtures);
@@ -308,6 +310,7 @@ class DesktopApi {
       this.#pending.clear();
       this.#local.clear();
       this.#attachments.clear();
+      this.#videoChunks.clear();
     }
   }
 
@@ -516,6 +519,7 @@ class DesktopApi {
         id: attachment.id, name: attachment.name, size: attachment.size,
         type: attachment.type, preview: canPreview(attachment.type, attachment.size),
         inline: canLoadInline(attachment.type, attachment.size),
+        streaming: attachment.video_chunks === 1,
         ...(attachment.poster ? { poster: attachment.poster } : {}),
       } };
     }
@@ -559,11 +563,11 @@ class DesktopApi {
       }
       const { size } = await stat(filename);
       if (size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
-      const progress = transferProgress(onProgress, mediaType(filename), size);
-      progress(0, 'prepare');
+      transferProgress(onProgress, mediaType(filename), 1)(0, 'prepare');
       const source = await readFile(filename);
       if (source.length > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
       const { bytes, metadata } = pack(source, filename, poster);
+      const progress = transferProgress(onProgress, metadata.type, bytes.length);
       const upload = await this.#request('/v1/media/uploads', { method: 'POST', auth: true, body: {
         conversation_id: conversation, ciphertext_size: bytes.length,
         ciphertext_sha256: createHash('sha256').update(bytes).digest('hex'),
@@ -591,12 +595,83 @@ class DesktopApi {
     return this.#attachments.get(id(attachmentId))?.name ?? 'attachment';
   }
 
+  streamableVideo(attachmentId) {
+    const entry = this.#attachments.get(id(attachmentId));
+    if (!this.#fixtures || !this.#session || entry?.video_chunks !== 1) throw new DesktopError('RESOURCE_NOT_FOUND');
+    return { type: entry.type, size: entry.size };
+  }
+
+  async *videoBytes(attachmentId, start, end, signal) {
+    this.streamableVideo(attachmentId);
+    const entry = this.#attachments.get(attachmentId);
+    const session = this.#sessionGeneration;
+    let index = Math.floor(start / videoChunkSize);
+    const last = Math.floor(end / videoChunkSize);
+    const stride = videoChunkSize + tagSize;
+    const location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+    const part = (chunk, index) => chunk.subarray(Math.max(0, start - index * videoChunkSize),
+      Math.min(chunk.length, end - index * videoChunkSize + 1));
+    for (; index <= last; index++) {
+      signal.throwIfAborted();
+      if (session !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+      const key = `${entry.id}:${index}`;
+      const cached = this.#videoChunks.get(key);
+      if (!cached) break;
+      this.#videoChunks.delete(key);
+      this.#videoChunks.set(key, cached);
+      yield part(cached, index);
+    }
+    if (index > last) return;
+    const from = index * stride;
+    const to = Math.min(entry.size, (last + 1) * videoChunkSize) + (last + 1) * tagSize - 1;
+    const response = await fetch(this.#blobUrl(location.download_url, 'download'), {
+      headers: { Range: `bytes=${from}-${to}` }, redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+    });
+    const total = ciphertextSize(entry);
+    const range = response.headers.get('content-range');
+    const length = response.headers.get('content-length');
+    const full = response.status === 200 && !range && length === String(total);
+    if (!full && !(response.status === 206 && range === `bytes ${from}-${to}/${total}` && length === String(to - from + 1))) {
+      await response.body?.cancel();
+      throw new DesktopError('ATTACHMENT_NOT_READY');
+    }
+    let skip = full ? from : 0;
+    let frame;
+    let filled = 0;
+    for await (const data of response.body) {
+      let offset = Math.min(skip, data.length);
+      skip -= offset;
+      while (offset < data.length) {
+        signal.throwIfAborted();
+        if (session !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+        const plainStart = index * videoChunkSize;
+        frame ??= Buffer.allocUnsafe(Math.min(videoChunkSize, entry.size - plainStart) + tagSize);
+        const count = Math.min(frame.length - filled, data.length - offset);
+        frame.set(data.subarray(offset, offset + count), filled);
+        filled += count;
+        offset += count;
+        if (filled !== frame.length) continue;
+        const verified = unpackChunk(frame, entry, index);
+        this.#videoChunks.set(`${entry.id}:${index}`, verified);
+        if (this.#videoChunks.size > 32) this.#videoChunks.delete(this.#videoChunks.keys().next().value);
+        yield part(verified, index);
+        index++;
+        if (index > last) return;
+        frame = undefined;
+        filled = 0;
+      }
+    }
+    throw new DesktopError('ATTACHMENT_NOT_READY');
+  }
+
   async #attachmentBytes(attachmentId, preview, onProgress, inline = false, signal) {
     await this.#fixtureEndpoint();
     const entry = this.#attachments.get(id(attachmentId));
     if (!entry || (inline && !canLoadInline(entry.type, entry.size)) ||
         (preview && !canPreview(entry.type, entry.size))) throw new DesktopError('RESOURCE_NOT_FOUND');
-    const progress = transferProgress(onProgress, entry.type, entry.size);
+    const expected = ciphertextSize(entry);
+    const progress = transferProgress(onProgress, entry.type, expected);
     progress(0, 'prepare');
     const location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
     const timeout = AbortSignal.timeout(120000);
@@ -605,12 +680,12 @@ class DesktopApi {
     }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
     if (!response.ok) throw new DesktopError('RESOURCE_NOT_FOUND', response.status);
     try {
-      if (response.headers.get('content-length') !== String(entry.size + 16)) throw new Error('Invalid length');
+      if (response.headers.get('content-length') !== String(expected)) throw new Error('Invalid length');
       const chunks = [];
       let length = 0;
       for await (const chunk of response.body) {
         length += chunk.byteLength;
-        if (length > entry.size + 16) throw new Error('Invalid length');
+        if (length > expected) throw new Error('Invalid length');
         chunks.push(chunk);
         progress(length);
       }

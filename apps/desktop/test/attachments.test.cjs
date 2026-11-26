@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { marker, pack, unpack, parseAttachment, canPreview, canLoadInline } = require('../src/attachments.cjs');
+const { marker, pack, unpack, parseAttachment, canPreview, canLoadInline, videoChunkSize, tagSize, unpackChunk } = require('../src/attachments.cjs');
 
 test('attachment metadata is bound to a message and object bytes authenticate', () => {
   const plain = Buffer.from('fixture');
@@ -40,6 +40,18 @@ test('the optional first frame is bounded and only accepted for a video descript
   assert.equal(parse(descriptor).poster, frame);
   assert.equal(parse({ ...descriptor, poster: '<svg/>' }).poster, undefined);
   assert.equal(parse({ ...descriptor, poster: frame.repeat(401) }).poster, undefined);
-  assert.equal(parse({ ...descriptor, name: 'clip.txt' }).poster, undefined);
+  assert.equal(parse({ ...descriptor, name: 'clip.txt' }), null);
   assert.equal(parse(pack(Buffer.from('old video'), 'old.mp4').metadata).poster, undefined);
+});
+
+test('video chunks authenticate independently and cannot be reordered', () => {
+  const plain = Buffer.concat([Buffer.alloc(videoChunkSize, 1), Buffer.alloc(videoChunkSize, 2), Buffer.from('end')]);
+  const { bytes, metadata } = pack(plain, 'clip.mp4');
+  const stride = videoChunkSize + tagSize;
+  assert.equal(metadata.video_chunks, 1);
+  assert.deepEqual(unpackChunk(bytes.subarray(stride, stride * 2), metadata, 1), plain.subarray(videoChunkSize, 2 * videoChunkSize));
+  assert.throws(() => unpackChunk(bytes.subarray(0, stride), metadata, 1));
+  assert.deepEqual(unpack(bytes, metadata), plain);
+  bytes[stride] ^= 1;
+  assert.throws(() => unpack(bytes, metadata));
 });

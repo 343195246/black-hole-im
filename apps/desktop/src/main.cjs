@@ -1,11 +1,12 @@
 const { app, BrowserWindow, dialog, ipcMain, net, Notification, protocol, safeStorage, session } = require('electron');
 const { randomUUID } = require('node:crypto');
+const { Readable } = require('node:stream');
 const { mkdir, readdir, readFile, rename, stat, unlink, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
 const { Realtime } = require('./realtime.cjs');
-const { maxAttachmentSize, mediaType } = require('./attachments.cjs');
+const { maxAttachmentSize, mediaType, requestedVideoRange } = require('./attachments.cjs');
 const { desktopConfig } = require('./runtime-config.cjs');
 
 const page = 'blackhole://desktop/index.html';
@@ -17,6 +18,12 @@ protocol.registerSchemesAsPrivileged([
 let window;
 let pickedAttachment;
 let inlineTransfer;
+const activeVideos = new Map();
+
+function closeVideo(path) {
+  activeVideos.get(path)?.controller.abort();
+  activeVideos.delete(path);
+}
 
 function localDevices() {
   const directory = join(app.getPath('userData'), 'fixture-devices');
@@ -103,9 +110,25 @@ function loadResources() {
   ]);
   protocol.handle('blackhole', request => {
     const url = new URL(request.url);
-    if (request.method !== 'GET' || url.host !== 'desktop' || url.search || url.hash) {
+    if (url.host !== 'desktop' || url.search || url.hash) {
       return new Response(null, { status: 404 });
     }
+    const video = activeVideos.get(url.pathname);
+    if (video && ['GET', 'HEAD'].includes(request.method)) {
+      const range = request.headers.get('range');
+      const bounds = requestedVideoRange(range, video.size);
+      const headers = { 'Content-Type': video.type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
+      if (!bounds) return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${video.size}` } });
+      const { start, end } = bounds;
+      headers['Content-Length'] = String(end - start + 1);
+      if (range) headers['Content-Range'] = `bytes ${start}-${end}/${video.size}`;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([request.signal, controller.signal, video.controller.signal]);
+      const body = request.method === 'HEAD' ? null : Readable.from(video.bytes(start, end, signal), { highWaterMark: 1 });
+      body?.once('close', () => controller.abort());
+      return new Response(body ? Readable.toWeb(body) : null, { status: range ? 206 : 200, headers });
+    }
+    if (request.method !== 'GET') return new Response(null, { status: 404 });
     if (pickedAttachment?.videoPath === url.pathname) {
       const range = request.headers.get('range');
       return net.fetch(pathToFileURL(pickedAttachment.filename).href,
@@ -141,6 +164,7 @@ function createWindow() {
   window.on('closed', () => {
     pickedAttachment = window = undefined;
     inlineTransfer?.controller.abort();
+    for (const path of activeVideos.keys()) closeVideo(path);
   });
   void window.loadURL(page);
 }
@@ -197,7 +221,7 @@ app.whenReady().then(async () => {
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
-    'loadInlineVideo', 'cancelInlineVideo', 'saveAttachment',
+    'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
     'startRealtime',
     'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember',
@@ -272,6 +296,18 @@ app.whenReady().then(async () => {
         if (inlineTransfer?.requestId === args) inlineTransfer.controller.abort();
         return { ok: true };
       }
+      if (command === 'openVideo') {
+        const entry = api.streamableVideo(args);
+        while (activeVideos.size >= 2) closeVideo(activeVideos.keys().next().value);
+        const path = '/stream-video/' + randomUUID();
+        activeVideos.set(path, { ...entry, controller: new AbortController(),
+          bytes: (start, end, signal) => api.videoBytes(args, start, end, signal) });
+        return { ok: true, data: 'blackhole://desktop' + path };
+      }
+      if (command === 'closeVideo') {
+        if (typeof args === 'string' && args.startsWith('blackhole://desktop/stream-video/')) closeVideo(new URL(args).pathname);
+        return { ok: true };
+      }
       if (command === 'saveAttachment') {
         const picked = await dialog.showSaveDialog(window, { defaultPath: api.attachmentName(args) });
         if (picked.canceled) return { ok: true, data: false };
@@ -283,6 +319,7 @@ app.whenReady().then(async () => {
         notificationSettings.clear();
         pickedAttachment = undefined;
         inlineTransfer?.controller.abort();
+        for (const path of activeVideos.keys()) closeVideo(path);
       }
       if (command === 'startRealtime') {
         api.realtimeCredentials();

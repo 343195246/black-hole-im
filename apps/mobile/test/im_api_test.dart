@@ -1,10 +1,122 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:black_hole_im/api/fixture_attachment.dart';
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final rangeSupported in [true, false])
+    test(
+      'native video yields and caches verified bytes with Range support=$rangeSupported',
+      () async {
+        final plain = Uint8List(videoChunkSize + 8);
+        plain.fillRange(0, videoChunkSize, 17);
+        plain.fillRange(videoChunkSize, plain.length, 23);
+        final sealed = await sealFixtureAttachment(plain, 'clip.mp4');
+        final item = FixtureAttachment.fromPayload(
+          attachmentMarker +
+              jsonEncode({...sealed.metadata, 'id': 'test-video'}),
+          ['test-video'],
+        )!;
+        expect(item.chunkedVideo, isTrue);
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final origin = 'http://127.0.0.1:${upstream.port}';
+        final sendTail = Completer<void>();
+        String? requestedRange;
+        var transfers = 0;
+        upstream.listen((request) async {
+          final response = request.response;
+          if (request.uri.path == '/v1/media/blob/download/test') {
+            transfers++;
+            requestedRange = request.headers.value(HttpHeaders.rangeHeader);
+            response.contentLength = sealed.bytes.length;
+            if (rangeSupported) {
+              response.statusCode = 206;
+              response.headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes 0-${sealed.bytes.length - 1}/${sealed.bytes.length}',
+              );
+            }
+            response.bufferOutput = false;
+            response.add(
+              Uint8List.sublistView(
+                sealed.bytes,
+                0,
+                videoChunkSize + attachmentTagSize,
+              ),
+            );
+            await response.flush();
+            await sendTail.future;
+            response.add(
+              Uint8List.sublistView(
+                sealed.bytes,
+                videoChunkSize + attachmentTagSize,
+              ),
+            );
+          } else {
+            response.headers.contentType = ContentType.json;
+            response.write(
+              jsonEncode({
+                'data': request.uri.path == '/healthz'
+                    ? {'fixture_mode': true}
+                    : {'download_url': '$origin/v1/media/blob/download/test'},
+              }),
+            );
+          }
+          await response.close();
+        });
+        final api = ImApi(baseUri: Uri.parse(origin), allowFixture: true);
+        final native = HttpClient();
+        final source = await api.openFixtureVideo(
+          const Session('test-token', 'device-1', DeviceStatus.active),
+          item,
+        );
+        try {
+          final request = await native.getUrl(source.url);
+          request.headers.set(
+            HttpHeaders.rangeHeader,
+            'bytes=${videoChunkSize - 5}-${videoChunkSize + 4}',
+          );
+          final response = await request.close().timeout(
+            const Duration(seconds: 5),
+          );
+          expect(response.statusCode, 206);
+          expect(response.contentLength, 10);
+          final chunks = StreamIterator(response);
+          expect(
+            await chunks.moveNext().timeout(const Duration(seconds: 5)),
+            isTrue,
+          );
+          expect(chunks.current, List.filled(5, 17));
+          expect(requestedRange, 'bytes=0-${sealed.bytes.length - 1}');
+          sendTail.complete();
+          expect(
+            await chunks.moveNext().timeout(const Duration(seconds: 5)),
+            isTrue,
+          );
+          expect(chunks.current, List.filled(5, 23));
+          expect(await chunks.moveNext(), isFalse);
+          final replay = await native.getUrl(source.url);
+          replay.headers.set(
+            HttpHeaders.rangeHeader,
+            'bytes=$videoChunkSize-${videoChunkSize + 1}',
+          );
+          final cached = await replay.close();
+          expect(await cached.expand((bytes) => bytes).toList(), [23, 23]);
+          expect(transfers, 1);
+        } finally {
+          if (!sendTail.isCompleted) sendTail.complete();
+          native.close(force: true);
+          await source.close();
+          api.close();
+          await upstream.close(force: true);
+        }
+      },
+    );
+
   test('a restarted client retries the exact persisted fixture request', () async {
     final directory = await Directory.systemTemp.createTemp('blackhole-outbox-test-');
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

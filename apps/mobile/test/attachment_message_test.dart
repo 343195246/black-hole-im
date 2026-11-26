@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:black_hole_im/api/fixture_attachment.dart';
@@ -20,6 +21,7 @@ class _PreviewApi extends ImApi {
     Session session,
     FixtureAttachment attachment, {
     AttachmentProgress? onProgress,
+    HttpClient? transport,
   }) {
     downloads.add(attachment.id);
     onProgress?.call(25, 100);
@@ -127,7 +129,7 @@ void main() {
   );
 
   testWidgets(
-    'only an eligible video crossing the viewport threshold starts loading',
+    'unsaved large videos start loading as soon as they enter the viewport',
     (tester) async {
       final api = _PreviewApi();
       final playback = InlineVideoPlayback();
@@ -170,17 +172,25 @@ void main() {
       await tester.pump();
       expect(api.downloads, ['small']);
       expect(playback.value, isNotNull);
+      await tester.pump();
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is CircularProgressIndicator &&
+              widget.semanticsLabel == '正在缓冲视频',
+        ),
+        findsOneWidget,
+      );
       playback.setForeground(false);
       expect(playback.value, isNull);
-      playback.setForeground(true);
-      expect(playback.value, isNotNull);
       scroll.jumpTo(720);
       await tester.pump();
-      expect(playback.value, isNull);
-      expect(api.downloads, ['small']);
-      api.complete.complete(Uint8List(0));
+      playback.setForeground(true);
       await tester.pump();
+      expect(playback.value, isNotNull);
+      expect(api.downloads, ['small', 'large']);
       await tester.pumpWidget(const SizedBox.shrink());
+      api.complete.complete(Uint8List(0));
     },
   );
 

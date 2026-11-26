@@ -2321,6 +2321,7 @@
       "get": {
         "operationId": "getAttachmentDownload",
         "summary": "签发授权附件下载地址",
+        "description": "下载地址返回附件密文，支持 HTTP 单字节区间 Range（206 与 Content-Range。不可满足的范围返回 416）。每次读取均校验下载凭证和附件权限。",
         "tags": ["附件"],
         "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
         "responses": {

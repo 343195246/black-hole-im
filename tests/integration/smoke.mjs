@@ -504,6 +504,7 @@ const desktopFor = async user => {
 };
 const directory = await mkdtemp(join(tmpdir(), 'black-hole-attachment-smoke-'));
 const imagePath = join(directory, 'source.png');
+const videoPath = join(directory, 'clip.mp4');
 const savedPath = join(directory, 'saved.png');
 const limitPath = join(directory, 'limit.bin');
 const limitDownloadPath = join(directory, 'received.bin');
@@ -526,6 +527,25 @@ try {
   assert.deepEqual(preview.bytes, png);
   await desktopReceiver.saveAttachment(image.id, savedPath);
   assert.deepEqual(await readFile(savedPath), png);
+  const videoBytes = randomBytes(2 * 512 * 1024 + 39);
+  await writeFile(videoPath, videoBytes);
+  const videoAck = await desktopSender.sendAttachment(opened.conversation_id, videoPath);
+  const videoHistory = await desktopReceiver.history({ conversationId: opened.conversation_id });
+  const video = videoHistory.items.find(row => row.message_id === videoAck.message_id).fixture_attachment;
+  assert.equal(video.streaming, true);
+  const start = 512 * 1024 - 11;
+  const end = 512 * 1024 + 13;
+  const streamed = [];
+  for await (const chunk of desktopReceiver.videoBytes(video.id, start, end, AbortSignal.timeout(5000))) streamed.push(chunk);
+  assert.equal(streamed.length, 2);
+  assert.deepEqual(Buffer.concat(streamed), videoBytes.subarray(start, end + 1));
+  const { download_url: mediaUrl } = await request('/v1/media/attachments/' + video.id + '/download', { token: recipient.token });
+  const tail = await fetch(mediaUrl, { headers: { Range: 'bytes=-8' } });
+  assert.equal(tail.status, 206);
+  assert.equal((await tail.arrayBuffer()).byteLength, 8);
+  const invalidRange = await fetch(mediaUrl, { headers: { Range: 'bytes=999999999-' } });
+  assert.equal(invalidRange.status, 416);
+  assert.equal(invalidRange.headers.get('content-range'), `bytes */${videoBytes.length + 3 * 16}`);
   const senderAfterRestart = await desktopFor(sender);
   const own = await senderAfterRestart.history({ conversationId: opened.conversation_id });
   assert.equal(own.items.find(row => row.message_id === imageAck.message_id).fixture_attachment?.name, 'source.png');
@@ -547,7 +567,7 @@ try {
     console.log('Passed: 100 MB attachment round trip and 100 MB + 1 byte rejection.');
   }
 } finally {
-  for (const filename of [imagePath, savedPath, limitPath, limitDownloadPath]) {
+  for (const filename of [imagePath, videoPath, savedPath, limitPath, limitDownloadPath]) {
     await unlink(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
   await rmdir(directory);

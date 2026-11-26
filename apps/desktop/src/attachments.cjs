@@ -6,6 +6,8 @@ const maxAttachmentSize = 100_000_000;
 const previewLimit = 8_000_000;
 const thumbnailLimit = 512_000;
 const posterLimit = 1800;
+const videoChunkSize = 512 * 1024;
+const tagSize = 16;
 const mediaTypes = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
@@ -39,24 +41,70 @@ function videoPoster(value, type) {
 function pack(bytes, filename, firstFrame) {
   const key = randomBytes(32);
   const nonce = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
   const name = safeName(filename);
   const type = mediaType(name);
   const poster = videoPoster(firstFrame, type);
+  const chunked = bytes.length > 0 && type?.startsWith('video/');
+  const chunks = [];
+  if (chunked) {
+    for (let offset = 0; offset < bytes.length; offset += videoChunkSize) {
+      const cipher = createCipheriv('aes-256-gcm', key, chunkNonce(nonce, offset / videoChunkSize));
+      chunks.push(cipher.update(bytes.subarray(offset, offset + videoChunkSize)), cipher.final(), cipher.getAuthTag());
+    }
+  } else {
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    chunks.push(cipher.update(bytes), cipher.final(), cipher.getAuthTag());
+  }
   return {
-    bytes: Buffer.concat([cipher.update(bytes), cipher.final(), cipher.getAuthTag()]),
+    bytes: Buffer.concat(chunks),
     metadata: {
       name, size: bytes.length, type, key: key.toString('base64'), nonce: nonce.toString('base64'),
+      ...(chunked ? { video_chunks: 1 } : {}),
       ...(poster ? { poster } : {}),
     },
   };
 }
 
+function chunkNonce(base, index) {
+  const nonce = Buffer.from(base);
+  nonce.writeUInt32BE(index, 8);
+  return nonce;
+}
+
+function ciphertextSize(entry) {
+  const tags = entry.video_chunks === 1 ? Math.ceil(entry.size / videoChunkSize) : 1;
+  return entry.size + tags * tagSize;
+}
+
+function unpackChunk(bytes, entry, index) {
+  const nonce = Buffer.from(entry.nonce, 'base64');
+  const cipher = createDecipheriv('aes-256-gcm', Buffer.from(entry.key, 'base64'),
+    index === undefined ? nonce : chunkNonce(nonce, index));
+  cipher.setAuthTag(bytes.subarray(-tagSize));
+  return Buffer.concat([cipher.update(bytes.subarray(0, -tagSize)), cipher.final()]);
+}
+
 function unpack(bytes, entry) {
-  if (bytes.length !== entry.size + 16) throw new Error('Invalid attachment size');
-  const cipher = createDecipheriv('aes-256-gcm', Buffer.from(entry.key, 'base64'), Buffer.from(entry.nonce, 'base64'));
-  cipher.setAuthTag(bytes.subarray(-16));
-  return Buffer.concat([cipher.update(bytes.subarray(0, -16)), cipher.final()]);
+  if (bytes.length !== ciphertextSize(entry)) throw new Error('Invalid attachment size');
+  if (entry.video_chunks !== 1) return unpackChunk(bytes, entry);
+  const verified = [];
+  const stride = videoChunkSize + tagSize;
+  for (let offset = 0; offset < bytes.length; offset += stride) {
+    verified.push(unpackChunk(bytes.subarray(offset, offset + stride), entry, offset / stride));
+  }
+  return Buffer.concat(verified, entry.size);
+}
+
+function requestedVideoRange(header, size) {
+  if (!header) return { start: 0, end: size - 1 };
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match || (!match[1] && !match[2])) return;
+  const from = Number(match[1]);
+  const to = Number(match[2]);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return;
+  const start = match[1] ? from : Math.max(0, size - to);
+  const end = match[1] && match[2] ? Math.min(to, size - 1) : size - 1;
+  if (start <= end) return { start, end };
 }
 
 function parseAttachment(text, ids) {
@@ -69,10 +117,12 @@ function parseAttachment(text, ids) {
       || Buffer.from(entry.nonce, 'base64').length !== 12) return null;
     const name = safeName(entry.name);
     const type = mediaType(name);
+    if (entry.video_chunks !== undefined && (entry.video_chunks !== 1 || !type?.startsWith('video/') || !entry.size)) return null;
     return { ...entry, name, type, poster: videoPoster(entry.poster, type) };
   } catch {
     return null;
   }
 }
 
-module.exports = { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline };
+module.exports = { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
+  videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange };

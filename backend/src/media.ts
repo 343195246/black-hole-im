@@ -261,24 +261,38 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
     return { download_url: url, expires_at };
   }
 
-  async read(token: string) {
+  async read(token: string, requestedRange?: string) {
     const { id, principal } = await this.principal('download', token);
-    const { ciphertext_size: size, object_key, object_version_id, storage_revision } = await this.authorizedObject(principal, id);
+    const { ciphertext_size, object_key, object_version_id, storage_revision } = await this.authorizedObject(principal, id);
+    const size = Number(ciphertext_size);
+    let range;
+    if (requestedRange !== undefined) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(requestedRange);
+      const first = Number(match?.[1]);
+      const last = Number(match?.[2]);
+      const start = match?.[1] ? first : Math.max(0, size - last);
+      const end = match?.[1] && match[2] ? Math.min(last, size - 1) : size - 1;
+      if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
+          !Number.isSafeInteger(start) || start >= size || end < start || (!match[1] && last === 0)) return { size };
+      range = { start, end };
+    }
+    const length = range ? range.end - range.start + 1 : size;
     if (storage_revision !== null) {
       const store = await this.store(storage_revision);
-      const { body, length } = await store.read(object_key, object_version_id);
-      if (length !== Number(size)) {
-        body.destroy();
+      const contentRange = range ? `bytes ${range.start}-${range.end}/${size}` : undefined;
+      const object = await store.read(object_key, object_version_id, contentRange);
+      if (object.length !== length) {
+        object.body.destroy();
         throw missing();
       }
-      return { stream: body, size };
+      return { stream: object.body, size, length, range };
     }
     const filename = this.filename(id);
     await stat(filename).catch(error => {
       if (sqlState(error) !== 'ENOENT') throw error;
       throw missing();
     });
-    return { stream: createReadStream(filename), size };
+    return { stream: createReadStream(filename, range), size, length, range };
   }
 }
 

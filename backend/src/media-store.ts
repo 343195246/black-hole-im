@@ -40,13 +40,15 @@ export class MediaStore {
     }
   }
 
-  async read(key: string, version: string) {
+  async read(key: string, version: string, contentRange?: string) {
     try {
       const result = await this.client.send(new GetObjectCommand({
         Bucket: this.bucket, Key: key, VersionId: version,
+        ...(contentRange ? { Range: 'bytes=' + contentRange.slice(6).split('/')[0] } : {}),
       }), { abortSignal: AbortSignal.timeout(90_000) });
       const body = result.Body;
-      if (!(body instanceof Readable) || result.VersionId !== version) {
+      if (!(body instanceof Readable) || result.VersionId !== version ||
+          (contentRange && result.ContentRange !== contentRange)) {
         if (body instanceof Readable) body.destroy();
         throw unavailable();
       }

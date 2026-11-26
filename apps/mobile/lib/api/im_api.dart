@@ -9,6 +9,7 @@ import 'package:cryptography/cryptography.dart'
     show SecretBoxAuthenticationError;
 
 import 'fixture_attachment.dart';
+import 'fixture_video_source.dart';
 
 typedef JsonObject = Map<String, dynamic>;
 typedef AttachmentProgress = void Function(int loaded, int total);
@@ -132,8 +133,14 @@ class ImApi {
   String? _refreshFamily;
   final _refreshing = <String, Future<void>>{};
   final _submittingDrafts = <String>{};
+  final _videoChunks = <String, Uint8List>{};
+  int _videoGeneration = 0;
 
-  void close() => _client.close(force: true);
+  void close() {
+    _videoGeneration++;
+    _videoChunks.clear();
+    _client.close(force: true);
+  }
 
   Future<JsonObject> _request(
     String method,
@@ -311,6 +318,8 @@ class ImApi {
   }
 
   Future<void> logout(Session session) async {
+    _videoGeneration++;
+    _videoChunks.clear();
     try {
       await _request('POST', '/v1/auth/logout', session: session);
     } finally {
@@ -866,6 +875,8 @@ class ImApi {
     String link, {
     Uint8List? bytes,
     AttachmentProgress? onProgress,
+    HttpClient? client,
+    String? range,
   }) async {
     final url = Uri.tryParse(link);
     final operation = method == 'PUT' ? 'upload' : 'download';
@@ -880,8 +891,11 @@ class ImApi {
       throw const ImApiError('INVALID_RESPONSE');
     }
     try {
-      final request = await _client.openUrl(method, url).timeout(_timeout);
+      final request = await (client ?? _client)
+          .openUrl(method, url)
+          .timeout(_timeout);
       request.followRedirects = false;
+      if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
       if (bytes != null) {
         request.headers.contentType = ContentType.binary;
         request.contentLength = bytes.length;
@@ -977,6 +991,7 @@ class ImApi {
     Session session,
     FixtureAttachment attachment, {
     AttachmentProgress? onProgress,
+    HttpClient? transport,
   }) async {
     await requireFixtureServer();
     final data = await _request(
@@ -984,8 +999,12 @@ class ImApi {
       '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
       session: session,
     );
-    final response = await _transfer('GET', stringField(data, 'download_url'));
-    final expected = attachment.size + 16;
+    final response = await _transfer(
+      'GET',
+      stringField(data, 'download_url'),
+      client: transport,
+    );
+    final expected = attachment.ciphertextSize;
     if (response.statusCode != 200) {
       await response.drain<void>().timeout(_timeout);
       throw ImApiError('RESOURCE_NOT_FOUND', status: response.statusCode);
@@ -1008,6 +1027,119 @@ class ImApi {
     } on TimeoutException {
       throw const ImApiError('NETWORK');
     }
+  }
+
+  Future<FixtureVideoSource> openFixtureVideo(
+    Session session,
+    FixtureAttachment item,
+  ) async {
+    if (!item.chunkedVideo) throw const ImApiError('ATTACHMENT_NOT_READY');
+    await requireFixtureServer();
+    final client = HttpClient()..autoUncompress = false;
+    void close() => client.close(force: true);
+    try {
+      return await FixtureVideoSource.open(
+        item,
+        fixtureUuid(),
+        (start, end) => _videoBytes(session, item, start, end, client),
+        close,
+      );
+    } catch (_) {
+      close();
+      rethrow;
+    }
+  }
+
+  Stream<List<int>> _videoBytes(
+    Session session,
+    FixtureAttachment item,
+    int start,
+    int end,
+    HttpClient client,
+  ) async* {
+    var index = start ~/ videoChunkSize;
+    final last = end ~/ videoChunkSize;
+    const stride = videoChunkSize + attachmentTagSize;
+    final generation = _videoGeneration;
+    String keyFor(int index) => '${session.deviceId}:${item.id}:$index';
+    Uint8List part(Uint8List bytes, int index) => Uint8List.sublistView(
+      bytes,
+      max(0, start - index * videoChunkSize),
+      min(bytes.length, end - index * videoChunkSize + 1),
+    );
+    void checkSession() {
+      if (generation != _videoGeneration)
+        throw const ImApiError('AUTH_REQUIRED');
+    }
+
+    final data = await _request(
+      'GET',
+      '/v1/media/attachments/${Uri.encodeComponent(item.id)}/download',
+      session: session,
+    );
+    for (; index <= last; index++) {
+      checkSession();
+      final key = keyFor(index);
+      final cached = _videoChunks.remove(key);
+      if (cached == null) break;
+      _videoChunks[key] = cached;
+      yield part(cached, index);
+    }
+    if (index > last) return;
+    final from = index * stride;
+    final to =
+        min(item.size, (last + 1) * videoChunkSize) +
+        (last + 1) * attachmentTagSize -
+        1;
+    final response = await _transfer(
+      'GET',
+      stringField(data, 'download_url'),
+      client: client,
+      range: 'bytes=$from-$to',
+    );
+    final range = response.headers.value(HttpHeaders.contentRangeHeader);
+    final total = item.ciphertextSize;
+    final full =
+        response.statusCode == HttpStatus.ok &&
+        range == null &&
+        response.contentLength == total;
+    if (!full &&
+        !(response.statusCode == HttpStatus.partialContent &&
+            response.contentLength == to - from + 1 &&
+            range == 'bytes $from-$to/$total')) {
+      await response.listen(null).cancel();
+      throw const ImApiError('ATTACHMENT_NOT_READY');
+    }
+    var skip = full ? from : 0;
+    var filled = 0;
+    Uint8List? frame;
+    await for (final data in response.timeout(_timeout)) {
+      var offset = min(skip, data.length);
+      skip -= offset;
+      while (offset < data.length) {
+        checkSession();
+        final plainStart = index * videoChunkSize;
+        frame ??= Uint8List(
+          min(videoChunkSize, item.size - plainStart) + attachmentTagSize,
+        );
+        final count = min(frame.length - filled, data.length - offset);
+        frame.setRange(filled, filled + count, data, offset);
+        filled += count;
+        offset += count;
+        if (filled != frame.length) continue;
+        final verified = await item.openVideoChunk(frame, index);
+        checkSession();
+        _videoChunks[keyFor(index)] = verified;
+        if (_videoChunks.length > 32)
+          _videoChunks.remove(_videoChunks.keys.first);
+        yield part(verified, index);
+        index++;
+        if (index > last) return;
+        filled = 0;
+        frame = null;
+      }
+    }
+    throw const ImApiError('ATTACHMENT_NOT_READY');
   }
 
   Future<JsonObject> sendFixture(Session session, JsonObject body) async {
