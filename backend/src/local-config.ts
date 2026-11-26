@@ -174,10 +174,7 @@ export async function configureLocalApi(command: DevelopmentCommand) {
 
   const probeHost = listenOnAllInterfaces ? '127.0.0.1' : host;
   if (await isPortOccupied(probeHost, listenPort)) {
-    if (listenOnAllInterfaces) {
-      throw new Error('Port ' + listenPort + ' is in use. Stop the current listener or use --port before starting with --host.');
-    }
-    const endpoint = new URL('http://' + address + '/');
+    const endpoint = new URL('http://' + (listenOnAllInterfaces ? '127.0.0.1:' + listenPort : address) + '/');
     const health = await readFixtureHealth(endpoint, application);
     if (!health) throw new Error('The address ' + address + ' is occupied by another listener. Stop it or use --port.');
     if (health.fixture_profile !== profile) {
@@ -185,6 +182,9 @@ export async function configureLocalApi(command: DevelopmentCommand) {
     }
     if (databaseUrl !== undefined || envFile !== undefined) {
       throw new Error('Black Hole IM is already running on ' + address + '. Stop it or use --port to apply a different configuration.');
+    }
+    if (listenOnAllInterfaces) {
+      throw new Error('Black Hole IM is already running on port ' + listenPort + '. To run it in this terminal, press Ctrl+C in the original terminal or use --port.');
     }
     console.log('Black Hole IM is already running and healthy at %s', endpoint.href);
     return false;
