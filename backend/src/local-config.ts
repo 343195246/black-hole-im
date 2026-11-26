@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createConnection, isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -134,6 +134,27 @@ async function readFixtureHealth(endpoint: URL, app: string) {
   }
 }
 
+async function localCloudContentKey() {
+  const directory = new URL('../build/', import.meta.url);
+  const file = new URL('cloud-content.key', directory);
+  const temporary = new URL('cloud-key-' + randomBytes(16).toString('hex'), directory);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  try {
+    return (await readFile(file, 'utf8')).trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  await writeFile(temporary, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600 });
+  try {
+    await link(temporary, file).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    });
+    return (await readFile(file, 'utf8')).trim();
+  } finally {
+    await unlink(temporary);
+  }
+}
+
 export async function configureLocalApi(command: DevelopmentCommand) {
   const { databaseUrl, envFile, listenOnAllInterfaces, port, profile } = developmentOptions(command);
   const settings = await readLocalEnv(envFile);
@@ -184,5 +205,6 @@ export async function configureLocalApi(command: DevelopmentCommand) {
   process.env.IM_APP_ID = application;
   process.env.IM_DEV_FIXTURES = fixtures;
   process.env.IM_SIGNING_KEY = setting('IM_SIGNING_KEY') || randomBytes(32).toString('hex');
+  process.env.IM_CLOUD_CONTENT_KEY = setting('IM_CLOUD_CONTENT_KEY') || await localCloudContentKey();
   return true;
 }

@@ -51,7 +51,7 @@ flowchart LR
 | `auth_verification_requests`、`account_recovery_codes` | 用途隔离的验证码及有效期、尝试计数、恢复码摘要及失效记录。每个账户只保留一个有效恢复码 |
 | `friend_requests`、`friendships`、`user_blocks` | 双向好友关系存为规范化用户对，同一用户对最多一个待处理申请。拉黑记录按发起方及目标唯一 |
 | `groups`、`group_invites`、`group_members` | 群主、邀请状态、成员角色与历史有效，普通群人数包含待入群的预留名额。每群一个当前群主 |
-| `conversations`、`conversation_members` | 类型、固定加密模式、群绑定、当前序号、成员版本及有效序号区间。同一应用的有序用户对仅对应一个单聊 |
+| `conversations`、`conversation_members` | 类型、固定加密模式、群绑定、当前序号、成员版本及有效序号区间。每个应用的有序用户对在每种模式下各可有一个单聊 |
 | `conversation_settings`、`conversation_read_cursors` | 按用户与会话唯一。已读游标单调增长 |
 | `messages` | 消息、发送设备、客户端消息 ID、请求指纹、会话序号、加密版本和代次、提交及撤回时间。`(app_id, conversation_id, seq)` 与 `(app_id, sender_device_id, client_message_id)` 分别唯一 |
 | `message_envelopes`、`message_receipts`、`message_view_deletions` | 单聊信封与设备回执分别按消息、设备唯一。自删标记按消息、用户唯一。群密文关联群密钥代次 |

@@ -1,4 +1,5 @@
-import { first, type Principal, type Queryable } from './core.js';
+import { first, unavailable, type Principal, type Queryable } from './core.js';
+import { openText } from './sealed-text.js';
 
 export type Ack = {
   client_message_id: string; message_id: string; conversation_id: string; seq: string; committed_at: Date;
@@ -7,7 +8,7 @@ export type Ack = {
 export type MessageView = Ack & {
   sender_user_id: string;
   sender_device_id: string;
-  encryption_mode: 'E2EE';
+  encryption_mode: 'E2EE' | 'CLOUD';
   protocol_version: number;
   content_state: 'AVAILABLE' | 'LOCAL_ONLY' | 'RECALLED' | 'KEY_UNAVAILABLE';
   is_own: boolean;
@@ -16,18 +17,20 @@ export type MessageView = Ack & {
   read_by_peer?: boolean;
   recalled_at?: Date;
   envelope?: { recipient_device_id: string; ciphertext: string };
+  cloud_content?: string;
   attachment_ids?: string[];
 };
 
 type MessageRow = Ack & {
   sender_user_id: string; sender_device_id: string; protocol_version: number;
+  encryption_mode: MessageView['encryption_mode']; cloud_content: Buffer | null;
   recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[]; delivered_at: Date | null;
   read_by_peer: boolean | null;
   receipt_pending: boolean;
 };
 
 const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
-  m.sender_user_id,m.sender_device_id,m.protocol_version,m.recalled_at,en.ciphertext,
+  m.sender_user_id,m.sender_device_id,m.protocol_version,m.encryption_mode,m.cloud_content,m.recalled_at,en.ciphertext,
   CASE WHEN m.sender_user_id=$2 THEN
     (SELECT min(r.delivered_at) FROM im.message_receipts r JOIN im.user_devices d
       ON d.app_id=r.app_id AND d.id=r.device_id
@@ -48,14 +51,22 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   WHERE m.app_id=$1 AND (c.user_low_id=$2 OR c.user_high_id=$2)
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
-function messageView(row: MessageRow, p: Principal): MessageView {
-  const { ciphertext, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, ...fields } = row;
-  const message = { ...fields, encryption_mode: 'E2EE' as const, is_own: row.sender_user_id === p.user_id };
+function messageView(row: MessageRow, p: Principal, includeCloudContent: boolean, cloudKey?: Buffer): MessageView {
+  const { ciphertext, cloud_content, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, ...fields } = row;
+  const message = { ...fields, is_own: row.sender_user_id === p.user_id };
   if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
   const receipts = {
     ...(delivered_at && { delivered_at }),
     ...(typeof read_by_peer === 'boolean' && { read_by_peer }),
   };
+  if (message.encryption_mode === 'CLOUD') {
+    if (includeCloudContent && (!cloudKey || !cloud_content)) throw unavailable();
+    return {
+      ...message, ...receipts, content_state: 'AVAILABLE', attachment_ids,
+      ...(!message.is_own && { receipt_pending }),
+      ...(includeCloudContent && cloudKey && cloud_content && { cloud_content: openText(cloudKey, cloud_content, row.message_id) }),
+    };
+  }
   if (ciphertext?.length) return {
     ...message, ...receipts, content_state: 'AVAILABLE', attachment_ids,
     ...(!message.is_own && { receipt_pending }),
@@ -67,22 +78,22 @@ function messageView(row: MessageRow, p: Principal): MessageView {
   return { ...message, ...receipts, content_state: 'KEY_UNAVAILABLE' };
 }
 
-export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false) {
+export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false, cloud?: { key?: Buffer }) {
   const row = await first<MessageRow>(q, messageSelect + ' AND m.id=$4' + (own ? ' AND m.sender_user_id=$2' : ''),
     [app, p.user_id, p.device_id, id]);
-  return row && messageView(row, p);
+  return row && messageView(row, p, cloud !== undefined, cloud?.key);
 }
 
-export async function messageHistory(q: Queryable, app: string, p: Principal, id: string, before: bigint | null, limit: number) {
+export async function messageHistory(q: Queryable, app: string, p: Principal, id: string, before: bigint | null, limit: number, cloudKey?: Buffer) {
   const { rows } = await q.query<MessageRow>(messageSelect +
     ' AND m.conversation_id=$4 AND ($5::bigint IS NULL OR m.seq<$5) ORDER BY m.seq DESC LIMIT $6',
   [app, p.user_id, p.device_id, id, before, limit]);
-  return rows.map(row => messageView(row, p));
+  return rows.map(row => messageView(row, p, true, cloudKey));
 }
 
 export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number, target: string | null = null) {
   const { rows } = await q.query(`
-    SELECT c.id AS conversation_id,c.kind AS type,c.group_id,g.name AS group_name,
+    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.group_id,g.name AS group_name,
     CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
     CASE WHEN c.kind='DIRECT' OR c.last_seq>=membership.from_seq THEN c.last_seq ELSE 0 END AS last_visible_seq,
     u.read_through_seq,u.pinned,u.muted,
@@ -98,6 +109,6 @@ export async function conversationList(q: Queryable, app: string, user: string, 
     ORDER BY c.id LIMIT $4`, [app, user, after, limit, target]);
   return rows.map(({ peer_user_id, group_id, group_name, ...row }) => ({
     ...row, ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
-    encryption_mode: 'E2EE', unread_count: Number(row.unread_count),
+    unread_count: Number(row.unread_count),
   }));
 }

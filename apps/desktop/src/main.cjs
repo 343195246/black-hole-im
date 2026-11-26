@@ -238,7 +238,7 @@ app.whenReady().then(async () => {
         return { ok: true, data: { token, ...(videoPath ? { videoUrl: 'blackhole://desktop' + videoPath } : {}) } };
       }
       if (command === 'sendAttachment') {
-        const { conversationId, token, poster } = args ?? {};
+        const { conversationId, token, poster, encryptionMode } = args ?? {};
         const emit = progress('upload', conversationId);
         if (api.pendingAttachment(conversationId)) {
           return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit) };
@@ -248,7 +248,7 @@ app.whenReady().then(async () => {
           throw new DesktopError('REQUEST_INVALID');
         }
         pickedAttachment = undefined;
-        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster) };
+        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode) };
       }
       if (command === 'previewAttachment') {
         return { ok: true, data: await api.previewAttachment(args, progress('preview')) };

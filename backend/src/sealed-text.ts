@@ -4,6 +4,10 @@ export function sealedTextKey(signingKey: string, app: string, purpose: string) 
   return Buffer.from(hkdfSync('sha256', signingKey, app, 'black-hole-im/' + purpose + '/v1', 32));
 }
 
+export function cloudMessageKey(config: { cloudContentKey?: string; app: string }) {
+  return config.cloudContentKey ? sealedTextKey(config.cloudContentKey.toLowerCase(), config.app, 'cloud-message') : undefined;
+}
+
 export function sealText(key: Buffer, value: string, context: string) {
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);

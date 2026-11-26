@@ -1,16 +1,17 @@
 import { Injectable, Module } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import {
   Database, FixtureConfig, counter, fail, first, identifier, invalid, missing, newId, pageLimit, required, sortedPair, uuid,
   type Principal, type Queryable,
 } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
-import { array, bytes, fields, integer, string } from './input.js';
+import { array, bytes, fields, integer, optional, string } from './input.js';
 import { conversationList, loadMessage, messageHistory, type Ack } from './projections.js';
+import { cloudMessageKey, sealText } from './sealed-text.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
 
-type Direct = { id: string; user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string };
+type Direct = { id: string; user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string; encryption_mode: 'CLOUD' | 'E2EE' };
 type PublicKey = { device_id: string; public_identity: Buffer; fingerprint: string; protocol_version: number; identity_generation: string };
 const peer = (d: Direct, user: string) => d.user_low_id === user ? d.user_high_id : d.user_low_id;
 const keyColumns = 'd.id AS device_id,k.public_identity,k.fingerprint,k.protocol_version,u.identity_generation';
@@ -22,17 +23,18 @@ export const sendInput = fields({
   client_message_id: string, conversation_id: string, encryption_mode: string, protocol_version: integer,
   device_set_version: string, attachment_ids: array(string),
   envelopes: array(fields({ recipient_device_id: string, ciphertext: bytes })),
+  cloud_content: optional(string),
 });
-export type SendMessage = ReturnType<typeof sendInput>;
+export type SendMessage = Omit<ReturnType<typeof sendInput>, 'cloud_content'> & { cloud_content?: string };
 
 export function canonicalDirect(req: SendMessage) {
   const clientId = uuid(req.client_message_id);
   const attachments = req.attachment_ids;
-  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || attachments.length > 10
+  if (!identifier.test(req.conversation_id) || req.encryption_mode !== 'E2EE' || req.cloud_content !== undefined || attachments.length > 10
     || new Set(attachments).size !== attachments.length || attachments.some(id => !identifier.test(id))) throw invalid();
   if (req.protocol_version !== 1) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Unsupported protocol version.');
   const version = counter(req.device_set_version);
-  if (!req.envelopes.length || req.envelopes.length > 64) throw invalid();
+  if (!req.envelopes.length || req.envelopes.length > 65) throw invalid();
   const recipients = new Set<string>();
   const envelopes = req.envelopes.map(({ recipient_device_id, ciphertext }) => {
     if (!identifier.test(recipient_device_id) || !ciphertext.length || recipients.has(recipient_device_id)) throw invalid();
@@ -43,31 +45,47 @@ export function canonicalDirect(req: SendMessage) {
   return { clientId, version, fingerprint: createHash('sha256').update(canonical).digest(), recipients };
 }
 
+function canonicalCloud(req: SendMessage, key?: Buffer) {
+  const clientId = uuid(req.client_message_id);
+  const content = req.cloud_content;
+  const attachments = req.attachment_ids;
+  if (!identifier.test(req.conversation_id) || !content?.trim() || Buffer.byteLength(content) > 64 * 1024 ||
+      req.device_set_version || req.envelopes.length || attachments.length > 10 ||
+      new Set(attachments).size !== attachments.length || attachments.some(id => !identifier.test(id))) throw invalid();
+  if (req.protocol_version !== 1) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Unsupported protocol version.');
+  if (!key) throw fail(503, 'CLOUD_KEY_UNAVAILABLE', 'Cloud message storage is unavailable.');
+  const fingerprint = createHmac('sha256', key).update('cloud-request-v1\0')
+    .update(JSON.stringify([clientId, req.conversation_id, 'CLOUD', 1, attachments, content])).digest();
+  return { clientId, fingerprint, cloudContent: content, key };
+}
+
 @Injectable()
 export class Messages {
+  private readonly cloudKey: Buffer | undefined;
   constructor(
     private readonly db: Database, private readonly config: FixtureConfig, private readonly identity: Identity,
     private readonly social: Social, private readonly sync: Sync,
-  ) {}
+  ) { this.cloudKey = cloudMessageKey(config); }
 
   private direct(q: Queryable, user: string, conversation: string) {
-    return required<Direct>(q, `SELECT id,user_low_id,user_high_id,last_seq,device_set_version FROM im.conversations
+    return required<Direct>(q, `SELECT id,user_low_id,user_high_id,last_seq,device_set_version,encryption_mode FROM im.conversations
       WHERE app_id=$1 AND id=$2 AND kind='DIRECT' AND (user_low_id=$3 OR user_high_id=$3)`, [this.config.app, conversation, user]);
   }
 
-  async open(p: Principal, type: string, target: string) {
-    if (type !== 'DIRECT' || target === p.user_id || !identifier.test(target)) throw invalid();
+  async open(p: Principal, type: string, target: string, mode = 'CLOUD') {
+    if (type !== 'DIRECT' || target === p.user_id || !identifier.test(target) || (mode !== 'CLOUD' && mode !== 'E2EE')) throw invalid();
+    if (mode === 'CLOUD' && !this.cloudKey) throw fail(503, 'CLOUD_KEY_UNAVAILABLE', 'Cloud message storage is unavailable.');
     const app = this.config.app;
     const pair = sortedPair(p.user_id, target);
     const { id, created } = await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
       await this.social.assertFriends(tx, p.user_id, target);
       const existing = await first<{ id: string }>(tx,
-        'SELECT id FROM im.conversations WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3', [app, ...pair]);
+        'SELECT id FROM im.conversations WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3 AND encryption_mode=$4', [app, ...pair, mode]);
       if (existing) return { id: existing.id, created: false };
       const id = newId('conv');
-      await tx.query(`INSERT INTO im.conversations(app_id,id,kind,user_low_id,user_high_id,device_set_version)
-        VALUES($1,$2,'DIRECT',$3,$4,1)`, [app, id, ...pair]);
+      await tx.query(`INSERT INTO im.conversations(app_id,id,kind,user_low_id,user_high_id,encryption_mode,device_set_version)
+        VALUES($1,$2,'DIRECT',$3,$4,$5,$6)`, [app, id, ...pair, mode, mode === 'E2EE' ? 1 : 0]);
       await tx.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,1),($1,$2,$4,1)',
         [app, id, ...pair]);
       await tx.query('INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id) VALUES($1,$2,$3),($1,$2,$4)',
@@ -75,7 +93,7 @@ export class Messages {
       await this.sync.emit(tx, 'conversation.updated', id, { conversation_id: id, visible: true, version: '1' }, ...pair);
       return { id, created: true };
     });
-    return { created, value: { conversation_id: id, type, encryption_mode: 'E2EE' } };
+    return { created, value: { conversation_id: id, type, encryption_mode: mode } };
   }
 
   conversations(p: Principal, after: string, limit: number) {
@@ -114,6 +132,7 @@ export class Messages {
       await this.identity.sessionPrincipal(tx, p.session_id);
       const d = await this.direct(tx, p.user_id, conversation);
       await this.social.assertFriends(tx, p.user_id, peer(d, p.user_id));
+      if (d.encryption_mode !== 'E2EE') throw invalid();
       const result = await tx.query(`INSERT INTO im.key_bundle_claims(app_id,requester_device_id,claim_id,conversation_id,device_set_version,expires_at)
         VALUES($1,$2,$3,$4,$5,now()+interval '15 minutes') ON CONFLICT DO NOTHING`, [app, p.device_id, claim, d.id, d.device_set_version]);
       if (result.rowCount === 0) {
@@ -141,7 +160,11 @@ export class Messages {
   }
 
   async send(p: Principal, req: SendMessage): Promise<{ created: boolean; value: Ack }> {
-    const { clientId, version, fingerprint, recipients } = canonicalDirect(req);
+    const direct = req.encryption_mode === 'E2EE' ? canonicalDirect(req) : undefined;
+    const cloud = req.encryption_mode === 'CLOUD' ? canonicalCloud(req, this.cloudKey) : undefined;
+    const canonical = direct ?? cloud;
+    if (!canonical) throw invalid();
+    const { clientId, fingerprint } = canonical;
     const app = this.config.app;
     return this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
@@ -155,20 +178,25 @@ export class Messages {
       }
       const d = await this.direct(tx, p.user_id, req.conversation_id);
       await this.social.assertFriends(tx, p.user_id, peer(d, p.user_id));
-      if (version !== BigInt(d.device_set_version)) throw fail(409, 'DEVICE_SET_STALE', 'Refresh the device set.');
-      const expected = await this.keys(tx, d, p);
-      const ownAttachmentEnvelope = req.attachment_ids.length && recipients.has(p.device_id);
-      if (expected.length !== recipients.size - Number(Boolean(ownAttachmentEnvelope))
-        || expected.some(k => !recipients.has(k.device_id))) {
-        throw fail(409, 'DEVICE_SET_STALE', 'Envelope recipients differ from the device set.');
+      if (d.encryption_mode !== req.encryption_mode) throw fail(409, 'STATE_CONFLICT', 'Message mode differs from the conversation mode.');
+      if (direct) {
+        if (direct.version !== BigInt(d.device_set_version)) throw fail(409, 'DEVICE_SET_STALE', 'Refresh the device set.');
+        const expected = await this.keys(tx, d, p);
+        const ownEnvelope = direct.recipients.has(p.device_id);
+        if (expected.length > 64 || expected.length !== direct.recipients.size - Number(ownEnvelope)
+          || expected.some(k => !direct.recipients.has(k.device_id))) {
+          throw fail(409, 'DEVICE_SET_STALE', 'Envelope recipients differ from the device set.');
+        }
       }
       const id = newId('msg');
+      const contents = cloud ? sealText(cloud.key, cloud.cloudContent, id) : null;
       const { last_seq: seq } = await required<{ last_seq: string }>(tx,
         'UPDATE im.conversations SET last_seq=last_seq+1 WHERE app_id=$1 AND id=$2 RETURNING last_seq', [app, d.id]);
       const { committed_at } = await required<{ committed_at: Date }>(tx, `
         INSERT INTO im.messages(app_id,id,conversation_id,seq,sender_user_id,sender_device_id,
-        client_message_id,request_fingerprint,protocol_version,device_set_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        RETURNING committed_at`, [app, id, d.id, seq, p.user_id, p.device_id, clientId, fingerprint, req.protocol_version, version]);
+        client_message_id,request_fingerprint,protocol_version,device_set_version,encryption_mode,cloud_content)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING committed_at`,
+      [app, id, d.id, seq, p.user_id, p.device_id, clientId, fingerprint, req.protocol_version, direct?.version ?? null, d.encryption_mode, contents]);
       for (const envelope of req.envelopes) {
         await tx.query('INSERT INTO im.message_envelopes(app_id,message_id,recipient_device_id,ciphertext) VALUES($1,$2,$3,$4)',
           [app, id, envelope.recipient_device_id, envelope.ciphertext]);
@@ -191,7 +219,7 @@ export class Messages {
     await this.direct(q, p.user_id, id);
     const limit = pageLimit(query);
     const before = query.get('before_seq');
-    const items = await messageHistory(q, this.config.app, p, id, before ? counter(before) : null, limit + 1);
+    const items = await messageHistory(q, this.config.app, p, id, before ? counter(before) : null, limit + 1, this.cloudKey);
     return { items: items.slice(0, limit), next_before_seq: items.length > limit ? items[limit - 1].seq : null };
   }
 
@@ -205,7 +233,7 @@ export class Messages {
       if (Date.now() - m.committed_at.getTime() > 120000) throw fail(409, 'RECALL_WINDOW_EXPIRED', 'Recall window expired.');
       const d = await this.direct(tx, p.user_id, m.conversation_id);
       const { recalled_at } = await required<{ recalled_at: Date }>(tx,
-        'UPDATE im.messages SET recalled_at=now() WHERE app_id=$1 AND id=$2 RETURNING recalled_at', [app, id]);
+        'UPDATE im.messages SET recalled_at=now(),cloud_content=NULL WHERE app_id=$1 AND id=$2 RETURNING recalled_at', [app, id]);
       await tx.query('DELETE FROM im.message_envelopes WHERE app_id=$1 AND message_id=$2', [app, id]);
       await this.sync.emit(tx, 'message.recall', id, { message_id: id, conversation_id: m.conversation_id, seq: m.seq, recalled_at },
         d.user_low_id, d.user_high_id);

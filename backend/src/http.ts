@@ -375,7 +375,7 @@ class GroupsController {
   }
 }
 
-const conversationInput = fields({ type: string, peer_user_id: string });
+const conversationInput = fields({ type: string, peer_user_id: string, encryption_mode: optional(string) });
 const settingsInput = fields({ pinned: boolean, muted: boolean });
 const claimInput = fields({ conversation_id: string, claim_id: string });
 const readInput = fields({ read_through_seq: string });
@@ -387,7 +387,7 @@ class MessagesController {
 
   @Post('conversations')
   async open(@User() p: Principal, @JsonBody(conversationInput) req: ReturnType<typeof conversationInput>, @Res({ passthrough: true }) res: Response) {
-    const { created, value } = await this.messages.open(p, req.type, req.peer_user_id);
+    const { created, value } = await this.messages.open(p, req.type, req.peer_user_id, req.encryption_mode);
     res.status(created ? 201 : 200);
     return value;
   }

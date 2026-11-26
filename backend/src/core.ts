@@ -91,6 +91,7 @@ export class FixtureConfig {
   readonly port: number;
   readonly profile: 'development' | 'strict';
   readonly signingKey = process.env.IM_SIGNING_KEY || '';
+  readonly cloudContentKey = process.env.IM_CLOUD_CONTENT_KEY || '';
   readonly openapi = process.env.IM_OPENAPI_FILE || contractFile('openapi/v1.json');
 
   constructor() {
@@ -104,6 +105,9 @@ export class FixtureConfig {
     }
     if (this.recoveryMailCode && !/^[0-9]{6}$/.test(this.recoveryMailCode)) {
       throw new Error('IM_DEV_RECOVERY_MAIL_CODE must contain six digits.');
+    }
+    if (this.cloudContentKey && !/^[a-f0-9]{64}$/i.test(this.cloudContentKey)) {
+      throw new Error('IM_CLOUD_CONTENT_KEY must contain a stable 32-byte key encoded as hexadecimal.');
     }
     const options = development ? developmentOptions(mode) : undefined;
     this.profile = options?.profile ?? (mode === '--local-dev' ? 'development' : 'strict');

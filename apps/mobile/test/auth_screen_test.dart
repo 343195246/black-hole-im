@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/main.dart';
@@ -71,6 +70,7 @@ class _PhoneApi extends ImApi {
           'peer_user_id': 'usr_fixture_peer',
           'peer_username': '测试好友',
           'type': 'DIRECT',
+          'encryption_mode': 'CLOUD',
         },
     ],
   };
@@ -92,7 +92,7 @@ class _PhoneApi extends ImApi {
           'message_id': 'message_$seq',
           'sender_user_id': 'usr_fixture_peer',
           'seq': '$seq',
-          'envelope': {'ciphertext': base64Encode(utf8.encode('消息 $seq'))},
+          'cloud_content': '消息 $seq',
         };
       }),
     };
@@ -449,6 +449,7 @@ void main() {
       await tester.tap(find.text('测试好友'));
       await tester.pumpAndSettle();
       expect(api.historyCursors, [null]);
+      expect(find.text('云聊天 · 历史按账号同步'), findsOneWidget);
       expect(find.text('消息 100'), findsOneWidget);
       final latest = find.ancestor(
         of: find.text('消息 100'),

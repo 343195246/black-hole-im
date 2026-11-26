@@ -173,13 +173,13 @@ async function retryUsingWebSocket(token, message) {
     messageSend: {
       clientMessageId: message.client_message_id,
       conversationId: message.conversation_id,
-      encryptionMode: 'E2EE',
+      encryptionMode: message.encryption_mode,
       protocolVersion: message.protocol_version,
       attachmentIds: message.attachment_ids,
-      direct: {
+      ...(message.encryption_mode === 'CLOUD' ? { cloudContent: message.cloud_content } : { direct: {
         deviceSetVersion: message.device_set_version,
         envelopes: message.envelopes.map(e => ({ recipientDeviceId: e.recipient_device_id, ciphertext: e.ciphertext })),
-      },
+      } }),
     },
   });
   return frame.messageAck;
@@ -349,7 +349,7 @@ assert.ok((await request('/v1/sync/snapshot', { token: recipient.token })).items
   .some(item => item.type === 'GROUP_INVITE' && item.data.invite_id === groupInvitation.invite_id && item.data.state === 'ACCEPTED'));
 
 const opened = await request('/v1/conversations', {
-  method: 'POST', token: sender.token, body: { type: 'DIRECT', peer_user_id: recipient.userId }, status: 201
+  method: 'POST', token: sender.token, body: { type: 'DIRECT', peer_user_id: recipient.userId, encryption_mode: 'E2EE' }, status: 201
 });
 const snapshot = await request('/v1/sync/snapshot', { token: recipient.token });
 const bundle = await request('/v1/keys/bundles/claim', {
@@ -557,6 +557,66 @@ const [recipientSnapshot, senderSnapshot] = await Promise.all([
   request('/v1/sync/snapshot', { token: secondDevice.token }),
   request('/v1/sync/snapshot', { token: sender.token }),
 ]);
+const cloud = await request('/v1/conversations', {
+  method: 'POST', token: sender.token, body: { type: 'DIRECT', peer_user_id: recipient.userId }, status: 201,
+});
+assert.equal(cloud.encryption_mode, 'CLOUD');
+assert.notEqual(cloud.conversation_id, opened.conversation_id);
+assert.deepEqual(await request('/v1/conversations', {
+  method: 'POST', token: recipient.token, body: { type: 'DIRECT', peer_user_id: sender.userId },
+}), cloud);
+const cloudSnapshot = await request('/v1/sync/snapshot', { token: recipient.token });
+const cloudMessage = {
+  client_message_id: randomUUID(), conversation_id: cloud.conversation_id,
+  encryption_mode: 'CLOUD', protocol_version: 1, cloud_content: 'synthetic cloud history',
+};
+await request('/v1/messages', { method: 'POST', token: sender.token, status: 409,
+  body: { ...cloudMessage, conversation_id: opened.conversation_id } });
+const cloudAck = await request('/v1/messages', { method: 'POST', token: sender.token, body: cloudMessage, status: 201 });
+if (viaSocket) assert.equal((await retryUsingWebSocket(sender.token, cloudMessage)).messageId, cloudAck.message_id);
+await request('/v1/messages', { method: 'POST', token: sender.token, status: 409, errorCode: 'IDEMPOTENCY_CONFLICT',
+  body: { ...cloudMessage, cloud_content: 'changed' } });
+const cloudEvents = await request('/v1/sync?cursor=' + encodeURIComponent(cloudSnapshot.sync_cursor), { token: recipient.token });
+assert.equal(cloudEvents.items.find(row => row.event === 'message.receive' && row.data.message_id === cloudAck.message_id)?.data.cloud_content,
+  cloudMessage.cloud_content);
+const laterDevice = await approveSecondary(recipient);
+const cloudHistoryPath = '/v1/conversations/' + cloud.conversation_id + '/messages';
+for (const token of [sender.token, laterDevice.token]) {
+  const row = (await request(cloudHistoryPath, { token })).items[0];
+  assert.equal(row.cloud_content, cloudMessage.cloud_content);
+  assert.equal(row.content_state, 'AVAILABLE');
+  assert.equal(row.envelope, undefined);
+}
+const olderSecret = await request('/v1/conversations/' + opened.conversation_id + '/messages', { token: laterDevice.token });
+assert.equal(olderSecret.items.find(row => row.message_id === sent.message_id)?.content_state, 'KEY_UNAVAILABLE');
+await request(cloudHistoryPath, { token: signedAccount.token, status: 404 });
+await request('/v1/messages/' + cloudAck.message_id + '/recall', { method: 'POST', token: sender.token });
+const cloudRecalled = (await request(cloudHistoryPath, { token: laterDevice.token })).items[0];
+assert.equal(cloudRecalled.content_state, 'RECALLED');
+assert.equal(cloudRecalled.cloud_content, undefined);
+const cloudDirectory = await mkdtemp(join(tmpdir(), 'black-hole-cloud-smoke-'));
+const cloudFile = join(cloudDirectory, 'cloud.txt');
+const cloudDownload = join(cloudDirectory, 'received.txt');
+try {
+  const fileContent = Buffer.from('synthetic cloud attachment');
+  await writeFile(cloudFile, fileContent);
+  const desktopSender = await desktopFor(sender);
+  const fileAck = await desktopSender.sendAttachment(cloud.conversation_id, cloudFile, undefined, undefined, 'CLOUD');
+  const newestDevice = await approveSecondary(recipient);
+  const desktopReceiver = await desktopFor({ ...recipient, ...newestDevice });
+  const page = await desktopReceiver.history({ conversationId: cloud.conversation_id });
+  const attachment = page.items.find(row => row.message_id === fileAck.message_id)?.fixture_attachment;
+  assert.equal(attachment?.name, 'cloud.txt');
+  await desktopReceiver.saveAttachment(attachment.id, cloudDownload);
+  assert.deepEqual(await readFile(cloudDownload), fileContent);
+} finally {
+  for (const filename of [cloudFile, cloudDownload]) {
+    await unlink(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+  await rmdir(cloudDirectory);
+}
+console.log('Passed: default cloud history on a newly authorized device, separate E2EE history, and recalled cloud content.');
+
 const settingsPath = '/v1/conversations/' + opened.conversation_id + '/settings';
 assert.deepEqual(await request(settingsPath, { method: 'PATCH', token: recipient.token,
   body: { pinned: true, muted: true } }), { pinned: true, muted: true });
@@ -597,7 +657,8 @@ assert.ok(recipientChanges.some(row => row.event === 'message.view_deleted' && r
 const senderChanges = (await request('/v1/sync?cursor=' + encodeURIComponent(senderSnapshot.sync_cursor),
   { token: sender.token })).items;
 assert.ok(senderChanges.some(row => row.event === 'contact.updated' && row.data.user_id === recipient.userId && row.data.active === false));
-assert.ok(!senderChanges.some(row => ['block.updated', 'message.view_deleted', 'conversation.updated'].includes(row.event)));
+assert.ok(!senderChanges.some(row => ['block.updated', 'message.view_deleted'].includes(row.event) ||
+  (row.event === 'conversation.updated' && row.data.conversation_id === opened.conversation_id)));
 
 const pushPath = '/v1/devices/me/push-registration';
 const push = { platform: 'IOS', provider: 'APNS', token: randomBytes(32).toString('hex') };

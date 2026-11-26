@@ -3,6 +3,7 @@ import { Database, FixtureConfig, Tokens, fail, first, newId, required, type Pri
 import { Identity, IdentityModule } from './identity.js';
 import { outboxChannel } from './outbox.js';
 import { conversationList, loadMessage } from './projections.js';
+import { cloudMessageKey } from './sealed-text.js';
 
 type SyncClaim = { App: string; Device: string; Position: bigint };
 type SnapshotClaim = { App: string; Device: string; ID: string; After: bigint };
@@ -10,10 +11,11 @@ export type StreamEvent = { event_id: string; event: string; occurred_at: Date; 
 
 @Injectable()
 export class Sync {
+  private readonly cloudKey: Buffer | undefined;
   constructor(
     private readonly db: Database, private readonly config: FixtureConfig, private readonly tokens: Tokens,
     private readonly identity: Identity,
-  ) {}
+  ) { this.cloudKey = cloudMessageKey(config); }
 
   async emit(tx: Queryable, kind: string, target: string, payload: object, ...users: string[]) {
     const app = this.config.app;
@@ -44,7 +46,7 @@ export class Sync {
     for (const { position, target_id, ...event } of rows.slice(0, limit)) {
       after = BigInt(position);
       if (event.event === 'message.receive') {
-        const message = await loadMessage(q, app, p, target_id);
+        const message = await loadMessage(q, app, p, target_id, false, { key: this.cloudKey });
         if (!message) continue;
         event.data = message;
       }

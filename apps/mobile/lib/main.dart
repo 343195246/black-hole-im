@@ -896,6 +896,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     String title, {
     bool group = false,
     String? peer,
+    String encryptionMode = 'E2EE',
   }) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -906,6 +907,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           title: title,
           group: group,
           peer: peer,
+          encryptionMode: encryptionMode,
           realtime: _realtime?.updates,
           recordHistory: _realtime?.recordHistory,
         ),
@@ -913,6 +915,20 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     );
     if (mounted) await _reload();
   }
+
+  Future<void> _openContactChat(JsonObject row, String mode) =>
+      _action(() async {
+        final user = stringField(row, 'user_id');
+        final id = await api.openDirect(session, user, encryptionMode: mode);
+        if (mounted) {
+          await _chat(
+            id,
+            _usernameLabel(row['username']),
+            peer: user,
+            encryptionMode: mode,
+          );
+        }
+      }, '会话已更新');
 
   Future<void> _openGroup(String id) async {
     await Navigator.of(context).push<void>(
@@ -1170,7 +1186,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     title: Text(title),
                     subtitle: Text(
                       [
-                        row['type'] == 'GROUP' ? '群聊' : '单聊',
+                        if (isGroup)
+                          '群聊'
+                        else if (row['encryption_mode'] == 'CLOUD')
+                          '云聊天'
+                        else
+                          '秘密聊天（联调）',
                         if (row['pinned'] == true) '已置顶',
                         if (row['muted'] == true) '免打扰',
                         if ((row['unread_count'] as num? ?? 0) > 0)
@@ -1205,6 +1226,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                             title,
                             group: row['type'] == 'GROUP',
                             peer: row['peer_user_id'] as String?,
+                            encryptionMode:
+                                row['encryption_mode'] as String? ?? 'E2EE',
                           ),
                   );
                 case 1:
@@ -1213,27 +1236,25 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     title: Text(_usernameLabel(row['username'])),
                     trailing: PopupMenuButton<String>(
                       tooltip: '联系人操作',
-                      onSelected: (operation) => operation == '举报用户'
-                          ? _openReport(context, api, session, 'USER', user)
-                          : _contactAction(user, operation),
+                      onSelected: (operation) => switch (operation) {
+                        '秘密聊天' => _openContactChat(row, 'E2EE'),
+                        '举报用户' => _openReport(
+                          context,
+                          api,
+                          session,
+                          'USER',
+                          user,
+                        ),
+                        _ => _contactAction(user, operation),
+                      },
                       itemBuilder: (_) => const [
+                        PopupMenuItem(value: '秘密聊天', child: Text('打开秘密聊天（联调）')),
                         PopupMenuItem(value: '移除好友', child: Text('移除好友')),
                         PopupMenuItem(value: '拉黑', child: Text('拉黑')),
                         PopupMenuItem(value: '举报用户', child: Text('举报用户')),
                       ],
                     ),
-                    onTap: () => _action(() async {
-                      final id = await api.openDirect(
-                        session,
-                        stringField(row, 'user_id'),
-                      );
-                      if (mounted)
-                        await _chat(
-                          id,
-                          _usernameLabel(row['username']),
-                          peer: user,
-                        );
-                    }, '会话已更新'),
+                    onTap: () => _openContactChat(row, 'CLOUD'),
                   );
                 case 3:
                   final user = stringField(row, 'user_id');
@@ -1478,6 +1499,7 @@ class _Conversation extends StatefulWidget {
     required this.id,
     required this.title,
     required this.group,
+    required this.encryptionMode,
     this.peer,
     this.realtime,
     this.recordHistory,
@@ -1487,6 +1509,7 @@ class _Conversation extends StatefulWidget {
   final String id;
   final String title;
   final bool group;
+  final String encryptionMode;
   final String? peer;
   final Stream<RealtimeUpdate>? realtime;
   final void Function(List<JsonObject>)? recordHistory;
@@ -1786,6 +1809,7 @@ class _ConversationState extends State<_Conversation>
           bytes,
           file.name,
           poster: poster,
+          encryptionMode: widget.encryptionMode,
           onProgress: (loaded, total) {
             final percent = loaded * 100 ~/ total;
             if (mounted && _uploadPercent != percent)
@@ -1797,6 +1821,7 @@ class _ConversationState extends State<_Conversation>
         widget.session,
         widget.id,
         message,
+        encryptionMode: widget.encryptionMode,
       );
       final body = _pending!;
       final ack = await widget.api.sendFixture(widget.session, body);
@@ -2024,6 +2049,7 @@ class _ConversationState extends State<_Conversation>
       case 'KEY_UNAVAILABLE':
         return '此设备无法读取历史消息';
     }
+    if (row['cloud_content'] case final String content) return content;
     if (_fixture) {
       final own = _ownMessages[row['message_id']];
       if (own != null) return own;
@@ -2042,7 +2068,20 @@ class _ConversationState extends State<_Conversation>
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: Text(widget.title, overflow: TextOverflow.ellipsis),
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(widget.title, overflow: TextOverflow.ellipsis),
+          Text(
+            widget.group
+                ? '群聊'
+                : widget.encryptionMode == 'CLOUD'
+                ? '云聊天 · 历史按账号同步'
+                : '秘密聊天（联调）',
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
+        ],
+      ),
       actions: [
         IconButton(
           tooltip: '刷新消息',

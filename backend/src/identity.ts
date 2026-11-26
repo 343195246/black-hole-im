@@ -402,7 +402,7 @@ export class Identity {
 
   private async bumpVersions(tx: Queryable, user: string) {
     await tx.query(`UPDATE im.conversations SET device_set_version=device_set_version+1
-      WHERE app_id=$1 AND (user_low_id=$2 OR user_high_id=$2)`, [this.config.app, user]);
+      WHERE app_id=$1 AND encryption_mode='E2EE' AND (user_low_id=$2 OR user_high_id=$2)`, [this.config.app, user]);
   }
 
   async approveDevice(p: Principal, device: string, verification: string, proof?: DeviceProof) {

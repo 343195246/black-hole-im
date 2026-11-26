@@ -438,8 +438,12 @@ class DesktopApi {
     });
   }
 
-  open(userId) {
-    return this.#request('/v1/conversations', { method: 'POST', auth: true, body: { type: 'DIRECT', peer_user_id: id(userId) } });
+  open(input) {
+    const { userId, encryptionMode = 'CLOUD' } = typeof input === 'string' ? { userId: input } : input ?? {};
+    if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
+    return this.#request('/v1/conversations', { method: 'POST', auth: true, body: {
+      type: 'DIRECT', peer_user_id: id(userId), encryption_mode: encryptionMode,
+    } });
   }
 
   revoke(deviceId) {
@@ -489,11 +493,12 @@ class DesktopApi {
     return { url: url.href, token: this.#session.access_token, device: this.#session.device_id };
   }
 
-  async #projectMessage({ envelope, ...row }, conversation = row.conversation_id) {
+  async #projectMessage({ envelope, cloud_content, ...row }, conversation = row.conversation_id) {
     const generation = this.#sessionGeneration;
     let fixture_text;
     if (this.#fixtures && this.#loginPhone !== undefined && row.protocol_version === 1) {
-      fixture_text = envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
+      fixture_text = row.encryption_mode === 'CLOUD' ? cloud_content :
+        envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
         this.#local.get(row.message_id);
       const draft = this.#pending.get(conversation);
       if (draft && row.sender_device_id === this.#session?.device_id &&
@@ -540,7 +545,7 @@ class DesktopApi {
     return url;
   }
 
-  async sendAttachment(conversationId, filename, onProgress, poster) {
+  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE') {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
@@ -575,7 +580,7 @@ class DesktopApi {
         method: 'POST', auth: true, body: { object_version_id: version },
       });
       const draft = await this.#createDraft(conversation,
-        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type);
+        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type, encryptionMode);
       return await this.#commitDraft(conversation, draft);
     } finally {
       this.#sending.delete(conversation);
@@ -626,45 +631,53 @@ class DesktopApi {
     await writeFile(filename, bytes);
   }
 
-  async send({ conversationId, message }) {
+  async send({ conversationId, message, encryptionMode = 'E2EE' }) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
     try {
-      return await this.#send(conversation, message);
+      return await this.#send(conversation, message, encryptionMode);
     } finally {
       this.#sending.delete(conversation);
     }
   }
 
-  async #send(conversation, message) {
+  async #send(conversation, message, encryptionMode) {
     await this.#fixtureEndpoint();
     message = text(message, 1, 4000).trim();
     if (!message) throw new DesktopError('REQUEST_INVALID');
     const draft = this.#pending.get(conversation);
     if (draft && draft.text !== message) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
-    return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message));
+    return this.#commitDraft(conversation, draft ?? await this.#createDraft(conversation, message, undefined, undefined, encryptionMode));
   }
 
   #localStateKey(session) {
     return createHash('sha256').update(this.#origin + '|' + id(session.device_id)).digest('hex');
   }
 
-  async #createDraft(conversation, message, attachment, attachmentType) {
+  async #createDraft(conversation, message, attachment, attachmentType, encryptionMode) {
     const session = this.#session;
     const generation = this.#sessionGeneration;
-    const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
-      conversation_id: conversation, claim_id: randomUUID(),
-    } });
-    if (!claim.bundles?.length) throw new DesktopError('KEY_PACKAGE_UNAVAILABLE');
-    const ciphertext = Buffer.from(message, 'utf8').toString('base64');
-    const recipients = claim.bundles.map(bundle => bundle.device_id);
+    if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
+    let delivery;
+    if (encryptionMode === 'CLOUD') {
+      delivery = { cloud_content: message };
+    } else {
+      const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
+        conversation_id: conversation, claim_id: randomUUID(),
+      } });
+      if (!claim.bundles?.length) throw new DesktopError('KEY_PACKAGE_UNAVAILABLE');
+      const ciphertext = Buffer.from(message, 'utf8').toString('base64');
+      const recipients = new Set([...claim.bundles.map(bundle => bundle.device_id), session.device_id]);
+      delivery = {
+        device_set_version: claim.device_set_version,
+        envelopes: [...recipients].map(recipient_device_id => ({ recipient_device_id, ciphertext })),
+      };
+    }
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    if (attachment) recipients.push(session.device_id);
     const draft = { text: message, attachment, attachmentType, body: {
       conversation_id: conversation, client_message_id: randomUUID(),
-      encryption_mode: 'E2EE', protocol_version: 1, device_set_version: claim.device_set_version,
-      envelopes: recipients.map(recipient_device_id => ({ recipient_device_id, ciphertext })),
+      encryption_mode: encryptionMode, protocol_version: 1, ...delivery,
       ...(attachment && { attachment_ids: [attachment] }),
     } };
     try {

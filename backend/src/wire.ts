@@ -19,6 +19,7 @@ type ClientFrame = {
     clientMessageId?: string; conversationId?: string; encryptionMode?: string; protocolVersion?: number;
     attachmentIds?: string[];
     direct?: { deviceSetVersion?: string; envelopes?: { recipientDeviceId?: string; ciphertext?: Uint8Array }[] };
+    cloudContent?: string;
   };
   messageDelivered?: { messageId?: string };
   messageRead?: { conversationId?: string; readThroughSeq?: string };
@@ -62,13 +63,17 @@ export function decodeCommand(data: Uint8Array) {
 
 function checkDelivery(data: Uint8Array) {
   const reader = protobuf.Reader.create(data);
-  let direct = false;
+  let seen = false;
   while (reader.pos < reader.len) {
     const tag = reader.uint32();
     if (tag >>> 3 === 7) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Group messaging is unavailable in this fixture.');
-    if (tag >>> 3 === 6) {
-      if (direct || (tag & 7) !== 2) throw invalid();
-      direct = true;
+    if (tag >>> 3 === 6 || tag >>> 3 === 8) {
+      if (seen || (tag & 7) !== 2) throw invalid();
+      seen = true;
+      if (tag >>> 3 === 8) {
+        utf8.decode(reader.bytes());
+        continue;
+      }
     }
     reader.skipType(tag & 7, 0, tag >>> 3);
   }
@@ -77,12 +82,13 @@ function checkDelivery(data: Uint8Array) {
 export function directFromWire(command: ClientFrame): SendMessage {
   const message = command.messageSend;
   if (command.sendWire) checkDelivery(command.sendWire);
-  if (!message?.direct) throw invalid();
+  if (!message || (!message.direct && message.cloudContent === undefined)) throw invalid();
   return {
     client_message_id: message.clientMessageId ?? '', conversation_id: message.conversationId ?? '',
     encryption_mode: message.encryptionMode ?? '', protocol_version: message.protocolVersion ?? 0,
-    attachment_ids: message.attachmentIds ?? [], device_set_version: message.direct.deviceSetVersion ?? '0',
-    envelopes: (message.direct.envelopes ?? []).map(e => ({
+    attachment_ids: message.attachmentIds ?? [], device_set_version: message.direct ? message.direct.deviceSetVersion ?? '0' : '',
+    ...(message.cloudContent !== undefined && { cloud_content: message.cloudContent }),
+    envelopes: (message.direct?.envelopes ?? []).map(e => ({
       recipient_device_id: e.recipientDeviceId ?? '', ciphertext: Buffer.from(e.ciphertext ?? []),
     })),
   };
@@ -129,6 +135,7 @@ export function eventFrame(event: StreamEvent) {
         ...(m.attachment_ids && { attachmentIds: m.attachment_ids }),
         ...(m.envelope && { envelope: { recipientDeviceId: m.envelope.recipient_device_id, ciphertext: m.envelope.ciphertext } }),
         ...(m.recalled_at && { recalledAt: timestamp(m.recalled_at) }),
+        ...(m.cloud_content !== undefined && { cloudContent: m.cloud_content }),
       } }, undefined, event);
     }
     case 'message.read': {

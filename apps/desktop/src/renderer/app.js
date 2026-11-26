@@ -330,21 +330,24 @@ function paintDirectoryItem(section, item, list) {
     control.className = 'row';
     if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
     const identity = node('div', 'row-primary');
-    const details = [item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
+    const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : '群聊';
+    const details = [mode, item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
     identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
     control.append(identity);
     if (item.unread_count) control.append(node('span', 'count', String(item.unread_count) + ' 条未读'));
     list.append(control);
   } else if (section === 'contacts') {
     const known = state.contacts.has(item.user_id);
-    const button = known ? makeButton('聊天', async () => {
-      const conversation = await call('open', item.user_id);
+    const openContact = async encryptionMode => {
+      const conversation = await call('open', { userId: item.user_id, encryptionMode });
       await openThread({ ...conversation, peer_user_id: item.user_id }, contactLabel(item.user_id));
-    }) : makeButton('申请', async () => {
+    };
+    const button = known ? makeButton('云聊天', () => openContact('CLOUD')) : makeButton('申请', async () => {
       await call('requestFriend', item.user_id);
       feedback('directory-feedback', '好友申请已发送。');
     });
     const controls = [button];
+    if (known) controls.push(makeButton('秘密聊天（联调）', () => openContact('E2EE')));
     if (known) controls.push(makeButton('移除', async () => {
       if (!window.confirm('移除该联系人？')) return;
       await call('removeContact', item.user_id);
@@ -505,7 +508,8 @@ async function openThread(conversation, label) {
   state.retryDraft = null;
   state.historyView++;
   element('thread-title').textContent = label;
-  element('thread-meta').textContent = conversation.type === 'DIRECT' ? '单聊' : '群聊';
+  element('thread-meta').textContent = conversation.type !== 'DIRECT' ? '群聊' :
+    conversation.encryption_mode === 'CLOUD' ? '云聊天 · 历史按账号同步' : '秘密聊天（联调）';
   element('workspace').dataset.thread = 'true';
   resetTimeline('加载消息…');
   element('history-more').hidden = true;
@@ -1719,7 +1723,7 @@ submit('composer', 'thread-feedback', async () => {
   const input = element('message');
   const conversationId = state.selected.conversation_id;
   try {
-    await call('send', { conversationId, message: input.value });
+    await call('send', { conversationId, message: input.value, encryptionMode: state.selected?.encryption_mode });
   } catch (error) {
     if (state.selected?.conversation_id === conversationId) state.retryDraft = await call('pending', conversationId);
     throw error;
@@ -1738,7 +1742,7 @@ click('send-attachment', 'thread-feedback', async () => {
     const picked = await call('pickAttachment', conversation);
     if (!picked) return;
     const poster = await extractPickedPoster(picked.videoUrl);
-    if (await call('sendAttachment', { conversationId: conversation, token: picked.token, poster }) &&
+    if (await call('sendAttachment', { conversationId: conversation, token: picked.token, poster, encryptionMode: state.selected?.encryption_mode }) &&
         state.selected?.conversation_id === conversation) await refreshHistory();
   } finally {
     if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;

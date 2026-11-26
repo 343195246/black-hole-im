@@ -720,12 +720,20 @@ class ImApi {
         body: {'decision': decision},
       );
 
-  Future<String> openDirect(Session session, String peer) async => stringField(
+  Future<String> openDirect(
+    Session session,
+    String peer, {
+    String encryptionMode = 'CLOUD',
+  }) async => stringField(
     await _request(
       'POST',
       '/v1/conversations',
       session: session,
-      body: {'type': 'DIRECT', 'peer_user_id': peer},
+      body: {
+        'type': 'DIRECT',
+        'peer_user_id': peer,
+        'encryption_mode': encryptionMode,
+      },
     ),
     'conversation_id',
   );
@@ -806,8 +814,19 @@ class ImApi {
     String conversation,
     String text, {
     String? attachmentId,
+    String encryptionMode = 'E2EE',
   }) async {
     await requireFixtureServer();
+    if (encryptionMode == 'CLOUD') {
+      return {
+        'client_message_id': fixtureUuid(),
+        'conversation_id': conversation,
+        'encryption_mode': encryptionMode,
+        'protocol_version': 1,
+        'cloud_content': text,
+        if (attachmentId != null) 'attachment_ids': [attachmentId],
+      };
+    }
     final keys = await _request(
       'POST',
       '/v1/keys/bundles/claim',
@@ -835,8 +854,7 @@ class ImApi {
               'recipient_device_id': stringField(device, 'device_id'),
               'ciphertext': payload,
             },
-        if (attachmentId != null)
-          {'recipient_device_id': session.deviceId, 'ciphertext': payload},
+        {'recipient_device_id': session.deviceId, 'ciphertext': payload},
       ],
     };
   }
@@ -906,6 +924,7 @@ class ImApi {
     String filename, {
     AttachmentProgress? onProgress,
     Uint8List? poster,
+    String encryptionMode = 'E2EE',
   }) async {
     await requireFixtureServer();
     if (plain.length > maxAttachmentSize)
@@ -945,7 +964,13 @@ class ImApi {
     );
     final payload =
         attachmentMarker + jsonEncode({...attachment.metadata, 'id': id});
-    return fixtureMessage(session, conversation, payload, attachmentId: id);
+    return fixtureMessage(
+      session,
+      conversation,
+      payload,
+      attachmentId: id,
+      encryptionMode: encryptionMode,
+    );
   }
 
   Future<Uint8List> downloadFixtureAttachment(
@@ -1037,6 +1062,7 @@ class ImApi {
   }
 
   String fixtureDraftText(JsonObject draft) {
+    if (draft['cloud_content'] case final String content) return content;
     final envelope = (draft['envelopes'] as List).first as JsonObject;
     return utf8.decode(base64Decode(stringField(envelope, 'ciphertext')));
   }
