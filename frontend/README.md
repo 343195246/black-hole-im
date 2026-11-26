@@ -13,7 +13,7 @@ npm --prefix frontend run dev
 
 开发服务器监听 `127.0.0.1:5173`，默认打开明确标识的演示数据。演示操作保留在当前页面内，刷新后恢复示例。通过页顶「查看接口模式」切换到真实 API，也可直接访问 `http://127.0.0.1:5173/?mode=live`。开发代理默认接到 `http://127.0.0.1:8080`，可用根目录 `.env` 中的 `ADMIN_API_TARGET` 修改地址。
 
-举报审核仍待接入同源 OIDC 会话。服务配置使用独立的配置管理员账号，菜单提供短信、恢复邮件、附件存储、消息推送的草稿、连接测试和启用版本。「消息推送」内分别管理 iOS APNs 与 Android FCM。通过 `?mode=live&section=services` 可直接打开实际配置入口。演示模式的测试操作不会联系服务商。
+实际举报审核通过同源 HTTPS 和 OIDC 登录，部署方式见[运营后台身份与审核权限](../docs/security/admin-access.md#部署配置)。服务配置使用独立的配置管理员账号，菜单提供短信、恢复邮件、附件存储、消息推送的草稿、连接测试和启用版本。「消息推送」内分别管理 iOS APNs 与 Android FCM。通过 `?mode=live&section=services` 可直接打开实际配置入口。演示模式的测试操作不会联系服务商。
 
 使用实际配置入口前，从仓库根目录运行 `npm --prefix backend run db:init` 应用迁移，在服务端设置配置管理员与主密钥，然后重启联调服务。 [配置与启动步骤](../docs/business-rules/service-configuration.md)
 

@@ -23,6 +23,10 @@ npm --prefix backend run db:init
 | [0005 后台授权与移动通知](../../backend/migrations/0005_admin_access_and_notifications.sql) | OIDC 主体、独立会话、逐应用审核授权、令牌代次和异步投递 |
 | [0006 服务配置](../../backend/migrations/0006_service_configuration.sql) | 短信、SMTP、MinIO 的草稿、测试结果和启用版本 |
 | [0007 消息推送配置](../../backend/migrations/0007_push_service_configuration.sql) | 将 APNs 和 FCM 纳入服务配置版本管理 |
+| [0008 同步保留索引](../../backend/migrations/0008_sync_retention_indexes.sql) | 支持按事件检查同步流引用及清理过期事件和快照 |
+| [0009 运营后台登录与授权](../../backend/migrations/0009_admin_login_flows.sql) | 一次性 OIDC 登录流程及带审计的授权和停用命令 |
+| [0010 附件存储配置版本](../../backend/migrations/0010_attachment_storage_revision.sql) | 新附件可绑定启用时的 MinIO 配置版本，存量附件继续使用本地存储 |
+| [0011 附件备份保留记录](../../backend/migrations/0011_attachment_backup_holds.sql) | 可登记备份所引用的已验证附件，回收任务跳过仍登记的附件 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 
@@ -53,7 +57,7 @@ Get-ChildItem backend/migrations -Filter '*.sql' | Sort-Object Name | ForEach-Ob
 | 移动推送 | 锁设备及当前会话，停用旧令牌代次并创建新代次。任务按事件、目标设备与令牌代次唯一。供应商返回失效时，只更新任务对应的代次 |
 | 已读、送达与自删 | 锁相应用户状态，已读用 `GREATEST` 推进，附带可见性校验。数据库唯一键分别去重设备送达及用户自删 |
 | 快照 | 在一致性事务中从数据库读授权视图和水位，并固定分页内容。每页重检授权，权限收缩时使快照失效 |
-| Outbox | `FOR UPDATE SKIP LOCKED` 领取到期事件，持久记录租约后释放锁再发送。完成写回按租约条件更新，重试始终使用原事件 ID |
+| Outbox | 网关唤醒任务通过 `FOR UPDATE SKIP LOCKED` 领取，事务内将任务完成与 PostgreSQL 通知一起提交。事务失败时原任务可重新领取，网关从持久流取事件 |
 
 全局锁顺序采用用户、设备、群、会话、附件、同步流。同层按规范化 ID 排序，从较高层发现更多资源时重新计算锁集合。所有相关变更须使用同一顺序。资源间完整性由带 `app_id` 的外键保证，发送资格、群容量、加密版本与当前授权设备集合还要在业务事务验证。
 

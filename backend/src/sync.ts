@@ -1,6 +1,7 @@
 import { Injectable, Module } from '@nestjs/common';
 import { Database, FixtureConfig, Tokens, fail, first, newId, required, type Principal, type Queryable } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
+import { outboxChannel } from './outbox.js';
 import { conversationList, loadMessage } from './projections.js';
 
 type SyncClaim = { App: string; Device: string; Position: bigint };
@@ -25,6 +26,7 @@ export class Sync {
       await tx.query('INSERT INTO im.sync_stream_items(app_id,user_id,position,event_id) VALUES($1,$2,$3,$4)', [app, user, last_position, id]);
     }
     await tx.query('INSERT INTO im.outbox_events(app_id,event_id) VALUES($1,$2)', [app, id]);
+    await tx.query("SELECT pg_notify($1,'ready')", [outboxChannel(app)]);
   }
 
   async items(p: Principal, after: bigint, limit: number) {
@@ -34,6 +36,10 @@ export class Sync {
       SELECT i.position,e.event_id,e.event_type AS event,e.occurred_at,e.target_id,e.metadata AS data FROM im.sync_stream_items i
       JOIN im.message_events e ON e.app_id=i.app_id AND e.event_id=i.event_id WHERE i.app_id=$1 AND i.user_id=$2
       AND i.position>$3 ORDER BY i.position LIMIT $4`, [app, p.user_id, after, limit + 1]);
+    // Read the floor after scanning so a concurrent prune cannot silently skip events.
+    const { min_resume_position } = await required<{ min_resume_position: string }>(q,
+      'SELECT min_resume_position FROM im.sync_streams WHERE app_id=$1 AND user_id=$2', [app, p.user_id]);
+    if (after < BigInt(min_resume_position)) throw fail(410, 'CURSOR_EXPIRED', 'Fetch a new snapshot.');
     const items: StreamEvent[] = [];
     for (const { position, target_id, ...event } of rows.slice(0, limit)) {
       after = BigInt(position);
@@ -74,9 +80,6 @@ export class Sync {
     const expired = () => fail(410, 'CURSOR_EXPIRED', 'Fetch a new snapshot.');
     const pass = this.tokens.unseal<SyncClaim>('sync', token);
     if (!pass || pass.App !== app || pass.Device !== p.device_id || typeof pass.Position !== 'bigint' || pass.Position < 0n) throw expired();
-    const { min_resume_position } = await required<{ min_resume_position: string }>(this.db.pool,
-      'SELECT min_resume_position FROM im.sync_streams WHERE app_id=$1 AND user_id=$2', [app, p.user_id]);
-    if (pass.Position < BigInt(min_resume_position)) throw expired();
     const { items, position, has_more } = await this.items(p, pass.Position, limit);
     return { items, next_cursor: this.cursor(p, position), has_more };
   }

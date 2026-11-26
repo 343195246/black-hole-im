@@ -19,3 +19,15 @@
 部署方通过受审计的运维命令按 `issuer`、`subject`、`app_id` 和权限授予或撤销。首期由部署角色管理授权。撤销对已登录会话的下一次请求生效，无需等待 Cookie 到期。停用运营身份同时终止其后台会话。证据访问、状态变更、授权变更及越权尝试，记录主体、应用、对象、动作、时间和结果。证据读取须在返回前写入审计记录，审计失败时拒绝返回正文。日志排除证据正文、会话令牌和身份提供方令牌。
 
 权限定稿与接受标准见 [后台接口](../api/v1.md#运营后台) 和 [验收用例](../acceptance/mvp.md#功能与故障场景)。
+
+## 部署配置
+
+设置 `IM_ADMIN_ORIGIN` 为管理台的完整 HTTPS 来源，设置 `IM_ADMIN_OIDC_ISSUER`、`IM_ADMIN_OIDC_CLIENT_ID` 和 `IM_ADMIN_OIDC_CLIENT_SECRET`。在身份提供方注册 `<来源>/admin/auth/callback`，采用授权码、PKCE S256 和客户端密钥认证，并为该应用启用 MFA。HTTPS 代理将 `/admin/auth/*` 和 `/v1/admin/*` 转发到同源后端。跨实例须使用同一签名密钥。需要审核的应用共用此签名密钥，以读取已有的证据密文。
+
+应用数据库迁移后，部署角色可使用以下命令。传入身份提供方 ID Token 的 `iss` 和 `sub`，应用需已由服务端初始化。函数默认仅数据库所有者可执行。授权给非所有者时，还需配置其数据库权限，后台运行角色无需获得这些运维权限。
+
+```sql
+SELECT im.set_admin_grant('https://id.example.com', 'subject-id', 'local', 'REPORT_READ', true);
+SELECT im.set_admin_grant('https://id.example.com', 'subject-id', 'local', 'REPORT_EVIDENCE_READ', false);
+SELECT im.disable_admin_subject('https://id.example.com', 'subject-id');
+```

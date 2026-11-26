@@ -40,6 +40,17 @@ export class ServiceConfigAdmin {
 
   private get app() { return this.config.app; }
 
+  async attachmentStorage(q: Queryable, revision?: number) {
+    const row = await first<Revision>(q, `SELECT revision,settings,credential FROM im.service_config_revisions
+      WHERE app_id=$1 AND kind='minio' AND
+        (($2::integer IS NULL AND active) OR (revision=$2 AND enabled_at IS NOT NULL))`, [this.app, revision ?? null]);
+    if (!row) {
+      if (revision !== undefined) throw fail(503, 'CONFIG_CREDENTIAL_UNAVAILABLE', 'The attachment storage is unavailable.');
+      return null;
+    }
+    return { revision: row.revision, settings: row.settings, credential: this.readCredential('minio', row) };
+  }
+
   private available() {
     if (!this.user || !/^\$2[aby]\$1[0-4]\$[./A-Za-z0-9]{53}$/.test(this.passwordHash) || this.key.length !== 32) {
       throw fail(503, 'SERVICE_ADMIN_UNAVAILABLE', 'Configure a service administrator and encryption key.');

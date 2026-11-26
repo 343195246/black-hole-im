@@ -2,9 +2,10 @@ import { Module, OnModuleDestroy } from '@nestjs/common';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { OnGatewayConnection, WebSocketGateway } from '@nestjs/websockets';
 import { WebSocket, type RawData, type ServerOptions } from 'ws';
-import { Database, identifier, invalid, payloadLimit, type Principal } from './core.js';
+import { ApiError, Database, identifier, invalid, payloadLimit, type Principal } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { Messages, MessagesModule } from './messages.js';
+import { Outbox, OutboxModule } from './outbox.js';
 import { Sync, SyncModule } from './sync.js';
 import { ackFrame, decodeCommand, directFromWire, errorFrame, eventFrame, frame } from './wire.js';
 
@@ -28,7 +29,7 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
   private readonly sockets = new Set<WebSocket>();
 
   constructor(private readonly db: Database, private readonly identity: Identity,
-    private readonly messages: Messages, private readonly sync: Sync) {}
+    private readonly messages: Messages, private readonly sync: Sync, private readonly outbox: Outbox) {}
 
   onModuleDestroy() {
     for (const socket of this.sockets) socket.terminate();
@@ -43,6 +44,8 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
     let queuedBytes = 0;
     let queuedCommands = 0;
     let polling = false;
+    let wakePending = false;
+    let unsubscribe: (() => void) | undefined;
     let poll: ReturnType<typeof setInterval> | undefined;
     let idle: ReturnType<typeof setTimeout> | undefined;
     const deadline = setTimeout(() => socket.terminate(), 5000);
@@ -60,22 +63,38 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
     };
 
     const deliverEvents = async () => {
-      if (polling || !principal || !live()) return;
+      if (!principal || !live()) return;
+      if (polling) {
+        wakePending = true;
+        return;
+      }
       polling = true;
       try {
         await this.identity.authenticate(token, true);
-        const batch = await this.sync.items(principal, position, 50);
-        for (const item of batch.items) send(eventFrame(item));
-        position = batch.position;
+        try {
+          const batch = await this.sync.items(principal, position, 50);
+          for (const item of batch.items) send(eventFrame(item));
+          position = batch.position;
+          wakePending ||= batch.has_more;
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== 'CURSOR_EXPIRED') throw error;
+          position = await this.sync.position(this.db.pool, principal);
+          send(frame({ syncRequired: { reason: 'CURSOR_EXPIRED' } }));
+        }
       } catch {
         if (live()) socket.close(1008, 'Session unavailable');
       } finally {
         polling = false;
+        if (wakePending && live()) {
+          wakePending = false;
+          setImmediate(() => void deliverEvents());
+        }
       }
     };
 
     socket.on('close', () => {
       this.sockets.delete(socket);
+      unsubscribe?.();
       clearTimeout(deadline);
       clearTimeout(idle);
       clearInterval(poll);
@@ -118,6 +137,7 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
             clearTimeout(deadline);
             send(frame({ connectionAuthenticated: { deviceId: p.device_id, heartbeatIntervalMs: 25000 } }, request));
             send(frame({ syncRequired: { reason: 'RECONNECT' } }));
+            unsubscribe = this.outbox.subscribe(p.user_id, () => void deliverEvents());
             poll = setInterval(() => void deliverEvents(), 1000);
           } catch (error) {
             send(errorFrame(error, request));
@@ -175,5 +195,5 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
   }
 }
 
-@Module({ imports: [IdentityModule, MessagesModule, SyncModule], providers: [MessageGateway] })
+@Module({ imports: [IdentityModule, MessagesModule, SyncModule, OutboxModule], providers: [MessageGateway] })
 export class GatewayModule {}

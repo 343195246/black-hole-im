@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import readRawBody from 'raw-body';
 import { map } from 'rxjs';
+import { Admin, AdminModule } from './admin.js';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, invalid, newId, notImplemented, pageLimit, payloadLimit,
   sqlState, unauthorized, unavailable, type Principal,
@@ -502,6 +503,12 @@ const uploadInput = fields({ conversation_id: string, ciphertext_size: integer, 
 const completeInput = fields({ object_version_id: string });
 
 function mediaOrigin(req: Request) {
+  const configured = process.env.IM_MEDIA_ORIGIN;
+  if (configured) {
+    const origin = URL.parse(configured);
+    if (origin?.protocol !== 'https:' || origin.origin !== configured) throw unavailable();
+    return configured;
+  }
   const host = req.get('host');
   if (!host || !/^(?:localhost|127\.[0-9.]+|10\.0\.2\.2|\[::1\])(?::[0-9]+)?$/i.test(host)) throw invalid();
   return 'http://' + host;
@@ -582,6 +589,57 @@ class ServiceConfigController {
   }
 }
 
+@Controller('admin/auth')
+class AdminAuthController {
+  constructor(private readonly admin: Admin) {}
+
+  @Get('login') @Header('Cache-Control', 'no-store') @Header('Referrer-Policy', 'no-referrer')
+  login(@Res() res: Response) {
+    return this.admin.login(res);
+  }
+
+  @Get('callback') @Header('Cache-Control', 'no-store') @Header('Referrer-Policy', 'no-referrer')
+  callback(@Req() req: Request, @Res() res: Response, @QueryParams() query: URLSearchParams) {
+    return this.admin.callback(req, res, query);
+  }
+}
+
+@Controller('v1/admin')
+class AdminController {
+  constructor(private readonly admin: Admin) {}
+
+  @Get('session')
+  session(@Req() req: Request) {
+    return this.admin.current(req);
+  }
+
+  @Delete('session') @HttpCode(204)
+  logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    return this.admin.logout(req, res);
+  }
+
+  @Get('reports')
+  list(@Req() req: Request, @QueryParams() query: URLSearchParams) {
+    return this.admin.list(req, query);
+  }
+
+  @Get('reports/:id')
+  detail(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string) {
+    return this.admin.detail(req, query.get('app_id') || '', id);
+  }
+
+  @Get('reports/:id/evidence')
+  evidence(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string) {
+    return this.admin.evidence(req, query.get('app_id') || '', id);
+  }
+
+  @Patch('reports/:id')
+  review(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
+    @JsonBody(fields({ status: string, resolution_note: string })) body: { status: string; resolution_note: string }) {
+    return this.admin.review(req, query.get('app_id') || '', id, body);
+  }
+}
+
 @Controller()
 class StatusController {
   constructor(private readonly config: FixtureConfig, private readonly db: Database) {}
@@ -612,8 +670,8 @@ class StatusController {
 }
 
 @Module({
-  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule],
-  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, StatusController],
+  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule],
+  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, StatusController],
   providers: [
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },

@@ -431,7 +431,27 @@ assert.ok(version);
 const complete = '/v1/media/uploads/' + upload.attachment_id + '/complete';
 await request(complete, { method: 'POST', token: sender.token, status: 409,
   body: { object_version_id: 'invalid-version' } });
-await request(complete, { method: 'POST', token: sender.token, body: { object_version_id: version } });
+if (version === upload.attachment_id) {
+  await request(complete, { method: 'POST', token: sender.token, body: { object_version_id: version } });
+} else {
+  const again = await transfer(attachment);
+  assert.equal(again.status, 200);
+  const secondVersion = again.headers.get('x-amz-version-id');
+  assert.ok(secondVersion && secondVersion !== version);
+  await again.arrayBuffer();
+  const versions = [version, secondVersion];
+  const responses = await Promise.all(versions.map(object_version_id => fetch(new URL(complete, base), {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + sender.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ object_version_id }),
+    signal: AbortSignal.timeout(5000),
+  })));
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+  await Promise.all(responses.map(response => response.arrayBuffer()));
+  const chosen = responses.findIndex(response => response.status === 200);
+  await request(complete, { method: 'POST', token: sender.token, body: { object_version_id: versions[chosen] } });
+  await request(complete, { method: 'POST', token: sender.token, status: 409, body: { object_version_id: versions[1 - chosen] } });
+}
 const download = '/v1/media/attachments/' + upload.attachment_id + '/download';
 await request(download, { token: recipient.token, status: 404 });
 const withAttachment = {

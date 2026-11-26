@@ -176,7 +176,8 @@ export class Messages {
       if (req.attachment_ids.length) {
         const bound = await tx.query(`UPDATE im.message_attachments SET message_id=$5
           WHERE app_id=$1 AND conversation_id=$2 AND uploader_device_id=$3 AND id=ANY($4::text[])
-          AND state='READY' AND object_version_id=id AND message_id IS NULL AND expires_at>now()`,
+          AND state='READY' AND object_version_id IS NOT NULL
+          AND (storage_revision IS NOT NULL OR object_version_id=id) AND message_id IS NULL AND expires_at>now()`,
         [app, d.id, p.device_id, req.attachment_ids, id]);
         if (bound.rowCount !== req.attachment_ids.length) throw fail(409, 'ATTACHMENT_NOT_READY', 'Attachment unavailable.');
       }
