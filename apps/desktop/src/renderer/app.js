@@ -170,6 +170,7 @@ function setAuth(view) {
   element('auth-title').textContent = { login: '登录', register: '手机号注册', verify: '验证登录设备' }[view];
   element('toggle-auth').textContent = view === 'register' ? '返回登录' : '使用手机号注册';
   element('logout').hidden = !state.account;
+  element('my-profile').hidden = true;
   element('manage-recovery').hidden = true;
   element('forgot-password').hidden = view !== 'login' || !state.mode.fixtures;
   feedback('auth-feedback');
@@ -189,6 +190,7 @@ function showAccount(result) {
   element('verify-panel').hidden = true;
   element('workspace').hidden = false;
   element('logout').hidden = false;
+  element('my-profile').hidden = false;
   element('manage-recovery').hidden = !state.mode.fixtures;
   void selectSection('conversations');
   if (window.blackhole?.startRealtime) void call('startRealtime').catch(() => {});
@@ -318,7 +320,7 @@ async function refreshSection() {
 
 function conversationLabel(item) {
   return item.type === 'DIRECT'
-    ? state.contacts.get(item.peer_user_id)?.username || item.peer_username || '用户名暂不可用'
+    ? state.contacts.get(item.peer_user_id)?.display_name || state.contacts.get(item.peer_user_id)?.username || item.peer_username || '用户名暂不可用'
     : item.group_name || '群聊';
 }
 
@@ -432,6 +434,7 @@ function paintDirectoryItem(section, item, list) {
       await call('blockContact', item.user_id);
       await refreshSection();
     }));
+    controls.push(makeButton('资料', () => openProfile(item.user_id)));
     controls.push(makeButton('举报', async () => openReport('USER', item.user_id, item.display_name || item.username)));
     row(list, item.display_name || item.username, item.display_name ? '@' + item.username : '', controls);
   } else if (section === 'blocks') {
@@ -674,6 +677,7 @@ async function openThread(conversation, label) {
     return;
   }
   element('attachment-upload-progress').hidden = true;
+  clearVoiceComposer();
   state.selected = { ...conversationSettings.get(conversation.conversation_id), ...conversation };
   setReply(null);
   updateSelectedConversation();
@@ -714,6 +718,7 @@ async function openThread(conversation, label) {
 function updateThreadRoom() {
   const conversation = state.selected;
   element('thread-room').hidden = !conversation?.group_id;
+  element('thread-profile').hidden = !conversation?.peer_user_id;
   element('thread-parent').hidden = !conversation?.parent;
   element('thread-parent').textContent = conversation?.reply_to ? '返回频道' : '返回群聊';
   element('thread-origin').hidden = !conversation?.reply_to;
@@ -722,6 +727,7 @@ function updateThreadRoom() {
   element('composer').hidden = !state.mode.fixtures || !conversation ||
     (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || conversation.can_send === false));
   sendingAllowed = !element('composer').hidden;
+  if (!sendingAllowed) clearVoiceComposer();
   element('send-message').textContent = conversation?.type === 'CHANNEL' ? '发布' : '发送';
 }
 
@@ -1243,7 +1249,7 @@ document.addEventListener('pointerdown', () => {
 });
 
 function showTransfer(box, { kind, direction, phase, percent }) {
-  const type = kind === 'video' ? '视频' : kind === 'image' ? '图片' : '文件';
+  const type = kind === 'voice' ? '语音' : kind === 'video' ? '视频' : kind === 'image' ? '图片' : '文件';
   const action = direction === 'upload' ? '上传' : '下载';
   const message = phase === 'prepare' ? '准备' + action + type :
     phase === 'confirm' ? (direction === 'upload' ? '正在确认' + type : '正在解密' + type) :
@@ -1295,6 +1301,10 @@ window.blackhole?.onAttachmentProgress?.(event => {
 });
 
 function addAttachment(item, attachment) {
+  if (attachment.voiceDuration) {
+    addVoiceMessage(item, attachment);
+    return;
+  }
   const video = attachment.type?.startsWith('video/');
   const image = attachment.type?.startsWith('image/');
   const media = video || image;
@@ -1670,6 +1680,7 @@ function applyConversationSettings(data) {
 }
 
 function leaveRoomThread() {
+  clearVoiceComposer();
   state.selected = null;
   state.historyView++;
   state.messages.clear();
@@ -1823,6 +1834,8 @@ click('activate-device', 'auth-feedback', async () => showAccount(await call('ac
 click('check-device', 'auth-feedback', async () => showAccount(await call('verification')));
 click('logout', 'auth-feedback', async () => {
   closeMediaViewer();
+  clearVoiceComposer();
+  if (element('profile-dialog').open) element('profile-dialog').close();
   if (element('report-dialog').open) element('report-dialog').close();
   if (element('recovery-dialog').open) closeRecovery();
   if (element('group-dialog').open) element('group-dialog').close();
@@ -1969,6 +1982,7 @@ submit('join-room', 'directory-feedback', async fields => {
   await openGroup(room.group_id);
 });
 click('thread-room', 'thread-feedback', async () => { if (state.selected?.group_id) await openGroup(state.selected.group_id); });
+click('thread-profile', 'thread-feedback', () => openProfile(state.selected.peer_user_id));
 click('thread-parent', 'thread-feedback', async () => {
   const parent = state.selected?.parent;
   if (parent) await openThread(parent, parent.label);
@@ -2099,6 +2113,8 @@ for (const field of ['pinned', 'muted']) {
 }
 click('back', 'thread-feedback', async () => {
   closeMediaViewer();
+  clearVoiceComposer();
+  releaseVoiceMessage();
   element('workspace').dataset.thread = 'false';
   const selected = element('directory-list').querySelector('[aria-current="true"]');
   (selected || element('directory-title')).focus({ preventScroll: true });
@@ -2213,6 +2229,295 @@ click('send-attachment', 'thread-feedback', async () => {
     if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;
   }
 });
+let profileView;
+
+async function openProfile(userId) {
+  if (voiceDraft && !voiceDraft.bytes) clearVoiceComposer();
+  voicePreview.pause();
+  activeVoice?.player.pause();
+  const dialog = element('profile-dialog');
+  const view = { userId, account: state.account };
+  profileView = view;
+  element('profile-title').textContent = userId ? '用户资料' : '我的个人资料';
+  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile']) element(id).hidden = true;
+  if (!dialog.open) dialog.showModal();
+  feedback('profile-feedback', '正在加载资料…');
+  try {
+    const profile = await call('profile', userId);
+    if (profileView !== view || !dialog.open || view.account !== state.account) return;
+    showProfile(view, profile);
+    feedback('profile-feedback');
+  } catch (error) {
+    if (profileView !== view || !dialog.open) return;
+    feedback('profile-feedback', errors[error.message] ?? '无法加载资料。', true);
+    element('retry-profile').hidden = false;
+  }
+}
+
+function showProfile(view, profile) {
+  view.profile = profile;
+  view.photo = profile.avatar_png || '';
+  view.photoChanged = false;
+  const name = profile.display_name || profile.username;
+  element('profile-name').textContent = name;
+  element('profile-username').textContent = '@' + profile.username;
+  element('profile-bio').textContent = profile.bio || '暂无个人简介';
+  element('profile-bio').hidden = !view.userId;
+  element('profile-identity').hidden = false;
+  showProfilePhoto(view.photo, name);
+  if (!view.userId) {
+    const form = element('profile-form');
+    form.elements.display_name.value = name;
+    form.elements.bio.value = profile.bio;
+    form.hidden = false;
+  }
+}
+
+function showProfilePhoto(photo, name = element('profile-name').textContent) {
+  const avatar = element('profile-avatar');
+  setAvatar(avatar, name, false);
+  if (photo) {
+    const image = node('img');
+    image.alt = '';
+    image.src = 'data:image/png;base64,' + photo;
+    avatar.replaceChildren(image);
+  }
+  element('remove-profile-photo').hidden = !photo;
+}
+
+click('my-profile', 'auth-feedback', () => openProfile());
+click('retry-profile', 'profile-feedback', () => openProfile(profileView?.userId));
+element('profile-close').addEventListener('click', () => element('profile-dialog').close());
+element('choose-profile-photo').addEventListener('click', () => element('profile-photo').click());
+element('remove-profile-photo').addEventListener('click', () => {
+  profileView.photo = '';
+  profileView.photoChanged = true;
+  showProfilePhoto('');
+});
+element('profile-photo').addEventListener('change', async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  const view = profileView;
+  const save = element('save-profile');
+  save.disabled = true;
+  try {
+    if (file.size > 10_000_000) throw new Error();
+    const image = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement('canvas');
+      const crop = Math.min(image.width, image.height);
+      canvas.width = canvas.height = 96;
+      canvas.getContext('2d').drawImage(image, (image.width - crop) / 2, (image.height - crop) / 2,
+        crop, crop, 0, 0, 96, 96);
+      let photo = canvas.toDataURL('image/png').split(',')[1];
+      if (photo.length > 43692) {
+        canvas.width = canvas.height = 64;
+        canvas.getContext('2d').drawImage(image, (image.width - crop) / 2, (image.height - crop) / 2,
+          crop, crop, 0, 0, 64, 64);
+        photo = canvas.toDataURL('image/png').split(',')[1];
+      }
+      if (profileView !== view || !element('profile-dialog').open) return;
+      view.photo = photo;
+      view.photoChanged = true;
+      showProfilePhoto(photo);
+      feedback('profile-feedback');
+    } finally {
+      image.close();
+    }
+  } catch {
+    if (profileView === view) feedback('profile-feedback', '无法读取图片，请选择 10 MB 以内的 PNG、JPEG 或 WebP。', true);
+  } finally {
+    save.disabled = false;
+  }
+});
+submit('profile-form', 'profile-feedback', async fields => {
+  const view = profileView;
+  if (!element('profile-dialog').open || view.userId) return;
+  const patch = {};
+  const name = fields.display_name.trim();
+  const bio = fields.bio.trim();
+  if (name !== (view.profile.display_name || view.profile.username)) patch.display_name = name;
+  if (bio !== view.profile.bio) patch.bio = bio;
+  if (view.photoChanged) patch.avatar_png = view.photo;
+  if (!Object.keys(patch).length) return;
+  const form = element('profile-form');
+  form.inert = true;
+  try {
+    const profile = await call('updateProfile', patch);
+    if (profileView !== view || !element('profile-dialog').open || view.account !== state.account) return;
+    showProfile(view, profile);
+    feedback('profile-feedback', '资料已保存。');
+  } finally {
+    form.inert = false;
+  }
+});
+
+let voiceDraft;
+let activeVoice;
+const voicePreview = element('voice-preview');
+
+function clearVoiceComposer() {
+  const draft = voiceDraft;
+  voiceDraft = undefined;
+  clearInterval(draft?.timer);
+  draft?.stream?.getTracks().forEach(track => track.stop());
+  voicePreview.pause();
+  voicePreview.removeAttribute('src');
+  voicePreview.load();
+  if (draft?.url) URL.revokeObjectURL(draft.url);
+  element('compose-controls').hidden = element('compose-hint').hidden = false;
+  element('voice-composer').hidden = true;
+}
+
+function releaseVoiceMessage() {
+  if (!activeVoice) return;
+  const { player, button, url } = activeVoice;
+  activeVoice = undefined;
+  player.pause();
+  player.remove();
+  button.hidden = false;
+  if (url) URL.revokeObjectURL(url);
+}
+
+function addVoiceMessage(item, attachment) {
+  const row = node('div', 'voice-message');
+  const button = makeButton('播放语音', async () => {
+    if (voiceDraft && !voiceDraft.bytes) return;
+    voicePreview.pause();
+    releaseVoiceMessage();
+    const player = node('audio');
+    player.controls = true;
+    player.setAttribute('aria-label', '语音消息');
+    const playback = { player, button };
+    activeVoice = playback;
+    try {
+      const file = await call('previewAttachment', attachment.id);
+      if (activeVoice !== playback || !row.isConnected) return;
+      playback.url = URL.createObjectURL(new Blob([file.bytes], { type: 'audio/wav' }));
+      player.src = playback.url;
+      player.addEventListener('error', () => {
+        if (activeVoice !== playback) return;
+        releaseVoiceMessage();
+        feedback('thread-feedback', '无法播放语音，请重试。', true);
+      });
+      row.prepend(player);
+      button.hidden = true;
+      await player.play();
+    } catch (error) {
+      if (activeVoice !== playback) return;
+      releaseVoiceMessage();
+      throw error;
+    }
+  }, 'thread-feedback');
+  row.append(button, node('span', 'meta', voiceTime(attachment.voiceDuration)));
+  item.append(row);
+}
+
+new MutationObserver(() => {
+  if (activeVoice && !activeVoice.button.isConnected) releaseVoiceMessage();
+}).observe(timeline, { childList: true, subtree: true });
+
+function endVoiceRecording() {
+  const draft = voiceDraft;
+  if (draft?.recorder?.state === 'recording') draft.recorder.stop();
+  clearInterval(draft?.timer);
+  element('stop-voice').hidden = true;
+  element('recording-time').textContent = '正在准备试听…';
+}
+
+click('record-voice', 'thread-feedback', async () => {
+  if (!sendingAllowed || voiceDraft || element('message').readOnly) return;
+  releaseVoiceMessage();
+  const draft = { conversation: state.selected };
+  voiceDraft = draft;
+  element('compose-controls').hidden = element('compose-hint').hidden = true;
+  element('voice-composer').hidden = false;
+  element('recording-time').textContent = '正在连接麦克风…';
+  element('stop-voice').hidden = element('send-voice').hidden = voicePreview.hidden = true;
+  element('cancel-voice').focus();
+  try {
+    draft.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+    if (voiceDraft !== draft) {
+      draft.stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    const recorder = new MediaRecorder(draft.stream, { audioBitsPerSecond: 32000 });
+    draft.recorder = recorder;
+    const chunks = [];
+    recorder.ondataavailable = event => chunks.push(event.data);
+    recorder.onerror = () => {
+      if (voiceDraft !== draft) return;
+      clearVoiceComposer();
+      feedback('thread-feedback', '录音中断，请重试。', true);
+    };
+    recorder.onstop = async () => {
+      if (voiceDraft !== draft) return;
+      clearInterval(draft.timer);
+      draft.stream.getTracks().forEach(track => track.stop());
+      try {
+        const audio = await voiceWav(new Blob(chunks, { type: recorder.mimeType }));
+        if (voiceDraft !== draft) return;
+        Object.assign(draft, audio);
+        draft.url = URL.createObjectURL(new Blob([audio.bytes], { type: 'audio/wav' }));
+        voicePreview.src = draft.url;
+        voicePreview.hidden = element('send-voice').hidden = false;
+        element('recording-time').textContent = voiceTime(draft.duration);
+        element('stop-voice').hidden = true;
+        element('send-voice').focus();
+      } catch (error) {
+        if (voiceDraft !== draft) return;
+        clearVoiceComposer();
+        feedback('thread-feedback', error.message === 'VOICE_TOO_SHORT' ? '录音太短，请重试。' : '无法读取录音，请重试。', true);
+      }
+    };
+    recorder.start(250);
+    const started = performance.now();
+    element('recording-time').textContent = '录音中 0:00';
+    element('stop-voice').hidden = false;
+    draft.timer = setInterval(() => {
+      const elapsed = performance.now() - started;
+      if (elapsed >= voiceLimitMs) endVoiceRecording();
+      else element('recording-time').textContent = '录音中 ' + voiceTime(elapsed);
+    }, 100);
+  } catch {
+    if (voiceDraft !== draft) return;
+    clearVoiceComposer();
+    feedback('thread-feedback', '无法启用麦克风，请检查系统权限和输入设备。', true);
+  }
+});
+element('cancel-voice').addEventListener('click', () => {
+  clearVoiceComposer();
+  element('record-voice').focus();
+});
+element('stop-voice').addEventListener('click', endVoiceRecording);
+voicePreview.addEventListener('play', releaseVoiceMessage);
+click('send-voice', 'thread-feedback', async () => {
+  const draft = voiceDraft;
+  const selected = state.selected;
+  if (!sendingAllowed || !draft?.bytes || draft.conversation !== selected) return;
+  element('cancel-voice').disabled = true;
+  voicePreview.pause();
+  try {
+    await call('sendVoice', { ...draftRoom(selected), bytes: draft.bytes, duration: draft.duration,
+      encryptionMode: selected.encryption_mode, replyTo: selected.reply_to || state.replyTo,
+      topicId: selected.topic_id || state.replyTopic });
+    if (voiceDraft !== draft) return;
+    clearVoiceComposer();
+    setReply(null);
+    await refreshHistory();
+  } finally {
+    element('cancel-voice').disabled = false;
+    if (state.selected === selected) element('attachment-upload-progress').hidden = true;
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
+  if (voiceDraft && !voiceDraft.bytes) clearVoiceComposer();
+  voicePreview.pause();
+  activeVoice?.player.pause();
+});
+
 element('close-attachment-preview').addEventListener('click', () => element('attachment-preview').close());
 element('zoom-viewer-image').addEventListener('click', toggleViewerZoom);
 element('attachment-preview').addEventListener('close', event => {

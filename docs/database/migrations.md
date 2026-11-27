@@ -28,6 +28,9 @@ npm --prefix backend run db:init
 | [0010 附件存储配置版本](../../backend/migrations/0010_attachment_storage_revision.sql) | 新附件可绑定启用时的 MinIO 配置版本，存量附件继续使用本地存储 |
 | [0011 附件备份保留记录](../../backend/migrations/0011_attachment_backup_holds.sql) | 可登记备份所引用的已验证附件，回收任务跳过仍登记的附件 |
 | [0012 云单聊](../../backend/migrations/0012_cloud_direct_messages.sql) | 单聊按模式唯一，新增云消息加密正文，存量会话与消息沿用 E2EE 模式 |
+| [0013 云群与频道](../../backend/migrations/0013_cloud_rooms.sql) | 云群、频道和邀请链接 |
+| [0014 会话话题与入群审批](../../backend/migrations/0014_room_topics_and_requests.sql) | 群话题、消息回复及入群审批 |
+| [0015 用户个人资料](../../backend/migrations/0015_user_profiles.sql) | 增加个人简介与头像字段，已有账号默认简介为空且无新头像 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

@@ -11,6 +11,8 @@ import 'api/im_api.dart';
 import 'api/fixture_attachment.dart';
 import 'api/realtime.dart';
 import 'attachment_message.dart';
+import 'user_profile.dart';
+import 'voice_message.dart';
 
 part 'group_management.dart';
 part 'report_dialog.dart';
@@ -947,19 +949,25 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     if (mounted) await _reload();
   }
 
+  String _profileLabel(JsonObject row) => _usernameLabel(
+    row['display_name'],
+    fallback: _usernameLabel(row['username']),
+  );
+
   Future<void> _openContactChat(JsonObject row, String mode) =>
       _action(() async {
         final user = stringField(row, 'user_id');
         final id = await api.openDirect(session, user, encryptionMode: mode);
         if (mounted) {
-          await _chat(
-            id,
-            _usernameLabel(row['username']),
-            peer: user,
-            encryptionMode: mode,
-          );
+          await _chat(id, _profileLabel(row), peer: user, encryptionMode: mode);
         }
       }, '会话已更新');
+
+  Future<void> _openProfile([String? user]) => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) => UserProfilePage(api: api, session: session, user: user),
+    ),
+  );
 
   Future<void> _openGroup(String id, {bool channel = false}) async {
     FocusScope.of(context).unfocus();
@@ -1264,7 +1272,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 rows: _results!,
                 empty: '未找到用户',
                 builder: (row) => ListTile(
-                  title: Text(_usernameLabel(row['username'])),
+                  title: Text(_profileLabel(row)),
+                  onTap: () => _openProfile(stringField(row, 'user_id')),
                   trailing: TextButton(
                     onPressed: () => _action(
                       () => api.invite(session, stringField(row, 'user_id')),
@@ -1359,6 +1368,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             ),
           ],
           if (_tab == 2) ...[
+            _settingsTile(Icons.person_outline, '个人资料', () => _openProfile()),
             _settingsTile(Icons.block_outlined, '黑名单', () {
               Navigator.of(context).push<void>(
                 MaterialPageRoute(
@@ -1535,11 +1545,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 case 1:
                   final user = stringField(row, 'user_id');
                   return ListTile(
-                    leading: _ChatAvatar(_usernameLabel(row['username'])),
-                    title: Text(_usernameLabel(row['username'])),
+                    leading: _ChatAvatar(_profileLabel(row)),
+                    title: Text(_profileLabel(row)),
                     trailing: PopupMenuButton<String>(
                       tooltip: '联系人操作',
                       onSelected: (operation) => switch (operation) {
+                        '资料' => _openProfile(user),
                         '秘密聊天' => _openContactChat(row, 'E2EE'),
                         '举报用户' => _openReport(
                           context,
@@ -1551,6 +1562,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         _ => _contactAction(user, operation),
                       },
                       itemBuilder: (_) => const [
+                        PopupMenuItem(value: '资料', child: Text('查看资料')),
                         PopupMenuItem(value: '秘密聊天', child: Text('打开秘密聊天（联调）')),
                         PopupMenuItem(value: '移除好友', child: Text('移除好友')),
                         PopupMenuItem(value: '拉黑', child: Text('拉黑')),
@@ -2010,6 +2022,7 @@ class _ConversationState extends State<_Conversation>
   final _historyScroll = ScrollController();
   final _ownMessages = <String, String>{};
   final _inlinePlayback = InlineVideoPlayback();
+  final _voicePlayback = ValueNotifier<Object?>(null);
   final _messageIndex = <String, JsonObject>{};
   final _messageChanges = <String, JsonObject?>{};
   bool _changingMessage = false;
@@ -2044,6 +2057,7 @@ class _ConversationState extends State<_Conversation>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _inlinePlayback.setForeground(state == AppLifecycleState.resumed);
+    if (state == AppLifecycleState.paused) _voicePlayback.value = null;
   }
 
   @override
@@ -2077,6 +2091,7 @@ class _ConversationState extends State<_Conversation>
     unawaited(_realtimeSubscription?.cancel());
     _readTimer?.cancel();
     _inlinePlayback.dispose();
+    _voicePlayback.dispose();
     _composer.dispose();
     _historyScroll.dispose();
     super.dispose();
@@ -2363,40 +2378,46 @@ class _ConversationState extends State<_Conversation>
     };
   }
 
-  Future<void> _send({FileType? pick}) async {
+  Future<bool> _send({FileType? pick, VoiceDraft? voice}) async {
     final message = _composer.text.trim();
     if (!_fixture ||
         !_canSend ||
         _sending ||
-        (_pending == null && message.isEmpty && pick == null))
-      return;
+        (_pending == null && message.isEmpty && pick == null && voice == null))
+      return false;
     setState(() => _sending = true);
     try {
-      if (_pending == null && pick != null) {
-        final file = await FilePicker.pickFile(type: pick);
-        if (file == null || !mounted) return;
-        final type = attachmentMediaType(file.name);
+      if (_pending == null && (pick != null || voice != null)) {
+        final file = pick == null
+            ? null
+            : await FilePicker.pickFile(type: pick);
+        if (!mounted || file == null && voice == null) return false;
+        final filename = file?.name ?? '语音.wav';
+        final type = attachmentMediaType(filename);
         setState(() {
-          _uploadKind = type?.startsWith('image/') == true
+          _uploadKind = voice != null
+              ? '语音'
+              : type?.startsWith('image/') == true
               ? '图片'
               : type?.startsWith('video/') == true
               ? '视频'
               : '文件';
           _uploadPercent = null;
         });
-        final size = await file.length();
+        final size = voice?.bytes.length ?? await file!.length();
         if (size != null && size > maxAttachmentSize)
           throw const ImApiError('PAYLOAD_TOO_LARGE');
-        final poster = type?.startsWith('video/') == true
+        final poster = file != null && type?.startsWith('video/') == true
             ? await _videoPoster(file.path)
             : null;
-        final bytes = await file.readAsBytes();
+        final bytes = voice?.bytes ?? await file!.readAsBytes();
         _pending = await widget.api.prepareFixtureAttachment(
           widget.session,
           widget.id,
           bytes,
-          file.name,
+          filename,
           poster: poster,
+          voiceDurationMs: voice?.durationMs,
           encryptionMode: widget.encryptionMode,
           replyTo: _discussionPost ?? _reply?['message_id'] as String?,
           topicId: _topicId ?? _reply?['topic_id'] as String?,
@@ -2421,7 +2442,7 @@ class _ConversationState extends State<_Conversation>
         body,
         scope: _draftScope,
       );
-      if (!mounted) return;
+      if (!mounted) return true;
       if (body['attachment_ids'] == null)
         _ownMessages[stringField(ack, 'message_id')] = widget.api
             .fixtureDraftText(body);
@@ -2431,8 +2452,9 @@ class _ConversationState extends State<_Conversation>
         if (body['attachment_ids'] == null) _composer.clear();
       });
       await _refresh();
+      return true;
     } on ImApiError catch (error) {
-      if (!mounted) return;
+      if (!mounted) return false;
       if (error.status != null &&
           error.status! < 500 &&
           error.status != 429 &&
@@ -2444,8 +2466,11 @@ class _ConversationState extends State<_Conversation>
       }
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(error.message)));
+      return _pending != null;
     } on Exception {
-      if (mounted) _attachmentNotice('无法读取或上传所选文件。');
+      if (mounted)
+        _attachmentNotice(voice == null ? '无法读取或上传所选文件。' : '无法上传语音，请重试。');
+      return _pending != null;
     } finally {
       if (mounted)
         setState(() {
@@ -2739,7 +2764,17 @@ class _ConversationState extends State<_Conversation>
                         onPressed: () => _showRoomMessage(reply),
                         child: const Text('查看原消息'),
                       ),
-                    if (attachment != null)
+                    if (attachment?.voiceDurationMs case final duration?)
+                      VoiceMessagePlayer(
+                        key: ValueKey(attachment!.id),
+                        durationMs: duration,
+                        playback: _voicePlayback,
+                        load: () => widget.api.downloadFixtureAttachment(
+                          widget.session,
+                          attachment,
+                        ),
+                      )
+                    else if (attachment != null)
                       AttachmentMessage(
                         key: ValueKey(attachment.id),
                         attachment: attachment,
@@ -2921,6 +2956,23 @@ class _ConversationState extends State<_Conversation>
               if (mounted) await _refreshRoom();
             },
           ),
+        if (widget.peer case final peer?)
+          IconButton(
+            tooltip: '用户资料',
+            icon: const Icon(Icons.person_outline),
+            onPressed: () {
+              _voicePlayback.value = null;
+              Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => UserProfilePage(
+                    api: widget.api,
+                    session: widget.session,
+                    user: peer,
+                  ),
+                ),
+              );
+            },
+          ),
         IconButton(
           tooltip: '刷新消息',
           onPressed: _refresh,
@@ -3049,57 +3101,62 @@ class _ConversationState extends State<_Conversation>
             child: SafeArea(
               top: false,
               minimum: const EdgeInsets.fromLTRB(6, 8, 12, 8),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (widget.group && !_channel)
-                    IconButton(
-                      tooltip: '提及成员',
-                      onPressed: _sending || _pending != null
-                          ? null
-                          : _mentionMember,
-                      icon: const Icon(Icons.alternate_email),
-                    ),
-                  PopupMenuButton<FileType>(
-                    tooltip: '添加媒体或文件',
-                    enabled: !_sending && _pending == null,
-                    icon: const Icon(Icons.attach_file),
-                    onSelected: (type) => _send(pick: type),
-                    itemBuilder: (context) => const [
-                      PopupMenuItem(value: FileType.image, child: Text('图片')),
-                      PopupMenuItem(value: FileType.video, child: Text('视频')),
-                      PopupMenuItem(value: FileType.any, child: Text('文件')),
-                    ],
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _composer,
+              child: VoiceComposer(
+                enabled: !_sending && _pending == null,
+                playback: _voicePlayback,
+                onSend: (voice) => _send(voice: voice),
+                controls: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (widget.group && !_channel)
+                      IconButton(
+                        tooltip: '提及成员',
+                        onPressed: _sending || _pending != null
+                            ? null
+                            : _mentionMember,
+                        icon: const Icon(Icons.alternate_email),
+                      ),
+                    PopupMenuButton<FileType>(
+                      tooltip: '添加媒体或文件',
                       enabled: !_sending && _pending == null,
-                      minLines: 1,
-                      maxLines: 5,
-                      maxLength: 2000,
-                      decoration: const InputDecoration(
-                        hintText: '输入消息',
-                        fillColor: _ground,
-                        counterText: '',
+                      icon: const Icon(Icons.attach_file),
+                      onSelected: (type) => _send(pick: type),
+                      itemBuilder: (context) => const [
+                        PopupMenuItem(value: FileType.image, child: Text('图片')),
+                        PopupMenuItem(value: FileType.video, child: Text('视频')),
+                        PopupMenuItem(value: FileType.any, child: Text('文件')),
+                      ],
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _composer,
+                        enabled: !_sending && _pending == null,
+                        minLines: 1,
+                        maxLines: 5,
+                        maxLength: 2000,
+                        decoration: const InputDecoration(
+                          hintText: '输入消息',
+                          fillColor: _ground,
+                          counterText: '',
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: _sending ? null : () => _send(),
-                    style: FilledButton.styleFrom(backgroundColor: _accent),
-                    child: Text(
-                      _sending
-                          ? '发送中…'
-                          : _pending != null
-                          ? '重试'
-                          : _channel
-                          ? '发布'
-                          : '发送',
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _sending ? null : () => _send(),
+                      style: FilledButton.styleFrom(backgroundColor: _accent),
+                      child: Text(
+                        _sending
+                            ? '发送中…'
+                            : _pending != null
+                            ? '重试'
+                            : _channel
+                            ? '发布'
+                            : '发送',
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

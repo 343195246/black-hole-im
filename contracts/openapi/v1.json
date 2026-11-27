@@ -851,6 +851,62 @@
         }
       }
     },
+    "/v1/users/me": {
+      "get": {
+        "operationId": "getOwnProfile",
+        "summary": "读取当前账号资料",
+        "tags": ["联系人"],
+        "responses": {
+          "200": {"$ref":"#/components/responses/UserProfile"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"}
+        }
+      },
+      "patch": {
+        "operationId": "updateOwnProfile",
+        "summary": "更新当前账号资料",
+        "tags": ["联系人"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": false,
+                "properties": {
+                  "display_name": {"type":"string","minLength":1,"maxLength":64},
+                  "bio": {"type":"string","maxLength":160},
+                  "avatar_png": {"type":"string","contentEncoding":"base64","maxLength":43692,"description":"PNG 最大 32 KiB，宽高不超过 512 像素。空字符串清除头像。"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"$ref":"#/components/responses/UserProfile"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "413": {"$ref":"#/components/responses/TooLarge"}
+        }
+      }
+    },
+    "/v1/users/{id}/profile": {
+      "get": {
+        "operationId": "getUserProfile",
+        "summary": "查看可见用户资料",
+        "tags": ["联系人"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {"$ref":"#/components/responses/UserProfile"},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"}
+        }
+      }
+    },
     "/v1/friend-requests": {
       "post": {
         "operationId": "createFriendRequest",
@@ -2847,6 +2903,10 @@
     },
     "responses": {
       "BadRequest": {"description":"参数或协议无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "UserProfile": {
+        "description": "登录设备可见的用户资料",
+        "content": {"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/UserProfile"}}}}}
+      },
       "Unauthorized": {"description":"身份认证失败","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "Forbidden": {"description":"权限或参与关系无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "NotFound": {"description":"资源不存在或不可见","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
@@ -2861,6 +2921,18 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "UserProfile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["user_id","username","display_name","bio","avatar_png"],
+        "properties": {
+          "user_id": {"$ref":"#/components/schemas/Id"},
+          "username": {"type":"string"},
+          "display_name": {"type":"string","maxLength":64},
+          "bio": {"type":"string","maxLength":160},
+          "avatar_png": {"type":["string","null"],"contentEncoding":"base64","maxLength":43692}
+        }
+      },
       "Id": {"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"},
       "Counter": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$","description":"十进制字符串，服务端校验不超过有符号 64 位整数上限。"},
       "Time": {"type":"string","format":"date-time"},

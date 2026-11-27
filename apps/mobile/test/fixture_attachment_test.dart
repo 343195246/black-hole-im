@@ -42,6 +42,32 @@ void main() {
     expect(await media.open(sealed.bytes), contents);
   });
 
+  test('a bound voice note keeps its WAV bytes and duration', () async {
+    final wav = Uint8List(16044);
+    final sealed = await sealFixtureAttachment(
+      wav,
+      '语音.wav',
+      voiceDurationMs: 500,
+    );
+    final metadata = {...sealed.metadata, 'id': 'att_voice'};
+    FixtureAttachment? parse(Map<String, Object?> fields) =>
+        FixtureAttachment.fromPayload(attachmentMarker + jsonEncode(fields), [
+          'att_voice',
+        ]);
+    final voice = parse(metadata)!;
+    expect(voice.type, 'audio/wav');
+    expect(voice.voiceDurationMs, 500);
+    expect(await voice.open(sealed.bytes), wav);
+    expect(
+      parse({...metadata, 'voice_duration_ms': 120001})!.voiceDurationMs,
+      isNull,
+    );
+    expect(
+      parse({...metadata, 'name': 'document.txt'})!.voiceDurationMs,
+      isNull,
+    );
+  });
+
   test('video preparation carries an optional bounded poster', () async {
     final video = Uint8List.fromList([1, 2, 3]);
     final jpeg = Uint8List.fromList([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);

@@ -56,7 +56,7 @@ function validPassword(value) {
 
 function transferProgress(callback, type, size) {
   let last;
-  const kind = type?.startsWith('video/') ? 'video' : type?.startsWith('image/') ? 'image' : 'file';
+  const kind = type === 'audio/wav' ? 'voice' : type?.startsWith('video/') ? 'video' : type?.startsWith('image/') ? 'image' : 'file';
   return (loaded, phase = 'transfer') => {
     const percent = phase === 'transfer' ? Math.min(100, Math.floor(loaded * 100 / size)) : null;
     if (phase === 'transfer' && percent === last) return;
@@ -335,6 +335,14 @@ class DesktopApi {
     return this.#request('/v1/users/search?q=' + encodeURIComponent(text(query, 1, 128)), { auth: true });
   }
 
+  profile(userId) {
+    return this.#request(userId ? '/v1/users/' + id(userId) + '/profile' : '/v1/users/me', { auth: true });
+  }
+
+  updateProfile(body) {
+    return this.#request('/v1/users/me', { method: 'PATCH', auth: true, body });
+  }
+
   removeContact(userId) {
     return this.#request('/v1/contacts/' + id(userId), { method: 'DELETE', auth: true });
   }
@@ -544,6 +552,7 @@ class DesktopApi {
         type: attachment.type, preview: canPreview(attachment.type, attachment.size),
         inline: canLoadInline(attachment.type, attachment.size),
         streaming: attachment.video_chunks === 1,
+        ...(attachment.voice_duration_ms ? { voiceDuration: attachment.voice_duration_ms } : {}),
         ...(attachment.poster ? { poster: attachment.poster } : {}),
       } };
     }
@@ -573,7 +582,7 @@ class DesktopApi {
     return url;
   }
 
-  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE', replyTo, topicId, scope) {
+  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE', replyTo, topicId, scope, voice) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
@@ -581,16 +590,16 @@ class DesktopApi {
       await this.#fixtureEndpoint();
       const pending = this.#pending.get(this.#draftKey(conversation, scope));
       if (pending) {
-        if (!pending.attachment) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
+        if (!pending.attachment || voice && pending.attachmentType !== 'audio/wav') throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
         transferProgress(onProgress, pending.attachmentType, 0)(0, 'confirm');
         return await this.#commitDraft(conversation, pending);
       }
-      const { size } = await stat(filename);
+      const size = voice ? voice.bytes.length : (await stat(filename)).size;
       if (size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
-      transferProgress(onProgress, mediaType(filename), 1)(0, 'prepare');
-      const source = await readFile(filename);
+      transferProgress(onProgress, voice ? 'audio/wav' : mediaType(filename), 1)(0, 'prepare');
+      const source = voice?.bytes ?? await readFile(filename);
       if (source.length > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
-      const { bytes, metadata } = pack(source, filename, poster);
+      const { bytes, metadata } = pack(source, filename, poster, voice?.duration);
       const progress = transferProgress(onProgress, metadata.type, bytes.length);
       const upload = await this.#request('/v1/media/uploads', { method: 'POST', auth: true, body: {
         conversation_id: conversation, ciphertext_size: bytes.length,

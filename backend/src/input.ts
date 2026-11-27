@@ -51,6 +51,15 @@ export const bytes: Decoder<Buffer> = value => {
 export const optional = <T>(decode: Decoder<T>): Decoder<T | undefined> =>
   value => value == null ? undefined : decode(value);
 
+export function validateAvatarPng(value?: string) {
+  if (!value) return;
+  if (value.length > 43692) throw invalid();
+  const png = Buffer.from(value, 'base64');
+  if (png.length < 33 || png.length > 32768 || png.toString('base64') !== value ||
+      png.subarray(0, 16).toString('hex') !== '89504e470d0a1a0a0000000d49484452' ||
+      ![png.readUInt32BE(16), png.readUInt32BE(20)].every(size => size > 0 && size <= 512)) throw invalid();
+}
+
 export const array = <T>(decode: Decoder<T>): Decoder<T[]> => value => {
   if (value == null) return [];
   if (!Array.isArray(value)) throw invalid();

@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data: blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
   <title>Black Hole IM</title>
   <link rel="stylesheet" href="style.css">
+  <script src="voice.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -13,6 +14,7 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
     <div class="top-actions">
       <span class="connection" id="connection">正在检查连接</span>
+      <button type="button" id="my-profile" class="quiet" hidden>个人资料</button>
       <button type="button" id="manage-recovery" class="quiet" hidden>账号恢复</button>
       <button type="button" id="logout" class="quiet" hidden>退出</button>
     </div>
@@ -121,6 +123,7 @@
         <button type="button" id="thread-pinned" class="quiet" hidden>置顶</button>
         <button type="button" id="thread-muted" class="quiet" hidden>免打扰</button>
         <button type="button" id="thread-room" class="quiet" hidden>资料</button>
+        <button type="button" id="thread-profile" class="quiet" hidden>资料</button>
         <button type="button" id="thread-parent" class="quiet" hidden>返回频道</button>
         <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
       </header>
@@ -131,12 +134,20 @@
       </div>
       <form id="composer" class="composer" hidden>
         <button type="button" id="reply-target" class="quiet" hidden>取消回复</button>
-        <div class="compose-controls">
+        <div class="compose-controls" id="compose-controls">
           <button type="button" id="mention-member" class="quiet" title="提及成员" aria-label="提及成员" hidden>@</button>
           <button type="button" id="send-attachment">添加附件</button>
           <label class="visually-hidden" for="message">输入消息</label>
           <textarea id="message" placeholder="输入消息" rows="2" maxlength="4000" aria-describedby="compose-hint" required></textarea>
+          <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
           <button type="submit" class="primary" id="send-message">发送</button>
+        </div>
+        <div id="voice-composer" class="voice-composer" hidden>
+          <button type="button" id="cancel-voice" class="quiet">取消</button>
+          <span id="recording-time" class="recording-time" aria-live="off"></span>
+          <audio id="voice-preview" controls hidden aria-label="试听录音"></audio>
+          <button type="button" id="stop-voice" class="primary">完成录音</button>
+          <button type="button" id="send-voice" class="primary" hidden>发送语音</button>
         </div>
         <p id="compose-hint" class="meta compose-hint">Enter 发送 · Shift + Enter 换行</p>
         <div id="attachment-upload-progress" class="transfer-progress" hidden>
@@ -146,6 +157,31 @@
       <p id="thread-feedback" class="feedback" role="status"></p>
     </section>
   </main>
+  <dialog id="profile-dialog" class="account-dialog profile-dialog" aria-labelledby="profile-title">
+    <header class="viewer-toolbar">
+      <h2 id="profile-title">个人资料</h2>
+      <button type="button" id="profile-close" autofocus>关闭</button>
+    </header>
+    <div class="group-body">
+      <div class="profile-identity" id="profile-identity" hidden>
+        <span class="avatar" id="profile-avatar" aria-hidden="true"></span>
+        <div><h3 id="profile-name"></h3><p class="meta" id="profile-username"></p></div>
+      </div>
+      <p class="profile-bio" id="profile-bio" hidden></p>
+      <form id="profile-form" hidden>
+        <div class="form-inline">
+          <input type="file" id="profile-photo" accept="image/png,image/jpeg,image/webp" hidden>
+          <button type="button" id="choose-profile-photo">更换头像</button>
+          <button type="button" id="remove-profile-photo" class="quiet">移除头像</button>
+        </div>
+        <label>显示名称<input name="display_name" maxlength="64" required></label>
+        <label>个人简介<textarea name="bio" rows="3" maxlength="160" placeholder="填写个人简介"></textarea></label>
+        <button type="submit" class="primary" id="save-profile">保存资料</button>
+      </form>
+      <p class="feedback" id="profile-feedback" role="status"></p>
+      <button type="button" id="retry-profile" hidden>重试</button>
+    </div>
+  </dialog>
   <dialog id="recovery-dialog" class="account-dialog" aria-labelledby="recovery-title">
     <header class="viewer-toolbar">
       <h2 id="recovery-title">账号恢复</h2>

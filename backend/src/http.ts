@@ -252,6 +252,7 @@ class DeviceController {
 
 const friendInput = fields({ target_user_id: string, note: string });
 const decisionInput = fields({ decision: string });
+const profileInput = fields({ display_name: optional(string), bio: optional(string), avatar_png: optional(string) });
 
 @Controller('v1')
 @Access('active')
@@ -263,6 +264,21 @@ class SocialController {
     const { limit, after } = this.tokens.page(query, path, p);
     const items = await this.social.search(p, query.get('q') ?? '', after, limit + 1);
     return this.tokens.list(query, path, p, items, limit, 'user_id');
+  }
+
+  @Get('users/me')
+  ownProfile(@User() p: Principal) {
+    return this.social.profile(p);
+  }
+
+  @Patch('users/me')
+  updateProfile(@User() p: Principal, @JsonBody(profileInput) patch: ReturnType<typeof profileInput>) {
+    return this.social.updateProfile(p, patch);
+  }
+
+  @Get('users/:id/profile')
+  userProfile(@User() p: Principal, @Param('id') user: string) {
+    return this.social.profile(p, user);
   }
 
   @Get('contacts')

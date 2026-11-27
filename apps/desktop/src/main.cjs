@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
 const { Realtime } = require('./realtime.cjs');
-const { maxAttachmentSize, mediaType, requestedVideoRange } = require('./attachments.cjs');
+const { maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
 const { desktopConfig } = require('./runtime-config.cjs');
 
 const page = 'blackhole://desktop/index.html';
@@ -112,6 +112,7 @@ function loadResources() {
     ['/index.html', join(renderer, 'index.html')],
     ['/style.css', join(renderer, 'style.css')],
     ['/app.js', join(renderer, 'app.js')],
+    ['/voice.js', join(renderer, 'voice.js')],
     ['/inter.woff2', require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')],
   ]);
   protocol.handle('blackhole', request => {
@@ -230,6 +231,7 @@ app.whenReady().then(async () => {
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
+    'profile', 'updateProfile', 'sendVoice',
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
     'startRealtime',
@@ -240,8 +242,13 @@ app.whenReady().then(async () => {
   ]);
 
   loadResources();
-  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  const microphone = (contents, permission, details, audio) => fixtures && contents === window?.webContents &&
+    permission === 'media' && details.isMainFrame && details.requestingUrl === page && audio;
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(Boolean(microphone(contents, permission, details,
+      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'))));
+  session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    Boolean(microphone(contents, permission, details, details.mediaType === 'audio')));
   ipcMain.handle('blackhole:command', async (event, command, args) => {
     if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame ||
         event.senderFrame.url !== page || !methods.has(command)) {
@@ -283,6 +290,18 @@ app.whenReady().then(async () => {
         }
         pickedAttachment = undefined;
         return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode, replyTo, topicId, scope) };
+      }
+      if (command === 'sendVoice') {
+        const { conversationId, scope, encryptionMode, replyTo, topicId, bytes, duration } = args ?? {};
+        if (!ArrayBuffer.isView(bytes) || !validVoiceDuration(duration, bytes.byteLength)) {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        const voice = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (voice.toString('ascii', 0, 4) !== 'RIFF' || voice.toString('ascii', 8, 12) !== 'WAVE') {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        return { ok: true, data: await api.sendAttachment(conversationId, '语音.wav', progress('upload', conversationId),
+          undefined, encryptionMode, replyTo, topicId, scope, { bytes: voice, duration }) };
       }
       if (command === 'previewAttachment') {
         return { ok: true, data: await api.previewAttachment(args, progress('preview')) };

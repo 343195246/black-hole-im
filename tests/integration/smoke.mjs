@@ -285,6 +285,23 @@ console.log('Passed: signed device enrollment, login, refresh, replay rejection 
 
 const sender = await register('sender');
 const recipient = await register('receiver');
+const senderProfile = '/v1/users/' + sender.userId + '/profile';
+const profilePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=';
+const profilePatch = { display_name: '沈桥', bio: '合成资料测试', avatar_png: profilePng };
+await request('/v1/users/me', { status: 401 });
+const originalProfile = await request('/v1/users/me', { token: sender.token });
+assert.equal(originalProfile.avatar_png, null);
+const updateProfile = (body, status = 200) =>
+  request('/v1/users/me', { method: 'PATCH', token: sender.token, body, status });
+await updateProfile({ avatar_png: 'invalid' }, 400);
+await updateProfile({ bio: 'a'.repeat(161) }, 400);
+await updateProfile({ user_id: recipient.userId }, 400);
+const updatedProfile = await updateProfile(profilePatch);
+assert.deepEqual(updatedProfile, { ...originalProfile, ...profilePatch });
+assert.deepEqual(await request(senderProfile, { token: recipient.token }), updatedProfile);
+assert.deepEqual(await updateProfile({ avatar_png: '', bio: '' }), {
+  ...updatedProfile, avatar_png: null, bio: '',
+});
 const secondDevice = await approveSecondary(recipient);
 const recipientDevices = [
   recipient, secondDevice, ...await Promise.all(Array.from({ length: 3 }, () => approveSecondary(recipient))),
@@ -630,6 +647,26 @@ try {
   assert.equal(attachment?.name, 'cloud.txt');
   await desktopReceiver.saveAttachment(attachment.id, cloudDownload);
   assert.deepEqual(await readFile(cloudDownload), fileContent);
+  const wav = Buffer.alloc(44 + 16000 * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16000, 24);
+  wav.writeUInt32LE(32000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+  const voiceAck = await desktopSender.sendAttachment(cloud.conversation_id, '语音.wav', undefined, undefined,
+    'CLOUD', undefined, undefined, undefined, { bytes: wav, duration: 1000 });
+  const voiceHistory = await desktopReceiver.history({ conversationId: cloud.conversation_id });
+  const voice = voiceHistory.items.find(row => row.message_id === voiceAck.message_id)?.fixture_attachment;
+  assert.equal(voice?.voiceDuration, 1000);
+  assert.equal(voice?.type, 'audio/wav');
+  assert.deepEqual((await desktopReceiver.previewAttachment(voice.id)).bytes, wav);
 } finally {
   for (const filename of [cloudFile, cloudDownload]) {
     await unlink(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -731,6 +768,8 @@ await request('/v1/reports', { method: 'POST', token: secondDevice.token, body: 
 
 const blockPath = '/v1/blocks/' + sender.userId;
 await request(blockPath, { method: 'PUT', token: recipient.token, status: 204 });
+await request(senderProfile, { token: recipient.token, status: 404 });
+await request('/v1/users/' + recipient.userId + '/profile', { token: sender.token, status: 404 });
 assert.ok((await request('/v1/blocks', { token: recipient.token })).items.some(row => row.user_id === sender.userId));
 await request(blockPath, { method: 'DELETE', token: recipient.token, status: 204 });
 assert.ok(!(await request('/v1/blocks', { token: recipient.token })).items.some(row => row.user_id === sender.userId));

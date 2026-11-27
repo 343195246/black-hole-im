@@ -3,6 +3,8 @@ const { basename } = require('node:path');
 
 const marker = 'BLACKHOLE-ATTACHMENT-1:';
 const maxAttachmentSize = 100_000_000;
+const maxVoiceDuration = 120000;
+const maxVoiceSize = 4_000_000;
 const previewLimit = 8_000_000;
 const thumbnailLimit = 512_000;
 const posterLimit = 1800;
@@ -23,7 +25,8 @@ function mediaType(name) {
 }
 
 function canPreview(type, size) {
-  return Boolean(type?.startsWith('video/') || (type?.startsWith('image/') && size <= previewLimit));
+  return Boolean(type?.startsWith('video/') || (type === 'audio/wav' && size <= maxVoiceSize) ||
+    (type?.startsWith('image/') && size <= previewLimit));
 }
 
 function canLoadInline(type, size) {
@@ -38,11 +41,11 @@ function videoPoster(value, type) {
       jpeg.at(-2) === 0xff && jpeg.at(-1) === 0xd9 && jpeg.toString('base64') === value) return value;
 }
 
-function pack(bytes, filename, firstFrame) {
+function pack(bytes, filename, firstFrame, voiceDuration) {
   const key = randomBytes(32);
   const nonce = randomBytes(12);
   const name = safeName(filename);
-  const type = mediaType(name);
+  const type = voiceDuration ? 'audio/wav' : mediaType(name);
   const poster = videoPoster(firstFrame, type);
   const chunked = bytes.length > 0 && type?.startsWith('video/');
   const chunks = [];
@@ -61,8 +64,14 @@ function pack(bytes, filename, firstFrame) {
       name, size: bytes.length, type, key: key.toString('base64'), nonce: nonce.toString('base64'),
       ...(chunked ? { video_chunks: 1 } : {}),
       ...(poster ? { poster } : {}),
+      ...(voiceDuration ? { voice_duration_ms: voiceDuration } : {}),
     },
   };
+}
+
+function validVoiceDuration(duration, size) {
+  return Number.isInteger(duration) && duration >= 300 && duration <= maxVoiceDuration &&
+    Number.isInteger(size) && size > 44 && size <= maxVoiceSize;
 }
 
 function chunkNonce(base, index) {
@@ -116,7 +125,9 @@ function parseAttachment(text, ids) {
       || typeof entry.nonce !== 'string' || Buffer.from(entry.key, 'base64').length !== 32
       || Buffer.from(entry.nonce, 'base64').length !== 12) return null;
     const name = safeName(entry.name);
-    const type = mediaType(name);
+    const voice = name.toLowerCase().endsWith('.wav') && validVoiceDuration(entry.voice_duration_ms, entry.size);
+    if (!voice) delete entry.voice_duration_ms;
+    const type = voice ? 'audio/wav' : mediaType(name);
     if (entry.video_chunks !== undefined && (entry.video_chunks !== 1 || !type?.startsWith('video/') || !entry.size)) return null;
     return { ...entry, name, type, poster: videoPoster(entry.poster, type) };
   } catch {
@@ -125,4 +136,4 @@ function parseAttachment(text, ids) {
 }
 
 module.exports = { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
-  videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange };
+  videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange, validVoiceDuration };

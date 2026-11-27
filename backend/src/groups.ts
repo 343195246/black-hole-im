@@ -5,6 +5,7 @@ import { Identity, IdentityModule } from './identity.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
 import { conversationList, loadMessage } from './projections.js';
+import { validateAvatarPng } from './input.js';
 
 type Member = { user_id: string; role: 'OWNER' | 'ADMIN' | 'MEMBER' };
 type Invite = { invite_id: string; group_id: string; state: string; expires_at: Date };
@@ -186,13 +187,7 @@ export class Groups {
     join_approval?: boolean | null; discussion_group_id?: string; avatar_png?: string;
   }) {
     const name = patch.public_name?.trim().toLowerCase();
-    if (patch.avatar_png) {
-      if (patch.avatar_png.length > 43692) throw invalid();
-      const png = Buffer.from(patch.avatar_png, 'base64');
-      if (png.length < 33 || png.length > 32768 || png.toString('base64') !== patch.avatar_png ||
-          png.subarray(0, 16).toString('hex') !== '89504e470d0a1a0a0000000d49484452' ||
-          ![png.readUInt32BE(16), png.readUInt32BE(20)].every(size => size > 0 && size <= 512)) throw invalid();
-    }
+    validateAvatarPng(patch.avatar_png);
     if (name && !publicName.test(name) || patch.slow_seconds !== undefined && (patch.slow_seconds < 0 || patch.slow_seconds > 3600)) throw invalid();
     return this.change(p, async (q, user) => {
       if ((await this.member(q, group, user)).role !== 'OWNER') throw forbidden();

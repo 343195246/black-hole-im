@@ -489,6 +489,17 @@ class ImApi {
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
 
+  Future<JsonObject> userProfile(Session session, {String? user}) => _request(
+    'GET',
+    user == null
+        ? '/v1/users/me'
+        : '/v1/users/${Uri.encodeComponent(user)}/profile',
+    session: session,
+  );
+
+  Future<JsonObject> updateProfile(Session session, JsonObject patch) =>
+      _request('PATCH', '/v1/users/me', session: session, body: patch);
+
   Future<void> removeContact(Session session, String user) => _request(
     'DELETE',
     '/v1/contacts/${Uri.encodeComponent(user)}',
@@ -1078,6 +1089,7 @@ class ImApi {
     String filename, {
     AttachmentProgress? onProgress,
     Uint8List? poster,
+    int? voiceDurationMs,
     String encryptionMode = 'E2EE',
     String? replyTo,
     String? topicId,
@@ -1089,6 +1101,7 @@ class ImApi {
       plain,
       filename,
       poster: poster,
+      voiceDurationMs: voiceDurationMs,
     );
     final upload = await _request(
       'POST',

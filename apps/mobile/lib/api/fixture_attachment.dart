@@ -6,6 +6,8 @@ import 'package:cryptography/cryptography.dart';
 const attachmentMarker = 'BLACKHOLE-ATTACHMENT-1:';
 const maxAttachmentSize = 100000000;
 const maxAttachmentPreview = 8000000;
+const maxVoiceSize = 4000000;
+const maxVoiceDurationMs = 120000;
 const maxVideoPosterSize = 1800;
 const videoChunkSize = 512 * 1024;
 const attachmentTagSize = 16;
@@ -21,6 +23,13 @@ const _mediaTypes = {
   'mov': 'video/quicktime',
 };
 final _cipher = AesGcm.with256bits();
+
+bool validVoiceDuration(Object? duration, int size) =>
+    duration is int &&
+    duration >= 300 &&
+    duration <= maxVoiceDurationMs &&
+    size > 44 &&
+    size <= maxVoiceSize;
 
 String? attachmentMediaType(String name) =>
     _mediaTypes[name.split('.').last.toLowerCase()];
@@ -42,6 +51,7 @@ class FixtureAttachment {
     this.nonce, {
     this.chunkedVideo = false,
     this.poster,
+    this.voiceDurationMs,
   });
 
   final String id;
@@ -52,6 +62,7 @@ class FixtureAttachment {
   final List<int> nonce;
   final bool chunkedVideo;
   final Uint8List? poster;
+  final int? voiceDurationMs;
 
   bool get isVideo => type?.startsWith('video/') ?? false;
   bool get isImage => type?.startsWith('image/') ?? false;
@@ -85,7 +96,11 @@ class FixtureAttachment {
       final secret = base64Decode(key);
       final iv = base64Decode(nonce);
       if (secret.length != 32 || iv.length != 12) return null;
-      final type = attachmentMediaType(name);
+      final duration = value['voice_duration_ms'];
+      final voice =
+          name.toLowerCase().endsWith('.wav') &&
+          validVoiceDuration(duration, size);
+      final type = voice ? 'audio/wav' : attachmentMediaType(name);
       final chunked = value.containsKey('video_chunks');
       if (chunked &&
           (value['video_chunks'] != 1 ||
@@ -100,6 +115,7 @@ class FixtureAttachment {
         secret,
         iv,
         chunkedVideo: chunked,
+        voiceDurationMs: voice ? duration as int : null,
         poster: type?.startsWith('video/') == true
             ? _videoPoster(value['poster'])
             : null,
@@ -173,10 +189,18 @@ sealFixtureAttachment(
   Uint8List plain,
   String filename, {
   Uint8List? poster,
+  int? voiceDurationMs,
 }) async {
   final key = await _cipher.newSecretKey();
   final name = _safeName(filename);
-  final type = attachmentMediaType(name);
+  if (voiceDurationMs != null &&
+      (!name.toLowerCase().endsWith('.wav') ||
+          !validVoiceDuration(voiceDurationMs, plain.length))) {
+    throw const FormatException('Invalid voice attachment');
+  }
+  final type = voiceDurationMs != null
+      ? 'audio/wav'
+      : attachmentMediaType(name);
   final chunked = plain.isNotEmpty && type?.startsWith('video/') == true;
   final nonce = _cipher.newNonce();
   final sealed = BytesBuilder(copy: false);
@@ -207,6 +231,7 @@ sealFixtureAttachment(
       'key': base64Encode(await key.extractBytes()),
       'nonce': base64Encode(nonce),
       if (chunked) 'video_chunks': 1,
+      if (voiceDurationMs != null) 'voice_duration_ms': voiceDurationMs,
       if (type?.startsWith('video/') == true &&
           poster != null &&
           poster.length <= maxVideoPosterSize)

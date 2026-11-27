@@ -2,10 +2,12 @@ import { Injectable, Module } from '@nestjs/common';
 import { Database, FixtureConfig, fail, first, identifier, invalid, newId, required, sortedPair, type Principal, type Queryable } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { Sync, SyncModule } from './sync.js';
+import { validateAvatarPng } from './input.js';
 
 type FriendRequest = { request_id: string; sender_id: string; target_user_id: string; state: string; expires_at: Date };
 const friendColumns = 'id AS request_id,sender_id,target_user_id,state,expires_at';
 const effectiveState = "CASE WHEN f.state='PENDING' AND f.expires_at<=now() THEN 'EXPIRED' ELSE f.state END";
+const profileColumns = 'id AS user_id,username,display_name,bio,avatar_png';
 
 @Injectable()
 export class Social {
@@ -13,6 +15,31 @@ export class Social {
     private readonly db: Database, private readonly config: FixtureConfig,
     private readonly identity: Identity, private readonly sync: Sync,
   ) {}
+
+  profile(p: Principal, user = p.user_id) {
+    if (!identifier.test(user)) throw invalid();
+    return required(this.db.pool, `SELECT ${profileColumns} FROM im.users
+      WHERE app_id=$1 AND id=$2 AND phone_verified_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM im.user_blocks b WHERE b.app_id=$1 AND
+        ((b.actor_user_id=$3 AND b.target_user_id=$2) OR (b.target_user_id=$3 AND b.actor_user_id=$2)))`,
+    [this.config.app, user, p.user_id]);
+  }
+
+  updateProfile(p: Principal, patch: { display_name?: string; bio?: string; avatar_png?: string }) {
+    const name = patch.display_name?.trim();
+    const bio = patch.bio?.trim();
+    if (name === undefined && bio === undefined && patch.avatar_png === undefined ||
+        name !== undefined && (!name || [...name].length > 64 || /[\u0000-\u001f\u007f]/u.test(name)) ||
+        bio !== undefined && ([...bio].length > 160 || /[\u0000-\u0009\u000b-\u001f\u007f]/u.test(bio))) throw invalid();
+    validateAvatarPng(patch.avatar_png);
+    return this.db.mutate(async tx => {
+      await this.identity.sessionPrincipal(tx, p.session_id);
+      return required(tx, `UPDATE im.users SET display_name=COALESCE($3,display_name),bio=COALESCE($4,bio),
+        avatar_png=CASE WHEN $5::text IS NULL THEN avatar_png ELSE NULLIF($5,'') END
+        WHERE app_id=$1 AND id=$2 RETURNING ${profileColumns}`,
+      [this.config.app, p.user_id, name ?? null, bio ?? null, patch.avatar_png ?? null]);
+    });
+  }
 
   async search(p: Principal, query: string, after: string, limit: number) {
     const q = query.trim();
