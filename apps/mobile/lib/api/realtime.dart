@@ -51,8 +51,10 @@ class RealtimeSession {
     if (_closed) return;
     for (final row in items) {
       final id = row['message_id'];
-      if (id is String && row['receipt_pending'] == true &&
-          row['is_own'] == false && row['content_state'] == 'AVAILABLE' &&
+      if (id is String &&
+          row['receipt_pending'] == true &&
+          row['is_own'] == false &&
+          row['content_state'] == 'AVAILABLE' &&
           !_deliveries.contains(id)) {
         _historyDeliveries.add(id);
       }
@@ -165,7 +167,8 @@ class RealtimeSession {
         });
         _scheduleSync();
         _sendDeliveries();
-      } else if ((event == 27 || event == 28) && _deliveryRequests.containsKey(requestId)) {
+      } else if ((event == 27 || event == 28) &&
+          _deliveryRequests.containsKey(requestId)) {
         final messageId = _deliveryRequests.remove(requestId)!;
         if (event == 27 || _terminalDeliveryError(body)) {
           _deliveries.remove(messageId);
@@ -197,7 +200,10 @@ class RealtimeSession {
     while (!error.done) {
       final tag = error.readInt();
       if (tag == 10) {
-        return const {'FORBIDDEN', 'RESOURCE_NOT_FOUND'}.contains(utf8.decode(error.readBytes()));
+        return const {
+          'FORBIDDEN',
+          'RESOURCE_NOT_FOUND',
+        }.contains(utf8.decode(error.readBytes()));
       }
       error.skip(tag & 7);
     }
@@ -206,13 +212,19 @@ class RealtimeSession {
 
   void _sendDeliveries() {
     final socket = _socket;
-    if (!_authenticated || _restored || _cursor == null || socket?.readyState != WebSocket.open) return;
+    if (!_authenticated ||
+        _restored ||
+        _cursor == null ||
+        socket?.readyState != WebSocket.open)
+      return;
     final inFlight = _deliveryRequests.values.toSet();
     for (final id in _deliveries) {
       if (_deliveryRequests.length >= 10) break;
       if (inFlight.contains(id)) continue;
       final requestId = 'mobile-${++_request}';
-      socket!.add(_command(13, _field(1, utf8.encode(id)), requestId: requestId));
+      socket!.add(
+        _command(13, _field(1, utf8.encode(id)), requestId: requestId),
+      );
       _deliveryRequests[requestId] = id;
     }
   }
@@ -270,7 +282,8 @@ class RealtimeSession {
         final checkpoint = await _api.loadSyncCheckpoint(_session);
         if (!_foreground || _closed) return;
         _loadedCheckpoint = true;
-        if (checkpoint?['cursor'] case final String cursor when cursor.isNotEmpty) {
+        if (checkpoint?['cursor'] case final String cursor
+            when cursor.isNotEmpty) {
           _cursor = cursor;
           if (checkpoint?['items'] case final List items) {
             _lastEvents = items.whereType<JsonObject>().toList();
@@ -282,9 +295,15 @@ class RealtimeSession {
         }
       }
       if (_cursor == null) await _snapshot();
-      if (_foreground && !_closed && _cursor != null && _historyDeliveries.isNotEmpty) {
+      if (_foreground &&
+          !_closed &&
+          _cursor != null &&
+          _historyDeliveries.isNotEmpty) {
         final ids = _historyDeliveries.toSet();
-        await _api.saveSyncCheckpoint(_session, _cursor!, _lastEvents, {..._deliveries, ...ids});
+        await _api.saveSyncCheckpoint(_session, _cursor!, _lastEvents, {
+          ..._deliveries,
+          ...ids,
+        });
         if (!_foreground || _closed) return;
         _deliveries.addAll(ids);
         _historyDeliveries.removeAll(ids);
@@ -303,7 +322,8 @@ class RealtimeSession {
         for (final item in items) {
           stringField(item, 'event_id');
           stringField(item, 'event');
-          if (item['data'] is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
+          if (item['data'] is! JsonObject)
+            throw const ImApiError('INVALID_RESPONSE');
         }
         final historyDeliveries = _historyDeliveries.toList();
         final deliveries = <String>{
@@ -316,7 +336,10 @@ class RealtimeSession {
                 item['data']['message_id'] is String)
               item['data']['message_id'] as String,
         };
-        await _api.saveSyncCheckpoint(_session, next, items, {..._deliveries, ...deliveries});
+        await _api.saveSyncCheckpoint(_session, next, items, {
+          ..._deliveries,
+          ...deliveries,
+        });
         if (!_foreground || _closed) return;
         _deliveries.addAll(deliveries);
         _historyDeliveries.removeAll(historyDeliveries);
@@ -329,7 +352,9 @@ class RealtimeSession {
           final id = item['event_id'] as String;
           if (!_seen.add(id)) continue;
           if (_seen.length > 2048) _seen.remove(_seen.first);
-          _updates.add(RealtimeUpdate(item['event'] as String, item['data'] as JsonObject));
+          _updates.add(
+            RealtimeUpdate(item['event'] as String, item['data'] as JsonObject),
+          );
         }
         _cursor = next;
         _lastEvents = items;
@@ -346,6 +371,10 @@ class RealtimeSession {
           RealtimeUpdate('session.unavailable', {'message': error.message}),
         );
       } else if (error.code == 'CURSOR_EXPIRED') {
+        await _api.invalidateCachedHistory(_session);
+        if (!_closed && _api.supportsOfflineCache) {
+          _updates.add(const RealtimeUpdate.reset());
+        }
         _cursor = null;
         _restored = false;
         _dirty = true;
@@ -371,11 +400,17 @@ class RealtimeSession {
   Future<void> _snapshot() async {
     String? watermark;
     String? token;
+    final conversations = <JsonObject>[];
     do {
       final previous = token;
       final page = await _api.syncSnapshot(_session, page: token);
       if (!_foreground || _closed) return;
-      resultItems(page);
+      for (final item in resultItems(page)) {
+        if (item['data'] case final JsonObject row
+            when item['type'] == 'CONVERSATION') {
+          conversations.add(row);
+        }
+      }
       final cursor = stringField(page, 'sync_cursor');
       if (watermark != null && cursor != watermark) {
         throw const ImApiError('INVALID_RESPONSE');
@@ -390,7 +425,12 @@ class RealtimeSession {
         throw const ImApiError('INVALID_RESPONSE');
       }
     } while (token != null);
-    await _api.saveSyncCheckpoint(_session, watermark, const [], _deliveries);
+    await _api.saveCacheSnapshot(
+      _session,
+      watermark,
+      conversations,
+      _deliveries,
+    );
     if (!_foreground || _closed) return;
     _seen.clear();
     _updates.add(const RealtimeUpdate.reset());

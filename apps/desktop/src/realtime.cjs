@@ -192,7 +192,7 @@ class Realtime {
           run.conversations = new Map(items.filter(item => item.type === 'CONVERSATION')
             .map(item => [item.data?.conversation_id, item.data])
             .filter(([id]) => id));
-          await this.saveCheckpoint(run, cursor, []);
+          await this.saveCheckpoint(run, cursor, [], [], true);
           if (this.run !== run) return;
           this.publish({ snapshot: items, reset: run.hadSnapshot === true });
           run.cursor = cursor;
@@ -261,6 +261,10 @@ class Realtime {
         run.caughtUp = false;
         this.reportAvailability(run);
         if (error.status === 410 && run.cursor) {
+          if (this.api.invalidateCachedHistory) {
+            this.api.invalidateCachedHistory();
+            this.publish({ snapshot: [], reset: true });
+          }
           run.cursor = undefined;
           run.restored = false;
           run.seen.clear();
@@ -275,11 +279,11 @@ class Realtime {
     }
   }
 
-  saveCheckpoint(run, cursor, events, deliveries = []) {
+  saveCheckpoint(run, cursor, events, deliveries = [], reset = false) {
     return this.api.saveSyncCheckpoint?.({
       cursor, conversations: [...run.conversations.values()], events,
       deliveries: [...new Set([...run.deliveries, ...deliveries])],
-    });
+    }, reset);
   }
 
   sendDeliveries(run) {

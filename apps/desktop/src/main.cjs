@@ -8,6 +8,7 @@ const { DesktopApi, DesktopError } = require('./api.cjs');
 const { Realtime } = require('./realtime.cjs');
 const { maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
 const { desktopConfig } = require('./runtime-config.cjs');
+const { chatCache } = require('./chat-cache.cjs');
 
 const page = 'blackhole://desktop/index.html';
 const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
@@ -198,7 +199,12 @@ app.whenReady().then(async () => {
       }
     }
   } : undefined;
-  const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), localState: fixtures ? localOutbox() : undefined, trace });
+  let cache;
+  if (fixtures && safeStorage.isEncryptionAvailable()) {
+    try { cache = chatCache(join(app.getPath('userData'), 'cloud-cache.sqlite'), safeStorage); }
+    catch { console.warn('Could not open the local chat cache.'); }
+  }
+  const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), localState: fixtures ? localOutbox() : undefined, cache, trace });
   const notificationSettings = new Map();
   function rememberConversation(data) {
     if (data?.conversation_id) notificationSettings.set(data.conversation_id, {
@@ -206,6 +212,7 @@ app.whenReady().then(async () => {
     });
   }
   const realtime = new Realtime(api, update => {
+    if (update.error) api.clearCachedSession();
     const contents = window?.webContents;
     if (contents && !contents.isDestroyed()) contents.send('blackhole:realtime', update);
     if (update.snapshot) {
@@ -226,12 +233,16 @@ app.whenReady().then(async () => {
       return conversation?.peer_user_id === event.data.sender_user_id && conversation?.muted === false;
     })) new Notification({ title: 'Black Hole IM', body: '你收到一条新消息。' }).show();
   });
-  app.once('before-quit', () => realtime.stop());
+  app.once('before-quit', () => {
+    realtime.stop();
+    cache?.close();
+  });
   const methods = new Set([
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
     'profile', 'updateProfile', 'sendVoice',
+    'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
     'startRealtime',

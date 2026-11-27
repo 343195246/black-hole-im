@@ -56,6 +56,7 @@ void main() {
           baseUri: Uri.parse(address),
           allowFixture: fixture,
           enableRealtime: true,
+          enableOfflineCache: fixture,
           localState: fixture
               ? () async {
                   final path = await _localStateChannel.invokeMethod<String>(
@@ -86,6 +87,27 @@ class BlackHoleApp extends StatefulWidget {
 
 class _BlackHoleAppState extends State<BlackHoleApp> {
   Session? _session;
+  late bool _restoringSession = widget.api?.supportsOfflineCache == true;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_restoringSession) unawaited(_restoreSession());
+  }
+
+  Future<void> _restoreSession() async {
+    final saved = await widget.api!.restoreSession();
+    if (mounted)
+      setState(() {
+        _session = saved;
+        _restoringSession = false;
+      });
+  }
+
+  Future<void> _useSession(Session session) async {
+    await widget.api?.rememberSession(session);
+    if (mounted) setState(() => _session = session);
+  }
 
   @override
   void dispose() {
@@ -162,10 +184,12 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
                 ),
               ),
             )
+          : _restoringSession
+          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : session == null
           ? _AuthScreen(
               api: api,
-              onSession: (value) => setState(() => _session = value),
+              onSession: (value) => unawaited(_useSession(value)),
             )
           : session.status == DeviceStatus.active
           ? _Inbox(api: api, session: session, onLogout: _logout)
@@ -176,7 +200,7 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
                 if (value == DeviceStatus.revoked) {
                   unawaited(_logout());
                 } else {
-                  setState(() => _session = session.withStatus(value));
+                  unawaited(_useSession(session.withStatus(value)));
                 }
               },
               onLogout: _logout,
@@ -807,6 +831,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   late Future<JsonObject> _outgoingRequests;
   bool _loadingMoreRows = false;
   bool _creatingGroup = false;
+  int _listGeneration = 0;
   RealtimeSession? _realtime;
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _realtimeRefresh;
@@ -862,10 +887,24 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   Future<JsonObject> _load() => switch (_tab) {
-    0 => api.conversations(session),
+    0 => _loadConversations(++_listGeneration),
     1 => api.contacts(session),
     _ => api.devices(session),
   };
+
+  Future<JsonObject> _loadConversations(int generation) async {
+    final saved = await api.cachedConversations(session);
+    if (saved == null || resultItems(saved).isEmpty)
+      return api.conversations(session);
+    unawaited(
+      api.conversations(session).then((online) {
+        if (mounted && _tab == 0 && generation == _listGeneration) {
+          setState(() => _rows = Future.value(online));
+        }
+      }, onError: (Object _) {}),
+    );
+    return saved;
+  }
 
   void _selectTab(int index) {
     if (index == _tab) return;
@@ -1369,6 +1408,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           ],
           if (_tab == 2) ...[
             _settingsTile(Icons.person_outline, '个人资料', () => _openProfile()),
+            if (api.supportsOfflineCache)
+              _settingsTile(Icons.storage_outlined, '清理媒体缓存', () {
+                unawaited(
+                  _action(() => api.clearMediaCache(session), '已清理媒体缓存'),
+                );
+              }),
             _settingsTile(Icons.block_outlined, '黑名单', () {
               Navigator.of(context).push<void>(
                 MaterialPageRoute(
@@ -2050,6 +2095,7 @@ class _ConversationState extends State<_Conversation>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _realtimeSubscription = widget.realtime?.listen(_onRealtimeUpdate);
+    _fixture = widget.api.hasCachedSession(widget.session);
     unawaited(_refresh());
     if (widget.api.allowFixture) unawaited(_checkFixture());
   }
@@ -2065,7 +2111,7 @@ class _ConversationState extends State<_Conversation>
 
   Future<void> _checkFixture() async {
     try {
-      await widget.api.requireFixtureServer();
+      if (!_fixture) await widget.api.requireFixtureServer();
       final draft = await widget.api.pendingFixtureMessage(
         widget.session,
         widget.id,
@@ -2112,6 +2158,28 @@ class _ConversationState extends State<_Conversation>
       }
     });
     try {
+      if (!older &&
+          !_historyLoaded &&
+          widget.encryptionMode == 'CLOUD' &&
+          _topicId == null &&
+          _discussionPost == null) {
+        final cached = await widget.api.cachedHistory(
+          widget.session,
+          widget.id,
+        );
+        if (!mounted) return;
+        if (cached != null && _messageIndex.isEmpty && !_snapshotPending) {
+          final rows = resultItems(cached);
+          setState(() {
+            for (final row in rows) {
+              final id = row['message_id'] as String;
+              if (!_messageChanges.containsKey(id)) _messageIndex[id] = row;
+            }
+            _rebuildMessageList();
+            _historyLoaded = true;
+          });
+        }
+      }
       final page = await widget.api.history(
         widget.session,
         widget.id,
@@ -2123,6 +2191,7 @@ class _ConversationState extends State<_Conversation>
       final items = resultItems(page);
       widget.recordHistory?.call(items);
       setState(() {
+        if (!older && items.isEmpty) _messageIndex.clear();
         // A disjoint latest page starts a new contiguous history window.
         if (!older &&
             _historyLoaded &&
@@ -2162,6 +2231,12 @@ class _ConversationState extends State<_Conversation>
       if (!mounted) return;
       final message = error is ImApiError ? error.message : '无法加载，请刷新重试。';
       setState(() {
+        if (!older &&
+            error is ImApiError &&
+            (error.status == 403 || error.status == 404)) {
+          _messageIndex.clear();
+          _rebuildMessageList();
+        }
         if (older) {
           _olderError = message;
         } else {
@@ -2503,6 +2578,12 @@ class _ConversationState extends State<_Conversation>
       } else {
         await widget.api.deleteMessageView(widget.session, id);
       }
+      await widget.api.removeCachedMessage(
+        widget.session,
+        widget.id,
+        id,
+        recall: recall,
+      );
       if (!mounted) return;
       setState(() {
         _ownMessages.remove(id);
@@ -2723,7 +2804,13 @@ class _ConversationState extends State<_Conversation>
               : '用户名暂不可用',
         );
     final attachment = _fixture
-        ? FixtureAttachment.fromPayload(content, row['attachment_ids'])
+        ? FixtureAttachment.fromPayload(
+            content,
+            row['attachment_ids'],
+            cloudMessage: row['encryption_mode'] == 'CLOUD'
+                ? "${widget.id}|${row['message_id']}"
+                : null,
+          )
         : null;
     final timestamp = DateTime.tryParse('${row['committed_at']}')?.toLocal();
     final time = timestamp == null

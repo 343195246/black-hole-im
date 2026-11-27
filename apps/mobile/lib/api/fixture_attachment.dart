@@ -52,6 +52,7 @@ class FixtureAttachment {
     this.chunkedVideo = false,
     this.poster,
     this.voiceDurationMs,
+    this.cacheKey,
   });
 
   final String id;
@@ -63,6 +64,7 @@ class FixtureAttachment {
   final bool chunkedVideo;
   final Uint8List? poster;
   final int? voiceDurationMs;
+  final String? cacheKey;
 
   bool get isVideo => type?.startsWith('video/') ?? false;
   bool get isImage => type?.startsWith('image/') ?? false;
@@ -72,7 +74,11 @@ class FixtureAttachment {
       attachmentTagSize *
           (chunkedVideo ? (size + videoChunkSize - 1) ~/ videoChunkSize : 1);
 
-  static FixtureAttachment? fromPayload(String? text, Object? ids) {
+  static FixtureAttachment? fromPayload(
+    String? text,
+    Object? ids, {
+    String? cloudMessage,
+  }) {
     if (text == null || !text.startsWith(attachmentMarker) || ids is! List)
       return null;
     try {
@@ -116,6 +122,7 @@ class FixtureAttachment {
         iv,
         chunkedVideo: chunked,
         voiceDurationMs: voice ? duration as int : null,
+        cacheKey: cloudMessage == null ? null : '$cloudMessage|$entryId',
         poster: type?.startsWith('video/') == true
             ? _videoPoster(value['poster'])
             : null,

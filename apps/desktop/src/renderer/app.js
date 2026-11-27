@@ -260,6 +260,14 @@ async function refreshSection() {
   const list = element('directory-list');
   feedback('directory-feedback', '加载中…');
   try {
+    if (section === 'conversations' && !state.conversationPage) {
+      const cached = await call('cachedConversations').catch(() => null);
+      if (current !== state.view) return;
+      if (cached?.items.length) {
+        state.conversationPage = cached;
+        renderConversations();
+      }
+    }
     if (['conversations', 'contacts', 'groups'].includes(section)) {
       const { items } = await call('list', 'contacts');
       state.contacts = new Map(items.map(item => [item.user_id, item]));
@@ -790,8 +798,20 @@ async function loadHistory(older, background) {
   const before = older ? state.before : null;
   const timeline = element('timeline');
   try {
+    if (!older && !state.messages.size && state.selected.encryption_mode === 'CLOUD') {
+      const cached = await call('cachedHistory', { conversationId, topicId: state.selected.topic_id, replyTo: state.selected.reply_to })
+        .catch(() => null);
+      if (generation !== state.historyView) return;
+      if (cached && !state.messages.size) {
+        for (const item of cached.items) {
+          if (!hiddenMessages.has(item.message_id)) state.messages.set(item.message_id, item);
+        }
+        paintHistory(true);
+      }
+    }
     const result = await call('history', { conversationId, before, topicId: state.selected.topic_id, replyTo: state.selected.reply_to });
     if (generation !== state.historyView || (older && before !== state.before)) return;
+    if (!older && !result.items.length) state.messages.clear();
     const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
     if (!older && state.messages.size && result.items.length &&
         !result.items.some(item => state.messages.has(item.message_id))) {
@@ -829,6 +849,7 @@ async function loadHistory(older, background) {
     }
   } catch (error) {
     if (generation !== state.historyView) return;
+    if (['RESOURCE_NOT_FOUND', 'FORBIDDEN'].includes(error.message)) state.messages.clear();
     if (!state.messages.size) resetTimeline(errors[error.message] ?? '无法加载消息。');
     if (!background) feedback('thread-feedback', errors[error.message] ?? '无法加载消息。', true);
   }
@@ -1491,7 +1512,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       if ((own || manager) && entry.content_state !== 'RECALLED') {
         actions.append(makeButton('撤回', async () => {
           if (!window.confirm('撤回该消息？')) return;
-          await call('recallMessage', entry.message_id);
+          await call('recallMessage', { messageId: entry.message_id, conversationId: entry.conversation_id });
           if (generation !== state.historyView) return;
           state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_attachment: undefined });
           paintHistory(false);
@@ -1519,7 +1540,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       }
       actions.append(makeButton('为自己删除', async () => {
         if (!window.confirm('仅从自己的消息记录中删除？')) return;
-        await call('deleteMessageView', entry.message_id);
+        await call('deleteMessageView', { messageId: entry.message_id, conversationId: entry.conversation_id });
         if (!state.account) return;
         hiddenMessages.add(entry.message_id);
         if (state.messages.delete(entry.message_id)) paintHistory(false);
@@ -1569,9 +1590,14 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
   if (typeof ready === 'boolean') realtimeReady = ready;
   if (error) {
     feedback('thread-feedback', errors[error] ?? '实时同步已断开。', true);
+    element('logout').click();
     return;
   }
   if (snapshot) {
+    if (reset && state.section === 'conversations') {
+      state.conversationPage = null;
+      element('directory-list').replaceChildren();
+    }
     for (const item of snapshot) {
       if (item.type === 'CONVERSATION') applyConversationSettings(item.data);
     }
@@ -2239,6 +2265,7 @@ async function openProfile(userId) {
   const view = { userId, account: state.account };
   profileView = view;
   element('profile-title').textContent = userId ? '用户资料' : '我的个人资料';
+  element('clear-media-cache').hidden = Boolean(userId) || !state.mode.fixtures;
   for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile']) element(id).hidden = true;
   if (!dialog.open) dialog.showModal();
   feedback('profile-feedback', '正在加载资料…');
@@ -2286,6 +2313,10 @@ function showProfilePhoto(photo, name = element('profile-name').textContent) {
 }
 
 click('my-profile', 'auth-feedback', () => openProfile());
+click('clear-media-cache', 'profile-feedback', async () => {
+  await call('clearMediaCache');
+  feedback('profile-feedback', '已清理媒体缓存。');
+});
 click('retry-profile', 'profile-feedback', () => openProfile(profileView?.userId));
 element('profile-close').addEventListener('click', () => element('profile-dialog').close());
 element('choose-profile-photo').addEventListener('click', () => element('profile-photo').click());
@@ -2554,13 +2585,15 @@ click('save-viewer-media', 'viewer-feedback', async () => {
   }
 });
 
-void call('mode').then(mode => {
+void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(([mode, session]) => {
+  if (session) mode.fixtures = true;
   state.mode = mode;
   element('fixture-banner').hidden = !mode.fixtures;
   element('forgot-password').hidden = !mode.fixtures || element('login-form').hidden || element('auth').hidden;
   element('manage-recovery').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
   element('connection').textContent = mode.connected ? '服务已连接' : '服务未连接';
   element('connection').dataset.connected = mode.connected;
+  if (session && !state.account) showAccount(session);
 }).catch(() => { element('connection').textContent = '服务未连接'; });
 setInterval(() => {
   if (!realtimeReady && state.account?.device_status === 'ACTIVE' && state.selected) void refreshHistory(false, true);

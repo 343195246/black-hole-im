@@ -10,6 +10,7 @@ import 'package:cryptography/cryptography.dart'
 
 import 'fixture_attachment.dart';
 import 'fixture_video_source.dart';
+import 'chat_cache.dart';
 
 typedef JsonObject = Map<String, dynamic>;
 typedef AttachmentProgress = void Function(int loaded, int total);
@@ -104,6 +105,7 @@ class ImApi {
     required this.baseUri,
     required this.allowFixture,
     this.enableRealtime = false,
+    this.enableOfflineCache = false,
     this.localState,
     HttpClient? client,
   }) : _client = client ?? HttpClient() {
@@ -126,8 +128,18 @@ class ImApi {
   final Uri baseUri;
   final bool allowFixture;
   final bool enableRealtime;
+  final bool enableOfflineCache;
   final Future<Directory> Function()? localState;
   final HttpClient _client;
+  late final ChatCache? _cache =
+      enableOfflineCache && allowFixture && localState != null
+      ? ChatCache(localState!, baseUri.origin)
+      : null;
+  int _cacheEpoch = 0;
+  String? _cachedAccessToken;
+  bool get supportsOfflineCache => _cache != null;
+  bool hasCachedSession(Session session) =>
+      _cache != null && _cachedAccessToken == session.accessToken;
   final _fixtureDevices = <String, String>{};
   Session? _rotatedSession;
   String? _refreshFamily;
@@ -136,10 +148,114 @@ class ImApi {
   final _videoChunks = <String, Uint8List>{};
   int _videoGeneration = 0;
 
+  String _cacheOwner(Session session) => sha256
+      .convert(utf8.encode('${baseUri.origin}|${session.deviceId}'))
+      .toString();
+
+  Future<T?> _cacheAccess<T>(Future<T?> Function(ChatCache cache) work) async {
+    final cache = _cache;
+    if (cache == null) return null;
+    try {
+      return await work(cache);
+    } on Exception {
+      // A disposable cache must not block online requests.
+      return null;
+    }
+  }
+
+  Future<Session?> restoreSession() async {
+    final raw = await _cacheAccess((cache) => cache.session());
+    if (raw == null) return null;
+    try {
+      final session = Session.fromJson(raw);
+      if (session.status != DeviceStatus.active) return null;
+      _cachedAccessToken = session.accessToken;
+      return session;
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<void> rememberSession(Session session) async {
+    if (session.status != DeviceStatus.active) return;
+    _cachedAccessToken = session.accessToken;
+    await _persistSession(_effectiveSession(session));
+  }
+
+  Future<void> _persistSession(Session active) async {
+    await _cacheAccess(
+      (cache) => cache.saveSession({
+        'access_token': active.accessToken,
+        'refresh_token': active.refreshToken,
+        'device_id': active.deviceId,
+        'device_status': 'ACTIVE',
+      }),
+    );
+  }
+
+  Future<void> _forgetCachedSession(Session session) async {
+    _cacheEpoch++;
+    _cachedAccessToken = null;
+    await _cacheAccess((cache) => cache.saveSession(null));
+    await _cacheAccess((cache) => cache.clear(_cacheOwner(session)));
+  }
+
+  Future<JsonObject?> cachedConversations(Session session) => _cachedRead(
+    session,
+    (cache) => cache.conversations(_cacheOwner(session)),
+  );
+
+  Future<JsonObject?> cachedHistory(Session session, String conversation) =>
+      _cachedRead(
+        session,
+        (cache) => cache.history(_cacheOwner(session), conversation),
+      );
+
+  Future<JsonObject?> _cachedRead(
+    Session session,
+    Future<JsonObject?> Function(ChatCache) read,
+  ) async {
+    if (!hasCachedSession(session)) return null;
+    final epoch = _cacheEpoch;
+    final result = await _cacheAccess(read);
+    return hasCachedSession(session) && epoch == _cacheEpoch ? result : null;
+  }
+
+  Future<void> clearMediaCache(Session session) async {
+    _cacheEpoch++;
+    _videoGeneration++;
+    _videoChunks.clear();
+    await _cacheAccess((cache) => cache.clearMedia(_cacheOwner(session)));
+  }
+
+  Future<void> invalidateCachedHistory(Session session) async {
+    _cacheEpoch++;
+    await _cacheAccess((cache) => cache.reset(_cacheOwner(session)));
+  }
+
+  Future<void> removeCachedMessage(
+    Session session,
+    String conversation,
+    String message, {
+    required bool recall,
+  }) async {
+    if (!hasCachedSession(session)) return;
+    _cacheEpoch++;
+    await _cacheAccess(
+      (cache) => cache.removeMessage(
+        _cacheOwner(session),
+        conversation,
+        message,
+        recall,
+      ),
+    );
+  }
+
   void close() {
     _videoGeneration++;
     _videoChunks.clear();
     _client.close(force: true);
+    unawaited(_cacheAccess((cache) => cache.close()));
   }
 
   Future<JsonObject> _request(
@@ -249,7 +365,10 @@ class ImApi {
       if (refreshed.deviceId != original.deviceId) {
         throw const ImApiError('INVALID_RESPONSE');
       }
-      if (_refreshFamily == original.accessToken) _rotatedSession = refreshed;
+      if (_refreshFamily == original.accessToken) {
+        _rotatedSession = refreshed;
+        if (hasCachedSession(original)) await _persistSession(refreshed);
+      }
     })().whenComplete(() => _refreshing.remove(family));
   }
 
@@ -321,6 +440,7 @@ class ImApi {
   Future<void> logout(Session session) async {
     _videoGeneration++;
     _videoChunks.clear();
+    await _forgetCachedSession(session);
     try {
       await _request('POST', '/v1/auth/logout', session: session);
     } finally {
@@ -473,32 +593,83 @@ class ImApi {
     session: session,
   );
 
-  Future<JsonObject> conversations(Session session, {String? page}) async =>
-      _withUsernames(
-        session,
-        await _request(
-          'GET',
-          '/v1/conversations',
-          session: session,
-          query: _page(page),
+  Future<JsonObject> conversations(Session session, {String? page}) async {
+    final epoch = _cacheEpoch;
+    final result = await _withUsernames(
+      session,
+      await _request(
+        'GET',
+        '/v1/conversations',
+        session: session,
+        query: _page(page),
+      ),
+      userKey: 'peer_user_id',
+      nameKey: 'peer_username',
+    );
+    if (page == null && hasCachedSession(session)) {
+      await _cacheAccess(
+        (cache) => cache.saveConversations(
+          _cacheOwner(session),
+          result,
+          () => epoch == _cacheEpoch && hasCachedSession(session),
         ),
-        userKey: 'peer_user_id',
-        nameKey: 'peer_username',
       );
+    }
+    return result;
+  }
 
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
 
-  Future<JsonObject> userProfile(Session session, {String? user}) => _request(
-    'GET',
-    user == null
-        ? '/v1/users/me'
-        : '/v1/users/${Uri.encodeComponent(user)}/profile',
-    session: session,
-  );
+  Future<JsonObject> userProfile(Session session, {String? user}) async {
+    final epoch = _cacheEpoch;
+    final key = user ?? 'me';
+    final owner = _cacheOwner(session);
+    bool current() => _cacheEpoch == epoch && hasCachedSession(session);
+    try {
+      final profile = await _request(
+        'GET',
+        user == null
+            ? '/v1/users/me'
+            : '/v1/users/${Uri.encodeComponent(user)}/profile',
+        session: session,
+      );
+      if (current()) {
+        await _cacheAccess(
+          (cache) => cache.saveProfile(owner, key, profile, current),
+        );
+      }
+      return profile;
+    } on ImApiError catch (error) {
+      if (current() && error.code == 'NETWORK') {
+        final profile = await _cacheAccess(
+          (cache) => cache.profile(owner, key),
+        );
+        if (profile != null && current()) return profile;
+      } else if (current() && error.status == 404) {
+        await _cacheAccess((cache) => cache.removeProfile(owner, key));
+      }
+      rethrow;
+    }
+  }
 
-  Future<JsonObject> updateProfile(Session session, JsonObject patch) =>
-      _request('PATCH', '/v1/users/me', session: session, body: patch);
+  Future<JsonObject> updateProfile(Session session, JsonObject patch) async {
+    final epoch = _cacheEpoch;
+    final result = await _request(
+      'PATCH',
+      '/v1/users/me',
+      session: session,
+      body: patch,
+    );
+    bool current() => _cacheEpoch == epoch && hasCachedSession(session);
+    if (current()) {
+      await _cacheAccess(
+        (cache) =>
+            cache.saveProfile(_cacheOwner(session), 'me', result, current),
+      );
+    }
+    return result;
+  }
 
   Future<void> removeContact(Session session, String user) => _request(
     'DELETE',
@@ -893,17 +1064,47 @@ class ImApi {
     String? before,
     String? topicId,
     String? replyTo,
-  }) => _request(
-    'GET',
-    '/v1/conversations/${Uri.encodeComponent(conversation)}/messages',
-    session: session,
-    query: {
-      'limit': '50',
-      if (before != null) 'before_seq': before,
-      if (topicId != null) 'topic_id': topicId,
-      if (replyTo != null) 'reply_to': replyTo,
-    },
-  );
+  }) async {
+    final epoch = _cacheEpoch;
+    try {
+      final page = await _request(
+        'GET',
+        '/v1/conversations/${Uri.encodeComponent(conversation)}/messages',
+        session: session,
+        query: {
+          'limit': '50',
+          if (before != null) 'before_seq': before,
+          if (topicId != null) 'topic_id': topicId,
+          if (replyTo != null) 'reply_to': replyTo,
+        },
+      );
+      final rows = resultItems(page);
+      if (hasCachedSession(session) &&
+          before == null &&
+          topicId == null &&
+          replyTo == null &&
+          rows.every((row) => row['encryption_mode'] == 'CLOUD')) {
+        await _cacheAccess(
+          (cache) => cache.saveHistory(
+            _cacheOwner(session),
+            conversation,
+            page,
+            () => epoch == _cacheEpoch && hasCachedSession(session),
+          ),
+        );
+      }
+      return page;
+    } on ImApiError catch (error) {
+      if (hasCachedSession(session) &&
+          (error.status == 403 || error.status == 404)) {
+        _cacheEpoch++;
+        await _cacheAccess(
+          (cache) => cache.invalidate(_cacheOwner(session), conversation),
+        );
+      }
+      rethrow;
+    }
+  }
 
   Future<JsonObject> syncEvents(Session session, String cursor) => _request(
     'GET',
@@ -1150,12 +1351,49 @@ class ImApi {
     AttachmentProgress? onProgress,
     HttpClient? transport,
   }) async {
-    await requireFixtureServer();
-    final data = await _request(
-      'GET',
-      '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
-      session: session,
-    );
+    final epoch = _cacheEpoch;
+    final cacheKey = attachment.isImage || attachment.voiceDurationMs != null
+        ? attachment.cacheKey
+        : null;
+    bool current() => epoch == _cacheEpoch && hasCachedSession(session);
+    Future<Uint8List?> localCopy() async {
+      if (cacheKey == null || !current()) return null;
+      final bytes = await _cacheAccess(
+        (cache) => cache.media(_cacheOwner(session), cacheKey),
+      );
+      if (bytes == null || !current()) return null;
+      try {
+        final plain = await attachment.open(bytes);
+        return current() ? plain : null;
+      } on Exception {
+        return null;
+      }
+    }
+
+    JsonObject data;
+    try {
+      await requireFixtureServer();
+      data = await _request(
+        'GET',
+        '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
+        session: session,
+      );
+    } on ImApiError catch (error) {
+      if (error.code == 'NETWORK') {
+        final local = await localCopy();
+        if (local != null) return local;
+      } else if (cacheKey != null &&
+          current() &&
+          (error.status == 403 || error.status == 404)) {
+        _cacheEpoch++;
+        await _cacheAccess(
+          (cache) => cache.removeMedia(_cacheOwner(session), cacheKey),
+        );
+      }
+      rethrow;
+    }
+    final local = await localCopy();
+    if (local != null) return local;
     final response = await _transfer(
       'GET',
       stringField(data, 'download_url'),
@@ -1174,7 +1412,19 @@ class ImApi {
         buffer.add(chunk);
         onProgress?.call(buffer.length, expected);
       }
-      return await attachment.open(buffer.takeBytes());
+      final encrypted = buffer.takeBytes();
+      final plain = await attachment.open(encrypted);
+      if (cacheKey != null && current()) {
+        await _cacheAccess(
+          (cache) => cache.saveMedia(
+            _cacheOwner(session),
+            cacheKey,
+            encrypted,
+            current,
+          ),
+        );
+      }
+      return plain;
     } on FormatException {
       throw const ImApiError('ATTACHMENT_NOT_READY');
     } on SecretBoxAuthenticationError {
@@ -1385,6 +1635,8 @@ class ImApi {
   }
 
   Future<JsonObject?> loadSyncCheckpoint(Session session) async {
+    if (_cache != null)
+      return _cacheAccess((cache) => cache.checkpoint(_cacheOwner(session)));
     try {
       final encoded = await _readLocal('sync', session.deviceId);
       final value = encoded == null ? null : jsonDecode(encoded);
@@ -1399,15 +1651,53 @@ class ImApi {
     String cursor,
     List<JsonObject> events,
     Set<String> deliveries,
-  ) => _writeLocal(
-    'sync',
-    session.deviceId,
-    jsonEncode({
-      'cursor': cursor,
-      'items': events,
-      'deliveries': deliveries.toList(),
-    }),
-  );
+  ) async {
+    if (_cache != null) {
+      if (!hasCachedSession(session)) return;
+      if (events.isNotEmpty) _cacheEpoch++;
+      await _cacheAccess(
+        (cache) => cache.sync(
+          _cacheOwner(session),
+          cursor,
+          events,
+          deliveries,
+          current: () => hasCachedSession(session),
+        ),
+      );
+      return;
+    }
+    await _writeLocal(
+      'sync',
+      session.deviceId,
+      jsonEncode({
+        'cursor': cursor,
+        'items': events,
+        'deliveries': deliveries.toList(),
+      }),
+    );
+  }
+
+  Future<void> saveCacheSnapshot(
+    Session session,
+    String cursor,
+    List<JsonObject> conversations,
+    Set<String> deliveries,
+  ) async {
+    if (_cache == null)
+      return saveSyncCheckpoint(session, cursor, const [], deliveries);
+    if (!hasCachedSession(session)) return;
+    _cacheEpoch++;
+    await _cacheAccess(
+      (cache) => cache.sync(
+        _cacheOwner(session),
+        cursor,
+        const [],
+        deliveries,
+        snapshot: conversations,
+        current: () => hasCachedSession(session),
+      ),
+    );
+  }
 
   Future<File?> _localFile(String type, String key) async {
     if (!allowFixture || localState == null) return null;

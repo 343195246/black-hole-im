@@ -7,6 +7,7 @@ const methods = [
   'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
   'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
   'profile', 'updateProfile', 'sendVoice',
+  'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
   'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
   'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
   'startRealtime',

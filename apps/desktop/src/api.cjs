@@ -78,6 +78,9 @@ class DesktopApi {
   #fixtures;
   #deviceStore;
   #localState;
+  #cache;
+  #cacheEpoch = 0;
+  #cacheDisabled = false;
   #trace;
   #loginPhone;
   #session;
@@ -89,11 +92,12 @@ class DesktopApi {
   #attachments = new Map();
   #videoChunks = new Map();
 
-  constructor({ url, fixtures, deviceStore, localState, trace }) {
+  constructor({ url, fixtures, deviceStore, localState, cache, trace }) {
     this.#origin = endpoint(url, fixtures);
     this.#fixtures = fixtures;
     this.#deviceStore = deviceStore;
     this.#localState = fixtures ? localState : undefined;
+    this.#cache = fixtures ? cache : undefined;
     this.#trace = trace;
   }
 
@@ -171,7 +175,10 @@ class DesktopApi {
             device_proof: await this.#proof('REFRESH', session.device_id),
           },
         });
-        if (this.#session === session) this.#session = refreshed;
+        if (this.#session === session) {
+          this.#session = refreshed;
+          this.#saveSession();
+        }
       })().finally(() => { this.#refreshing = undefined; });
     }
     await this.#refreshing;
@@ -264,8 +271,10 @@ class DesktopApi {
       throw new DesktopError('LOCAL_OUTBOX_UNAVAILABLE');
     }
     this.#session = session;
+    this.#cacheDisabled = false;
     this.#sessionGeneration++;
     this.#loginPhone = phone;
+    this.#saveSession();
     if (development) return { ...this.#sessionView(), fixture_profile: 'development' };
     return this.#sessionView();
   }
@@ -281,6 +290,7 @@ class DesktopApi {
     } });
     this.#session.device_status = verification.status;
     await this.#deviceStore.set(this.#deviceKey(this.#loginPhone), deviceId);
+    this.#saveSession();
     return { ...this.#sessionView(), verification_id: verification.verification_id };
   }
 
@@ -288,6 +298,7 @@ class DesktopApi {
     const deviceId = id(this.#session?.device_id);
     const verification = await this.#request('/v1/devices/' + deviceId + '/verification', { auth: true });
     this.#session.device_status = verification.status;
+    this.#saveSession();
     return { ...this.#sessionView(), verification_id: verification.verification_id };
   }
 
@@ -302,6 +313,7 @@ class DesktopApi {
   }
 
   async logout() {
+    this.clearCachedSession();
     try {
       if (this.#session) await this.#request('/v1/auth/logout', { method: 'POST', auth: true });
     } finally {
@@ -314,7 +326,82 @@ class DesktopApi {
     }
   }
 
-  list(section) {
+  #saveSession() {
+    if (this.#cacheDisabled || this.#session?.device_status !== 'ACTIVE') return;
+    this.#cacheAccess(cache => cache.saveSession(this.#origin, { session: this.#session, phone: this.#loginPhone }));
+  }
+
+  async restoreSession() {
+    if (this.#session) return this.#sessionView();
+    const saved = this.#cacheAccess(cache => cache.session(this.#origin));
+    if (saved?.session.device_status !== 'ACTIVE') return null;
+    this.#pending = new Map(await this.#localState?.load(this.#localStateKey(saved.session)).catch(() => []) ?? []);
+    this.#session = saved.session;
+    this.#cacheDisabled = false;
+    this.#loginPhone = saved.phone;
+    this.#sessionGeneration++;
+    return this.#sessionView();
+  }
+
+  clearCachedSession() {
+    const owner = this.#session?.device_id && this.#localStateKey(this.#session);
+    this.#cacheEpoch++;
+    this.#cacheDisabled = true;
+    this.#cacheAccess(cache => {
+      cache.saveSession(this.#origin, null);
+      if (owner) cache.clear(owner);
+    });
+  }
+
+  #cacheAccess(work) {
+    try {
+      if (this.#cache) return work(this.#cache);
+    } catch {
+      // A disposable cache must not block online requests.
+    }
+  }
+
+  #cacheForSession(work) {
+    if (this.#cacheDisabled || this.#session?.device_status !== 'ACTIVE') return;
+    const owner = this.#localStateKey(this.#session);
+    return this.#cacheAccess(cache => work(cache, owner));
+  }
+
+  cachedConversations() {
+    return this.#cacheForSession((cache, owner) => cache.conversations(owner));
+  }
+
+  rememberConversations(page) {
+    this.#cacheForSession((cache, owner) => cache.saveConversations(owner, page));
+  }
+
+  cachedHistory({ conversationId, topicId, replyTo }) {
+    if (topicId || replyTo) return null;
+    const page = this.#cacheForSession((cache, owner) => cache.history(owner, id(conversationId)));
+    if (!page) return null;
+    return { ...page, items: page.items.map(({ cached_attachment, ...row }) => {
+      if (cached_attachment) this.#attachments.set(cached_attachment.id, cached_attachment);
+      return row;
+    }) };
+  }
+
+  #cacheMessage(row) {
+    const attachment = row.fixture_attachment && this.#attachments.get(row.fixture_attachment.id);
+    return { ...row, ...(attachment && { cached_attachment: attachment }) };
+  }
+
+  clearMediaCache() {
+    this.#cacheEpoch++;
+    this.#videoChunks.clear();
+    this.#cacheForSession((cache, owner) => cache.clearMedia(owner));
+  }
+
+  invalidateCachedHistory() {
+    this.#cacheEpoch++;
+    this.#cacheForSession((cache, owner) => cache.reset(owner));
+  }
+
+  async list(section) {
     const paths = {
       conversations: '/v1/conversations', contacts: '/v1/contacts',
       inbox: '/v1/friend-requests?direction=INBOUND', outgoing: '/v1/friend-requests?direction=OUTBOUND&state=PENDING',
@@ -328,19 +415,43 @@ class DesktopApi {
         'page_token=' + encodeURIComponent(section.pageToken), { auth: true });
     }
     if (!Object.hasOwn(paths, section)) throw new DesktopError('REQUEST_INVALID');
-    return this.#request(paths[section], { auth: true });
+    const generation = this.#sessionGeneration;
+    const epoch = this.#cacheEpoch;
+    const page = await this.#request(paths[section], { auth: true });
+    if (generation === this.#sessionGeneration && epoch === this.#cacheEpoch) {
+      if (section === 'contacts') this.#cacheForSession((cache, owner) => cache.saveContacts(owner, page.items));
+      if (section === 'conversations') this.rememberConversations(page);
+    }
+    return page;
   }
 
   search(query) {
     return this.#request('/v1/users/search?q=' + encodeURIComponent(text(query, 1, 128)), { auth: true });
   }
 
-  profile(userId) {
-    return this.#request(userId ? '/v1/users/' + id(userId) + '/profile' : '/v1/users/me', { auth: true });
+  async profile(userId) {
+    const epoch = this.#cacheEpoch;
+    const key = userId ? id(userId) : 'me';
+    try {
+      const profile = await this.#request(userId ? '/v1/users/' + key + '/profile' : '/v1/users/me', { auth: true });
+      if (epoch === this.#cacheEpoch) this.#cacheForSession((cache, owner) => cache.saveProfile(owner, key, profile));
+      return profile;
+    } catch (error) {
+      if (epoch === this.#cacheEpoch && error.code === 'NETWORK_UNAVAILABLE') {
+        const profile = this.#cacheForSession((cache, owner) => cache.profile(owner, key));
+        if (profile) return profile;
+      } else if (epoch === this.#cacheEpoch && error.status === 404) {
+        this.#cacheForSession((cache, owner) => cache.removeProfile(owner, key));
+      }
+      throw error;
+    }
   }
 
-  updateProfile(body) {
-    return this.#request('/v1/users/me', { method: 'PATCH', auth: true, body });
+  async updateProfile(body) {
+    const epoch = this.#cacheEpoch;
+    const profile = await this.#request('/v1/users/me', { method: 'PATCH', auth: true, body });
+    if (epoch === this.#cacheEpoch) this.#cacheForSession((cache, owner) => cache.saveProfile(owner, 'me', profile));
+    return profile;
   }
 
   removeContact(userId) {
@@ -361,12 +472,25 @@ class DesktopApi {
       { method: 'PATCH', auth: true, body: { [field]: value } });
   }
 
-  recallMessage(messageId) {
-    return this.#request('/v1/messages/' + id(messageId) + '/recall', { method: 'POST', auth: true });
+  recallMessage(args) {
+    return this.#removeMessage(args, true);
   }
 
-  deleteMessageView(messageId) {
-    return this.#request('/v1/messages/' + id(messageId) + '/view', { method: 'DELETE', auth: true });
+  deleteMessageView(args) {
+    return this.#removeMessage(args, false);
+  }
+
+  async #removeMessage(args, recall) {
+    const messageId = id(typeof args === 'string' ? args : args?.messageId);
+    const conversation = typeof args === 'object' && id(args.conversationId);
+    const generation = this.#sessionGeneration;
+    const result = await this.#request('/v1/messages/' + messageId + (recall ? '/recall' : '/view'),
+      { method: recall ? 'POST' : 'DELETE', auth: true });
+    if (conversation && generation === this.#sessionGeneration) {
+      this.#cacheEpoch++;
+      this.#cacheForSession((cache, owner) => cache.removeMessage(owner, conversation, messageId, recall));
+    }
+    return result;
   }
 
   createGroup({ name, description, type, encryptionMode }) {
@@ -486,14 +610,26 @@ class DesktopApi {
 
   async history({ conversationId, before, topicId, replyTo }) {
     const generation = this.#sessionGeneration;
+    const epoch = this.#cacheEpoch;
     const conversation = id(conversationId);
     if (before != null && (typeof before !== 'string' || !sequence.test(before))) throw new DesktopError('REQUEST_INVALID');
     const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '') +
       (topicId ? '&topic_id=' + id(topicId) : '') + (replyTo ? '&reply_to=' + id(replyTo) : '');
-    const page = await this.#request(path, { auth: true });
+    const page = await this.#request(path, { auth: true }).catch(error => {
+      if (generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
+        this.#cacheEpoch++;
+        this.#cacheForSession((cache, owner) => cache.invalidate(owner, conversation));
+      }
+      throw error;
+    });
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
     const items = await Promise.all(page.items.map(row => this.#projectMessage(row, conversation)));
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+    if (epoch === this.#cacheEpoch && !before && !topicId && !replyTo &&
+        (items.length ? items.every(row => row.encryption_mode === 'CLOUD') :
+          this.#cacheForSession((cache, owner) => cache.history(owner, conversation)))) {
+      this.#cacheForSession((cache, owner) => cache.saveHistory(owner, conversation, { items: items.map(row => this.#cacheMessage(row)) }));
+    }
     return { ...page, items };
   }
 
@@ -513,10 +649,18 @@ class DesktopApi {
   }
 
   loadSyncCheckpoint() {
+    if (this.#cache) return this.#cacheForSession((cache, owner) => cache.checkpoint(owner));
     return this.#localState?.loadSync(this.#localStateKey(this.#session));
   }
 
-  saveSyncCheckpoint(state) {
+  saveSyncCheckpoint(state, reset = false) {
+    if (this.#cache) {
+      if (reset || state.events.length) this.#cacheEpoch++;
+      return this.#cacheForSession((cache, owner) => cache.sync(owner, {
+        ...state,
+        events: state.events.map(event => ({ ...event, data: this.#cacheMessage(event.data) })),
+      }, reset));
+    }
     return this.#localState?.saveSync(this.#localStateKey(this.#session), state);
   }
 
@@ -546,6 +690,7 @@ class DesktopApi {
     }
     const attachment = parseAttachment(fixture_text, row.attachment_ids);
     if (attachment) {
+      if (row.encryption_mode === 'CLOUD') attachment.cacheKey = [conversation, row.message_id, attachment.id].join('|');
       this.#attachments.set(attachment.id, attachment);
       return { ...row, fixture_attachment: {
         id: attachment.id, name: attachment.name, size: attachment.size,
@@ -699,14 +844,37 @@ class DesktopApi {
   }
 
   async #attachmentBytes(attachmentId, preview, onProgress, inline = false, signal) {
-    await this.#fixtureEndpoint();
     const entry = this.#attachments.get(id(attachmentId));
     if (!entry || (inline && !canLoadInline(entry.type, entry.size)) ||
         (preview && !canPreview(entry.type, entry.size))) throw new DesktopError('RESOURCE_NOT_FOUND');
     const expected = ciphertextSize(entry);
+    const epoch = this.#cacheEpoch;
+    const generation = this.#sessionGeneration;
     const progress = transferProgress(onProgress, entry.type, expected);
     progress(0, 'prepare');
-    const location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+    const cached = () => {
+      if (!entry.cacheKey || epoch !== this.#cacheEpoch || generation !== this.#sessionGeneration || signal?.aborted) return;
+      const bytes = this.#cacheForSession((cache, owner) => cache.media(owner, entry.cacheKey));
+      if (bytes) {
+        try { return { entry, bytes: unpack(bytes, entry) }; } catch { /* Fetch a fresh copy. */ }
+      }
+    };
+    let location;
+    try {
+      await this.#fixtureEndpoint();
+      location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+    } catch (error) {
+      if (error.code === 'NETWORK_UNAVAILABLE') {
+        const local = cached();
+        if (local) return local;
+      } else if (entry.cacheKey && generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
+        this.#cacheEpoch++;
+        this.#cacheForSession((cache, owner) => cache.removeMedia(owner, entry.cacheKey));
+      }
+      throw error;
+    }
+    const local = cached();
+    if (local) return local;
     const timeout = AbortSignal.timeout(120000);
     const response = await fetch(this.#blobUrl(location.download_url, 'download'), {
       redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -723,7 +891,14 @@ class DesktopApi {
         progress(length);
       }
       progress(length, 'confirm');
-      return { entry, bytes: unpack(Buffer.concat(chunks, length), entry) };
+      const encrypted = Buffer.concat(chunks, length);
+      const bytes = unpack(encrypted, entry);
+      if (generation !== this.#sessionGeneration) throw new Error('Session changed');
+      if (entry.cacheKey && epoch === this.#cacheEpoch && !entry.video_chunks &&
+          /^(audio\/wav|image\/)/.test(entry.type ?? '')) {
+        this.#cacheForSession((cache, owner) => cache.saveMedia(owner, entry.cacheKey, encrypted));
+      }
+      return { entry, bytes };
     } catch {
       throw new DesktopError('ATTACHMENT_NOT_READY');
     }
