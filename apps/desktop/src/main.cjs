@@ -17,12 +17,18 @@ protocol.registerSchemesAsPrivileged([
 
 let window;
 let pickedAttachment;
-let inlineTransfer;
+const inlineTransfers = new Map();
 const activeVideos = new Map();
 
 function closeVideo(path) {
   activeVideos.get(path)?.controller.abort();
   activeVideos.delete(path);
+}
+
+function releaseVideos() {
+  for (const controller of inlineTransfers.values()) controller.abort();
+  inlineTransfers.clear();
+  for (const path of activeVideos.keys()) closeVideo(path);
 }
 
 function localDevices() {
@@ -154,6 +160,10 @@ function createWindow() {
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
+  window.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) releaseVideos();
+  });
+  window.webContents.on('render-process-gone', releaseVideos);
   if (devTools) {
     window.webContents.on('before-input-event', (event, input) => {
       if (input.key !== 'F12' || input.type !== 'keyDown' || input.isAutoRepeat) return;
@@ -163,8 +173,7 @@ function createWindow() {
   }
   window.on('closed', () => {
     pickedAttachment = window = undefined;
-    inlineTransfer?.controller.abort();
-    for (const path of activeVideos.keys()) closeVideo(path);
+    releaseVideos();
   });
   void window.loadURL(page);
 }
@@ -283,23 +292,21 @@ app.whenReady().then(async () => {
       }
       if (command === 'loadInlineVideo') {
         const { id, requestId } = args ?? {};
-        if (!Number.isSafeInteger(requestId)) throw new DesktopError('REQUEST_INVALID');
-        inlineTransfer?.controller.abort();
-        const transfer = { requestId, controller: new AbortController() };
-        inlineTransfer = transfer;
+        if (!Number.isSafeInteger(requestId) || inlineTransfers.has(requestId)) throw new DesktopError('REQUEST_INVALID');
+        const controller = new AbortController();
+        inlineTransfers.set(requestId, controller);
         try {
-          return { ok: true, data: await api.previewAttachment(id, undefined, true, transfer.controller.signal) };
+          return { ok: true, data: await api.previewAttachment(id, undefined, true, controller.signal) };
         } finally {
-          if (inlineTransfer === transfer) inlineTransfer = undefined;
+          if (inlineTransfers.get(requestId) === controller) inlineTransfers.delete(requestId);
         }
       }
       if (command === 'cancelInlineVideo') {
-        if (inlineTransfer?.requestId === args) inlineTransfer.controller.abort();
+        inlineTransfers.get(args)?.abort();
         return { ok: true };
       }
       if (command === 'openVideo') {
         const entry = api.streamableVideo(args);
-        while (activeVideos.size >= 2) closeVideo(activeVideos.keys().next().value);
         const path = '/stream-video/' + randomUUID();
         activeVideos.set(path, { ...entry, controller: new AbortController(),
           bytes: (start, end, signal) => api.videoBytes(args, start, end, signal) });
@@ -319,8 +326,7 @@ app.whenReady().then(async () => {
         realtime.stop();
         notificationSettings.clear();
         pickedAttachment = undefined;
-        inlineTransfer?.controller.abort();
-        for (const path of activeVideos.keys()) closeVideo(path);
+        releaseVideos();
       }
       if (command === 'startRealtime') {
         api.realtimeCredentials();

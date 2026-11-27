@@ -129,7 +129,7 @@ void main() {
   );
 
   testWidgets(
-    'unsaved large videos start loading as soon as they enter the viewport',
+    'all visible videos load independently, including at the viewport edge',
     (tester) async {
       final api = _PreviewApi();
       final playback = InlineVideoPlayback();
@@ -155,7 +155,6 @@ void main() {
                 children: [
                   const SizedBox(height: 340),
                   video('small', 2000000),
-                  const SizedBox(height: 260),
                   video('large', 9000000),
                   const SizedBox(height: 400),
                 ],
@@ -165,30 +164,32 @@ void main() {
         ),
       );
       expect(api.downloads, isEmpty);
-      scroll.jumpTo(80);
+      scroll.jumpTo(46);
       await tester.pump();
       expect(api.downloads, isEmpty);
-      scroll.jumpTo(220);
+      scroll.jumpTo(47);
       await tester.pump();
       expect(api.downloads, ['small']);
-      expect(playback.value, isNotNull);
+      scroll.jumpTo(300);
       await tester.pump();
-      expect(
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is CircularProgressIndicator &&
-              widget.semanticsLabel == '正在缓冲视频',
-        ),
-        findsOneWidget,
+      expect(api.downloads, ['small', 'large']);
+      await tester.pump();
+      final buffers = find.byWidgetPredicate(
+        (widget) =>
+            widget is CircularProgressIndicator &&
+            widget.semanticsLabel == '正在缓冲视频',
       );
-      playback.setForeground(false);
-      expect(playback.value, isNull);
-      scroll.jumpTo(720);
+      expect(buffers, findsNWidgets(2));
+      scroll.jumpTo(550);
       await tester.pump();
+      await tester.pump();
+      expect(buffers, findsOneWidget);
+      playback.setForeground(false);
+      await tester.pump();
+      expect(buffers, findsNothing);
       playback.setForeground(true);
       await tester.pump();
-      expect(playback.value, isNotNull);
-      expect(api.downloads, ['small', 'large']);
+      expect(api.downloads, ['small', 'large', 'large']);
       await tester.pumpWidget(const SizedBox.shrink());
       api.complete.complete(Uint8List(0));
     },

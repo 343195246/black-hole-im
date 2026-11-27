@@ -895,7 +895,7 @@ function observeVideoBuffer(video, indicator) {
     video.addEventListener(event, () => { if (video.hasAttribute('src')) indicator.hidden = false; });
   }
   for (const event of ['playing', 'canplay', 'ended', 'error']) {
-    video.addEventListener(event, () => { indicator.hidden = true; });
+    video.addEventListener(event, () => { if (video.hasAttribute('src')) indicator.hidden = true; });
   }
 }
 
@@ -979,15 +979,13 @@ function toggleViewerZoom() {
   zoom.setAttribute('aria-pressed', 'true');
 }
 
-const visibleVideos = new Map();
+const visibleVideos = new Set();
+const inlineVideos = new Map();
 const inlinePositions = new Map();
 const recentVideoPosters = new Map();
 const pendingThumbnails = new Set();
 let thumbnailRequests = 0;
 let nextInlineRequestId = 0;
-let loadingInline;
-let playingInline;
-let wantedInline;
 
 function posterUrl(poster) {
   return poster ? 'data:image/jpeg;base64,' + poster : '';
@@ -1040,13 +1038,15 @@ function showVideoPoster(cover, poster) {
   cover.prepend(image);
 }
 
+// Include a small positive threshold so a cover touching the edge is checked again when it becomes visible.
 const thumbnailObserver = new IntersectionObserver(entries => {
   for (const entry of entries) {
     const cover = entry.target;
+    if (!cover.isConnected) continue;
     if (cover.dataset.video === 'true') {
-      if (entry.intersectionRatio < 0.25) delete cover.dataset.videoFailed;
-      if (entry.intersectionRatio > 0) visibleVideos.set(cover, entry.intersectionRatio);
+      if (entry.isIntersecting && entry.intersectionRatio > 0) visibleVideos.add(cover);
       else {
+        delete cover.dataset.videoFailed;
         visibleVideos.delete(cover);
       }
     } else if (entry.isIntersecting && !cover.dataset.thumbnailUrl) {
@@ -1057,7 +1057,7 @@ const thumbnailObserver = new IntersectionObserver(entries => {
   }
   updateInlinePlayback();
   loadThumbnails();
-}, { root: element('timeline'), threshold: [0, 0.01, 0.25, 0.5, 0.75, 1] });
+}, { root: element('timeline'), threshold: [0, 0.000001] });
 
 function loadThumbnails() {
   while (thumbnailRequests < 2 && pendingThumbnails.size) {
@@ -1093,12 +1093,17 @@ async function loadThumbnail(cover) {
   }
 }
 
-function releaseInlineVideo() {
-  if (!playingInline) return;
-  const { cover, video, url } = playingInline;
-  playingInline = undefined;
+function releaseInlineVideo(cover) {
+  const player = inlineVideos.get(cover);
+  if (!player) return;
+  inlineVideos.delete(cover);
   cover.classList.remove('is-playing', 'has-video-frame');
   cover.querySelector('.media-buffer').hidden = true;
+  const { video, url, id } = player;
+  if (!video) {
+    if (cover.dataset.streaming !== 'true') void call('cancelInlineVideo', id).catch(() => {});
+    return;
+  }
   video.pause();
   video.remove();
   if (video.currentTime) {
@@ -1113,55 +1118,34 @@ function releaseInlineVideo() {
 }
 
 function updateInlinePlayback() {
-  let best = 0;
-  const previous = wantedInline;
-  wantedInline = undefined;
-  if (!document.hidden && !element('attachment-preview').open) {
-    for (const [cover, ratio] of visibleVideos) {
-      if (!cover.isConnected || cover.dataset.videoFailed || ratio < 0.25) continue;
-      if (ratio > best || (ratio === best && cover === playingInline?.cover)) {
-        best = ratio;
-        wantedInline = cover;
-      }
-    }
+  const enabled = !document.hidden && !element('attachment-preview').open;
+  for (const cover of inlineVideos.keys()) {
+    if (!enabled || !visibleVideos.has(cover) || !cover.isConnected) releaseInlineVideo(cover);
   }
-  if (loadingInline && loadingInline.cover !== wantedInline) {
-    const { id, cover } = loadingInline;
-    cover.querySelector('.media-buffer').hidden = true;
-    loadingInline = undefined;
-    void call('cancelInlineVideo', id).catch(() => {});
+  if (!enabled) return;
+  for (const cover of visibleVideos) {
+    if (!cover.isConnected || cover.dataset.videoFailed || inlineVideos.has(cover)) continue;
+    const player = { cover, id: ++nextInlineRequestId };
+    inlineVideos.set(cover, player);
+    void loadInlineVideo(player);
   }
-  if (wantedInline === playingInline?.cover) {
-    if (playingInline && (!playingInline.video.ended || previous !== wantedInline)) {
-      playInline(playingInline);
-    }
-    return;
-  }
-  releaseInlineVideo();
-  if (!wantedInline || loadingInline) return;
-  const request = { cover: wantedInline, id: ++nextInlineRequestId };
-  loadingInline = request;
-  void loadInlineVideo(request).finally(() => {
-    if (loadingInline !== request) return;
-    loadingInline = undefined;
-    updateInlinePlayback();
-  });
 }
 
 function playInline(player) {
   const { video, cover } = player;
-  if (!video.paused || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+  if (inlineVideos.get(cover) !== player || !video || !video.paused || video.ended || video.seeking ||
+      video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
       player.pendingPlay || player.blocked) return;
   let aborted = false;
   player.pendingPlay = video.play().catch(error => {
     aborted = error.name === 'AbortError';
-    if (playingInline === player && wantedInline === cover && !aborted) {
+    if (inlineVideos.get(cover) === player && !aborted) {
       player.blocked = true;
       console.warn('[媒体] 小窗视频自动播放失败', error.name);
     }
   }).finally(() => {
     player.pendingPlay = undefined;
-    if (aborted && !player.retrying && playingInline === player && wantedInline === cover) {
+    if (aborted && !player.retrying && inlineVideos.get(cover) === player) {
       player.retrying = true;
       playInline(player);
     } else {
@@ -1170,15 +1154,15 @@ function playInline(player) {
   });
 }
 
-async function loadInlineVideo(request) {
-  const { cover, id } = request;
+async function loadInlineVideo(player) {
+  const { cover, id } = player;
   const buffer = cover.querySelector('.media-buffer');
   buffer.hidden = false;
   try {
     const url = cover.dataset.streaming === 'true' ? await call('openVideo', cover.dataset.thumbnail) :
       await call('loadInlineVideo', { id: cover.dataset.thumbnail, requestId: id })
         .then(preview => URL.createObjectURL(new Blob([preview.bytes], { type: preview.type })));
-    if (loadingInline !== request || wantedInline !== cover || !cover.isConnected) {
+    if (inlineVideos.get(cover) !== player || !cover.isConnected) {
       releaseVideoUrl(url);
       return;
     }
@@ -1192,12 +1176,15 @@ async function loadInlineVideo(request) {
     if (existingPoster) video.poster = existingPoster.src;
     observeVideoBuffer(video, buffer);
     video.addEventListener('playing', () => {
-      if (playingInline?.video === video && wantedInline === cover) cover.classList.add('is-playing', 'has-video-frame');
+      if (inlineVideos.get(cover) === player) cover.classList.add('is-playing', 'has-video-frame');
     });
-    video.addEventListener('pause', () => cover.classList.remove('is-playing'));
-    video.addEventListener('ended', () => cover.classList.remove('is-playing'));
+    for (const event of ['pause', 'ended']) {
+      video.addEventListener(event, () => {
+        if (inlineVideos.get(cover) === player) cover.classList.remove('is-playing');
+      });
+    }
     video.addEventListener('loadeddata', () => {
-      if (playingInline?.video !== video) return;
+      if (inlineVideos.get(cover) !== player) return;
       const id = cover.dataset.thumbnail;
       if (!cover.querySelector('.video-poster')) {
         const poster = captureVideoFrame(video);
@@ -1210,26 +1197,24 @@ async function loadInlineVideo(request) {
       }
       const position = inlinePositions.get(id);
       if (position > 0 && position < video.duration) video.currentTime = position;
-      updateInlinePlayback();
+      playInline(player);
     }, { once: true });
-    video.addEventListener('seeked', updateInlinePlayback);
-    video.addEventListener('canplay', () => {
-      if (!video.ended) updateInlinePlayback();
-    });
+    video.addEventListener('seeked', () => playInline(player));
+    video.addEventListener('canplay', () => playInline(player));
     video.addEventListener('error', () => {
-      if (playingInline?.video !== video) return;
+      if (inlineVideos.get(cover) !== player) return;
       cover.dataset.videoFailed = 'decode';
       console.warn('[媒体] 小窗视频解码失败', video.error?.code);
-      releaseInlineVideo();
-      updateInlinePlayback();
+      releaseInlineVideo(cover);
     }, { once: true });
-    playingInline = { cover, video, url };
+    player.video = video;
+    player.url = url;
     video.src = url;
     cover.insertBefore(video, cover.querySelector('.media-play'));
   } catch {
-    if (loadingInline === request) {
-      buffer.hidden = true;
+    if (inlineVideos.get(cover) === player) {
       cover.dataset.videoFailed = 'download';
+      releaseInlineVideo(cover);
     }
   }
 }
@@ -1242,7 +1227,6 @@ new MutationObserver(records => {
         thumbnailObserver.unobserve(cover);
         pendingThumbnails.delete(cover);
         visibleVideos.delete(cover);
-        if (playingInline?.cover === cover) releaseInlineVideo();
         if (cover.dataset.thumbnailUrl) URL.revokeObjectURL(cover.dataset.thumbnailUrl);
       }
     }
@@ -1251,9 +1235,10 @@ new MutationObserver(records => {
 }).observe(element('timeline'), { childList: true });
 document.addEventListener('visibilitychange', updateInlinePlayback);
 document.addEventListener('pointerdown', () => {
-  if (playingInline?.blocked && playingInline.cover === wantedInline) {
-    playingInline.blocked = false;
-    playInline(playingInline);
+  for (const player of inlineVideos.values()) {
+    if (!player.blocked) continue;
+    player.blocked = false;
+    playInline(player);
   }
 });
 
