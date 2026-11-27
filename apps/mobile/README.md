@@ -4,6 +4,8 @@
 
 ## 运行
 
+[Android 真机调试](android-device-debugging.md)介绍 Windows 下通过 Wi‑Fi 编译、安装和调试最新客户端的步骤。
+
 Windows 下从仓库根目录运行 `pwsh -File scripts/start-local-client.ps1 -Client Mobile`，启动器会读取根目录 `.env` 的移动端配置。
 
 在本目录使用 Flutter 3.50 或更新版本：

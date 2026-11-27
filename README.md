@@ -84,6 +84,8 @@ pwsh -File scripts/start-local-client.ps1 -Client Desktop
 
 在 Flutter Android 模拟器中，调试构建通过 `10.0.2.2` 访问主机的 API。Flutter SDK 和对应平台工具链须已安装。
 
+使用实体手机时，见 [Android 真机调试](apps/mobile/android-device-debugging.md)。
+
 ```powershell
 pwsh -File scripts/start-local-client.ps1 -Client Mobile
 ```
