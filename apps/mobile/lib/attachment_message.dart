@@ -99,6 +99,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   bool get _shouldPlayInline =>
       _visible && !_inlineFailed && widget.inlinePlayback?.enabled == true;
 
+  // Muted Android players still contend for audio focus unless mixing is enabled.
+  VideoPlayerOptions? get _videoOptions =>
+      Platform.isAndroid ? VideoPlayerOptions(mixWithOthers: true) : null;
+
   String get _extension => _item.name.contains('.')
       ? _item.name.split('.').last.toUpperCase()
       : 'FILE';
@@ -342,7 +346,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         '${directory.path}${Platform.pathSeparator}video.$extension',
       );
       await file.writeAsBytes(bytes);
-      controller = VideoPlayerController.file(file);
+      controller = VideoPlayerController.file(
+        file,
+        videoPlayerOptions: _videoOptions,
+      );
       await Future.any([controller.initialize(), cancel.future])
           .timeout(const Duration(seconds: 15));
       if (cancel.isCompleted) return;
@@ -367,7 +374,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     var adopted = false;
     try {
       if (cancel.isCompleted || !_shouldLoadVideo) return;
-      controller = VideoPlayerController.networkUrl(source.url);
+      controller = VideoPlayerController.networkUrl(
+        source.url,
+        videoPlayerOptions: _videoOptions,
+      );
       await Future.any([controller.initialize(), cancel.future])
           .timeout(const Duration(seconds: 45));
       if (cancel.isCompleted) return;
