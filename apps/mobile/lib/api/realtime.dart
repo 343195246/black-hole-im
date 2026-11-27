@@ -176,8 +176,7 @@ class RealtimeSession {
         }
       } else if (_authenticated &&
           event != null &&
-          event >= 13 &&
-          event <= 26) {
+          ((event >= 13 && event <= 26) || event == 29)) {
         _scheduleSync();
       } else if (!_authenticated && event == 28) {
         _disconnected(socket);

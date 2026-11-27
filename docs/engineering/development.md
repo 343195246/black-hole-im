@@ -46,6 +46,20 @@ Flutter 真机通过 HTTPS/WSS 访问集成环境。Electron 可直接使用上�
 
 本机联调可在启动器与冒烟测试进程中设置同一组六位数字 `IM_DEV_RECOVERY_MAIL_CODE`，验证首次绑定恢复邮箱、恢复码轮换、密码重置、旧会话失效和设备身份保留。夹具直接校验测试码，仅处理合成邮箱；实际邮件收件和失去全部设备后的身份恢复仍待接入。清空该变量可关闭邮件恢复夹具。
 
+### 本地通话联调
+
+先执行 `npm --prefix backend run db:init`。使用官方 LiveKit 服务二进制启动媒体节点，并通过进程环境传入 `LIVEKIT_KEYS`，值为 `<API key>: <API secret>`。使用现场生成的随机密钥。 [LiveKit 安装](https://github.com/livekit/livekit#install)
+
+```powershell
+livekit-server --config infrastructure/livekit/livekit.yaml --bind 127.0.0.1
+```
+
+在后端环境中设置相同的 `LIVEKIT_API_KEY`、`LIVEKIT_API_SECRET`，将 `IM_CALLS_URL` 设置为客户端能够访问的信令地址。同机 Electron 联调可使用 `ws://127.0.0.1:7880`。手机和电脑在同一网络联调时，优先配置可验证证书的 `wss://` 地址。手机访问电脑使用电脑可达地址。
+
+设置 `IM_TEST_CALLS=1` 后运行 `npm --prefix tests/integration run smoke`，用已启用通话的联调后端验证重复请求、多设备抢接、席位授权和历史记录。
+
+需要校验媒体加入资格的部署，把 LiveKit 的 7880 端口放在私网，并接入信令代理的授权子请求。将客户端地址指向该 HTTPS 域名对应的 `wss://`，`IM_CALLS_INTERNAL_URL` 指向私网 LiveKit 服务。单独开放媒体 ICE 端口并按需配置 TURN/TLS。媒体令牌属于短期凭证，代理日志应避免记录完整查询串和授权头。 [信令入口示例](../../infrastructure/livekit/nginx-location.conf) · [LiveKit 媒体端口](https://docs.livekit.io/transport/self-hosting/ports-firewall/)
+
 ## 开发顺序与完成条件
 
 ### V1.0 联调进度

@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'api/im_api.dart';
 import 'api/fixture_attachment.dart';
@@ -18,6 +20,7 @@ part 'group_management.dart';
 part 'report_dialog.dart';
 part 'recovery_dialog.dart';
 part 'navigation_pages.dart';
+part 'calls.dart';
 
 const _ground = Color(0xfffbf7f8);
 const _ink = Color(0xff111827);
@@ -846,6 +849,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   RealtimeSession? _realtime;
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _realtimeRefresh;
+  _Calls? _calls;
+  OverlayEntry? _callOverlay;
 
   ImApi get api => widget.api;
   Session get session => widget.session;
@@ -855,6 +860,15 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     super.initState();
     if (!api.enableRealtime) return;
     WidgetsBinding.instance.addObserver(this);
+    final calls = _calls = _Calls(api, session);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final overlay = _callOverlay = OverlayEntry(
+        builder: (_) => _CallOverlay(calls),
+      );
+      Overlay.of(context, rootOverlay: true).insert(overlay);
+      calls.setForeground(true);
+    });
     final realtime = RealtimeSession(api, session);
     _realtime = realtime;
     _realtimeSubscription = realtime.updates.listen(_onRealtimeUpdate);
@@ -863,10 +877,21 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) =>
-      _realtime?.setForeground(state == AppLifecycleState.resumed);
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _realtime?.setForeground(state == AppLifecycleState.resumed);
+    _calls?.setForeground(state == AppLifecycleState.resumed);
+  }
 
   void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (const {
+      'call.updated',
+      'snapshot',
+      'group.updated',
+      'block.updated',
+      'contact.updated',
+    }.contains(update.event)) {
+      unawaited(_calls?.refresh());
+    }
     if (update.event == 'session.unavailable') {
       final message = update.data['message'];
       if (message is String) {
@@ -950,6 +975,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     _realtimeRefresh?.cancel();
     unawaited(_realtimeSubscription?.cancel());
     _realtime?.close();
+    _callOverlay?.remove();
+    _callOverlay?.dispose();
+    _calls?.dispose();
     _query.dispose();
     _chatSearch.dispose();
     super.dispose();
@@ -992,6 +1020,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           encryptionMode: encryptionMode,
           realtime: _realtime?.updates,
           recordHistory: _realtime?.recordHistory,
+          calls: _calls,
         ),
       ),
     );
@@ -1640,6 +1669,28 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         ),
       ),
     ),
+    if (_calls case final calls?)
+      ListenableBuilder(
+        listenable: calls,
+        builder: (context, _) => calls.enabled
+            ? _settingsTile(Icons.call_outlined, '通话记录', () {
+                Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => _CallHistory(
+                      calls,
+                      (record) => _chat(
+                        stringField(record, 'conversation_id'),
+                        stringField(record, 'title'),
+                        group: record['kind'] == 'GROUP',
+                        peer: record['peer_user_id'] as String?,
+                        encryptionMode: 'CLOUD',
+                      ),
+                    ),
+                  ),
+                );
+              })
+            : const SizedBox.shrink(),
+      ),
     _settingsTile(Icons.devices_outlined, '登录设备', () {
       unawaited(
         _openDirectoryPage(_DevicesPage(api, session, _realtime?.updates)),
@@ -2029,6 +2080,7 @@ class _Conversation extends StatefulWidget {
     this.peer,
     this.realtime,
     this.recordHistory,
+    this.calls,
   });
   final ImApi api;
   final Session session;
@@ -2040,6 +2092,7 @@ class _Conversation extends StatefulWidget {
   final String? peer;
   final Stream<RealtimeUpdate>? realtime;
   final void Function(List<JsonObject>)? recordHistory;
+  final _Calls? calls;
 
   @override
   State<_Conversation> createState() => _ConversationState();
@@ -2048,6 +2101,9 @@ class _Conversation extends StatefulWidget {
 class _ConversationState extends State<_Conversation>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  final _composerFocus = FocusNode();
+  String? _mentionQuery;
+  Future<JsonObject?>? _mentionMembers;
   bool _composerHasText = false;
   late JsonObject? _room = widget.room;
   JsonObject? _reply;
@@ -2083,11 +2139,16 @@ class _ConversationState extends State<_Conversation>
   int? _uploadPercent;
   bool _fixture = false;
   bool _showLatest = false;
+  bool _inCall = false;
 
   @override
   void initState() {
     super.initState();
     _composer.addListener(_updateComposeMode);
+    _composerFocus.addListener(_updateComposeMode);
+    _inCall = widget.calls?.onDevice == true;
+    if (_inCall) _inlinePlayback.setForeground(false);
+    widget.calls?.addListener(_callActivity);
     WidgetsBinding.instance.addObserver(this);
     _realtimeSubscription = widget.realtime?.listen(_onRealtimeUpdate);
     _fixture = widget.api.hasCachedSession(widget.session);
@@ -2097,8 +2158,25 @@ class _ConversationState extends State<_Conversation>
 
   void _updateComposeMode() {
     final hasText = _composer.text.trim().isNotEmpty;
-    if (_composerHasText != hasText && mounted)
-      setState(() => _composerHasText = hasText);
+    final query = _mentionToken()?.query;
+    if (!mounted || (_composerHasText == hasText && _mentionQuery == query))
+      return;
+    setState(() {
+      _composerHasText = hasText;
+      _mentionQuery = query;
+      if (query != null) _mentionMembers ??= _loadMentionMembers(_groupId!);
+    });
+  }
+
+  void _callActivity() {
+    final inCall = widget.calls?.onDevice == true;
+    if (!mounted || inCall == _inCall) return;
+    setState(() => _inCall = inCall);
+    if (inCall) _voicePlayback.value = null;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _inlinePlayback.setForeground(
+      !inCall && (lifecycle == null || lifecycle == AppLifecycleState.resumed),
+    );
   }
 
   Future<void> _chooseAttachment() async {
@@ -2119,7 +2197,9 @@ class _ConversationState extends State<_Conversation>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _inlinePlayback.setForeground(state == AppLifecycleState.resumed);
+    _inlinePlayback.setForeground(
+      !_inCall && state == AppLifecycleState.resumed,
+    );
     if (state == AppLifecycleState.paused) _voicePlayback.value = null;
   }
 
@@ -2151,11 +2231,13 @@ class _ConversationState extends State<_Conversation>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.calls?.removeListener(_callActivity);
     unawaited(_realtimeSubscription?.cancel());
     _readTimer?.cancel();
     _inlinePlayback.dispose();
     _voicePlayback.dispose();
     _composer.dispose();
+    _composerFocus.dispose();
     _historyScroll.dispose();
     super.dispose();
   }
@@ -2399,14 +2481,17 @@ class _ConversationState extends State<_Conversation>
     try {
       final room = await widget.api.groupDetail(widget.session, id);
       if (mounted)
-        setState(
-          () => _room = {
+        setState(() {
+          _mentionMembers = _mentionToken() == null
+              ? null
+              : _loadMentionMembers(id);
+          _room = {
             ...room,
             'can_send':
                 room['role'] != 'MEMBER' ||
                 room['type'] == 'GROUP' && room['members_can_send'] == true,
-          },
-        );
+          };
+        });
     } on ImApiError catch (error) {
       if (mounted && error.status == 404)
         setState(() {
@@ -2711,6 +2796,7 @@ class _ConversationState extends State<_Conversation>
           room: room,
           realtime: widget.realtime,
           recordHistory: widget.recordHistory,
+          calls: widget.calls,
         ),
       ),
     );
@@ -2756,44 +2842,101 @@ class _ConversationState extends State<_Conversation>
     }
   }
 
-  Future<void> _mentionMember() async {
-    final group = _groupId;
-    if (group == null) return;
-    final rows = widget.api.groupMembers(widget.session, group);
-    final username = await showModalBottomSheet<String>(
-      context: context,
-      builder: (sheet) => SafeArea(
-        child: ListView(
-          children: [
-            const ListTile(title: Text('提及成员')),
-            _Rows(
-              rows: rows,
-              empty: '暂无可选成员',
-              transform: (items) =>
-                  items.where((row) => row['username'] is String),
-              builder: (row) {
-                final name = row['username'] as String;
-                return ListTile(
-                  title: Text('@$name'),
-                  onTap: () => Navigator.of(sheet).pop(name),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-    if (!mounted || username == null) return;
-    final selection = _composer.selection;
-    final text = _composer.text;
-    final start = selection.isValid ? selection.start : text.length;
-    final end = selection.isValid ? selection.end : text.length;
-    final mention = '@$username ';
-    _composer.value = TextEditingValue(
-      text: text.replaceRange(start, end, mention),
-      selection: TextSelection.collapsed(offset: start + mention.length),
+  ({int start, int end, String query})? _mentionToken() {
+    final value = _composer.value;
+    if (!widget.group ||
+        _channel ||
+        _groupId == null ||
+        !_composerFocus.hasFocus ||
+        _sending ||
+        _pending != null ||
+        !value.selection.isValid ||
+        !value.selection.isCollapsed ||
+        !value.composing.isCollapsed)
+      return null;
+    final caret = value.selection.start;
+    if (caret > value.text.length) return null;
+    final match = RegExp(
+      r'(?:^|[^a-z0-9_@])@([a-z0-9_]*)$',
+      caseSensitive: false,
+    ).firstMatch(value.text.substring(0, caret));
+    if (match == null) return null;
+    final query = match.group(1)!;
+    final tail = RegExp(
+      r'^[a-z0-9_]*',
+      caseSensitive: false,
+    ).firstMatch(value.text.substring(caret))!.group(0)!;
+    return (
+      start: caret - query.length - 1,
+      end: caret + tail.length,
+      query: query.toLowerCase(),
     );
   }
+
+  void _chooseMention(String username) {
+    final token = _mentionToken();
+    if (token == null) return;
+    final text = _composer.text;
+    final hasSeparator = RegExp(r'^\s').hasMatch(text.substring(token.end));
+    final mention = '@$username${hasSeparator ? '' : ' '}';
+    _composer.value = TextEditingValue(
+      text: text.replaceRange(token.start, token.end, mention),
+      selection: TextSelection.collapsed(
+        offset: token.start + mention.length + (hasSeparator ? 1 : 0),
+      ),
+    );
+  }
+
+  Future<JsonObject?> _loadMentionMembers(String group) async {
+    try {
+      return await widget.api.groupMembers(widget.session, group);
+    } on ImApiError {
+      return null;
+    }
+  }
+
+  Widget _mentionOptions(String query) => Material(
+    color: Colors.white,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 156),
+      child: FutureBuilder<JsonObject?>(
+        future: _mentionMembers,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const ListTile(dense: true, title: Text('正在加载成员…'));
+          }
+          final members = snapshot.data;
+          if (members == null) {
+            return TextButton(
+              onPressed: () => setState(() {
+                _mentionMembers = _loadMentionMembers(_groupId!);
+              }),
+              child: const Text('无法加载成员，点击重试'),
+            );
+          }
+          final names =
+              resultItems(members)
+                  .map((row) => row['username'])
+                  .whereType<String>()
+                  .where((name) => name.toLowerCase().startsWith(query))
+                  .toList()
+                ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+          if (names.isEmpty)
+            return const ListTile(dense: true, title: Text('没有匹配的成员'));
+          return ListView.builder(
+            padding: EdgeInsets.zero,
+            shrinkWrap: true,
+            itemCount: names.length,
+            itemBuilder: (context, index) => ListTile(
+              dense: true,
+              title: Text('@${names[index]}'),
+              onTap: () => _chooseMention(names[index]),
+            ),
+          );
+        },
+      ),
+    ),
+  );
 
   Widget _messageTile(JsonObject row) {
     final content = _message(row);
@@ -3026,16 +3169,29 @@ class _ConversationState extends State<_Conversation>
         await _refreshRoom();
       }
     } else if (widget.peer case final peer?) {
-      await Navigator.of(context).push<void>(
+      final calls = widget.calls;
+      final mode = await Navigator.of(context).push<String>(
         MaterialPageRoute(
           builder: (route) => UserProfilePage(
             api: widget.api,
             session: widget.session,
             user: peer,
             onMessage: () => Navigator.pop(route),
+            onCall: calls?.enabled == true && widget.encryptionMode == 'CLOUD'
+                ? (video) => Navigator.pop(route, video ? 'VIDEO' : 'AUDIO')
+                : null,
           ),
         ),
       );
+      if (mounted && mode != null && calls != null) {
+        await _ConversationCalls.startCall(
+          context,
+          calls,
+          widget.id,
+          false,
+          mode == 'VIDEO',
+        );
+      }
     }
   }
 
@@ -3098,6 +3254,16 @@ class _ConversationState extends State<_Conversation>
         ),
       ),
       actions: [
+        if (widget.calls case final calls? when !_channel)
+          _ConversationCalls(
+            calls: calls,
+            id: widget.id,
+            group: widget.group,
+            isCloud: widget.encryptionMode == 'CLOUD',
+            canStart:
+                !widget.group ||
+                const {'OWNER', 'ADMIN'}.contains(_room?['role']),
+          ),
         IconButton(
           tooltip: '刷新消息',
           onPressed: _refresh,
@@ -3107,6 +3273,9 @@ class _ConversationState extends State<_Conversation>
     ),
     body: Column(
       children: [
+        if (widget.calls case final calls?
+            when widget.group && !_channel && widget.encryptionMode == 'CLOUD')
+          _GroupCallBar(calls: calls, conversation: widget.id),
         if (_discussionPost case final post?)
           TextButton(
             onPressed: () => _showRoomMessage(post),
@@ -3217,6 +3386,9 @@ class _ConversationState extends State<_Conversation>
             onPressed: () => setState(() => _reply = null),
             child: Text('回复 ${reply['sender_username'] ?? '消息'} · 取消'),
           ),
+        if (_mentionQuery case final query?
+            when _fixture && _canSend && _mentionToken() != null)
+          _mentionOptions(query),
         if (_fixture && _canSend)
           DecoratedBox(
             decoration: const BoxDecoration(
@@ -3227,22 +3399,17 @@ class _ConversationState extends State<_Conversation>
               top: false,
               minimum: const EdgeInsets.fromLTRB(6, 8, 12, 8),
               child: VoiceComposer(
-                enabled: !_sending && _pending == null,
+                enabled: !_sending && _pending == null && !_inCall,
                 showMicrophone:
-                    !_composerHasText && _pending == null && !_sending,
+                    !_composerHasText &&
+                    _pending == null &&
+                    !_sending &&
+                    !_inCall,
                 playback: _voicePlayback,
                 onSend: (voice) => _send(voice: voice),
                 controls: Row(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    if (widget.group && !_channel)
-                      IconButton(
-                        tooltip: '提及成员',
-                        onPressed: _sending || _pending != null
-                            ? null
-                            : _mentionMember,
-                        icon: const Icon(Icons.alternate_email),
-                      ),
                     IconButton(
                       tooltip: '添加媒体或文件',
                       onPressed: _sending || _pending != null
@@ -3253,6 +3420,7 @@ class _ConversationState extends State<_Conversation>
                     Expanded(
                       child: TextField(
                         controller: _composer,
+                        focusNode: _composerFocus,
                         enabled: !_sending && _pending == null,
                         minLines: 1,
                         maxLines: 5,

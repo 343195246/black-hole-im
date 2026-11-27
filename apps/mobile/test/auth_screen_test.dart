@@ -6,10 +6,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _PhoneApi extends ImApi {
-  _PhoneApi({this.profile, this.includeHistory = false})
+  _PhoneApi({this.profile, this.includeHistory = false, bool realtime = false})
     : super(
         baseUri: Uri.parse('https://test.invalid'),
         allowFixture: profile != null,
+        enableRealtime: realtime,
       );
 
   final String? profile;
@@ -121,6 +122,111 @@ class _PhoneApi extends ImApi {
   Future<JsonObject> devices(Session session, {String? page}) async => {
     'items': [
       {'device_id': 'device', 'device_name': '联调设备', 'status': 'ACTIVE'},
+    ],
+  };
+}
+
+class _IncomingCallApi extends _PhoneApi {
+  _IncomingCallApi() : super(profile: 'development', realtime: true);
+
+  final actions = <String>[];
+  JsonObject? call = {
+    'id': 'call_widget',
+    'title': '林夕',
+    'direction': 'INCOMING',
+    'kind': 'DIRECT',
+    'state': 'RINGING',
+    'participation': 'INVITED',
+    'media_mode': 'VIDEO',
+    'is_this_device': false,
+    'generation': 1,
+  };
+
+  @override
+  Future<JsonObject> activeCall(
+    Session session, {
+    String? conversation,
+  }) async => {'enabled': true, 'call': call};
+
+  @override
+  Future<JsonObject> callAction(
+    Session session,
+    String id,
+    String request,
+    String action, {
+    String? user,
+  }) async {
+    actions.add(action);
+    final next = {...?call};
+    switch (action) {
+      case 'ACCEPT':
+        return call = {
+          ...next,
+          'state': 'CONNECTING',
+          'participation': 'JOINING',
+          'is_this_device': true,
+        };
+      case 'END':
+        call = null;
+        return {...next, 'state': 'ENDED'};
+      default:
+        throw StateError('Unexpected call action');
+    }
+  }
+
+  @override
+  Future<JsonObject> callMediaToken(Session session, String call) async =>
+      throw const ImApiError('CALL_MEDIA_PENDING');
+}
+
+class _CloudGroupCallApi extends _IncomingCallApi {
+  _CloudGroupCallApi({this.callsEnabled = true}) {
+    call = null;
+  }
+
+  final bool callsEnabled;
+
+  @override
+  Future<JsonObject> activeCall(
+    Session session, {
+    String? conversation,
+  }) async => {'enabled': callsEnabled, 'call': call};
+
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async => {
+    'items': [
+      {
+        'conversation_id': 'conv_direct_cloud',
+        'peer_user_id': 'usr_cloud_peer',
+        'peer_username': '联调联系人',
+        'type': 'DIRECT',
+        'encryption_mode': 'CLOUD',
+      },
+      {
+        'conversation_id': 'conv_cloud',
+        'group_id': 'grp_cloud',
+        'group_name': '联调群',
+        'type': 'GROUP',
+        'encryption_mode': 'CLOUD',
+        'role': 'OWNER',
+        'can_send': true,
+      },
+    ],
+  };
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async => {
+    'group_id': group,
+    'name': '联调群',
+    'type': 'GROUP',
+    'role': 'OWNER',
+  };
+
+  @override
+  Future<JsonObject> groupMembers(Session session, String group) async => {
+    'items': [
+      {'username': 'Alice'},
+      {'username': 'Bob'},
     ],
   };
 }
@@ -283,6 +389,125 @@ void main() {
     await tester.tap(find.text(prefix).last);
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'video incoming call can answer as audio and return after minimizing',
+    (tester) async {
+      final api = _IncomingCallApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      expect(find.text('视频接听'), findsOneWidget);
+      await tester.tap(find.text('仅语音接听'));
+      await tester.pumpAndSettle();
+      expect(api.actions, ['ACCEPT']);
+      await tester.tap(find.byTooltip('收起通话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('返回通话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('挂断'));
+      await tester.pumpAndSettle();
+      expect(api.actions, ['ACCEPT', 'END']);
+      expect(find.text('返回通话'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets('cloud chats expose calls and groups complete typed mentions', (
+    tester,
+  ) async {
+    await openAuth(tester, source: _CloudGroupCallApi());
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('联调联系人'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('录制语音'), findsOneWidget);
+    await tester.tap(find.byTooltip('音视频通话'));
+    await tester.pumpAndSettle();
+    expect(find.text('语音通话'), findsOneWidget);
+    expect(find.text('视频通话'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('联调群'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('音视频通话'));
+    await tester.pumpAndSettle();
+    expect(find.text('语音通话'), findsOneWidget);
+    expect(find.text('视频通话'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    final composer = find.widgetWithText(TextField, '输入消息');
+    expect(find.byTooltip('提及成员'), findsNothing);
+    await tester.enterText(composer, '前文 @');
+    await tester.pumpAndSettle();
+    expect(find.text('@Alice'), findsOneWidget);
+    expect(find.text('@Bob'), findsOneWidget);
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '前文 @al 后文',
+        selection: TextSelection.collapsed(offset: 6),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('@Bob'), findsNothing);
+    await tester.tap(find.text('@Alice'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(composer).controller!.text, '前文 @Alice 后文');
+    expect(find.text('@Alice'), findsNothing);
+    await tester.enterText(composer, 'email@example');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的成员'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+    'call menu explains disabled service while voice recording remains available',
+    (tester) async {
+      await openAuth(tester, source: _CloudGroupCallApi(callsEnabled: false));
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('联调联系人'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('录制语音'), findsOneWidget);
+      await tester.tap(find.byTooltip('音视频通话'));
+      await tester.pumpAndSettle();
+      expect(find.text('通话服务尚未启用，请检查 LiveKit 配置。'), findsOneWidget);
+      for (final label in ['语音通话', '视频通话']) {
+        final item = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(PopupMenuItem<bool>),
+        );
+        expect(tester.widget<PopupMenuItem<bool>>(item).enabled, isFalse);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
 
   testWidgets('registration binds verification to the selected full number', (
     tester,

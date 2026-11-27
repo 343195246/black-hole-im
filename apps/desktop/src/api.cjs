@@ -12,7 +12,7 @@ function traceRoute(path) {
   return path.split('?', 1)[0]
     .replace(/^(\/v1\/groups\/[^/]+\/members\/)[^/]+/, '$1:id')
     .replace(
-      /^(\/v1\/(?:devices|conversations|contacts|blocks|messages|friend-requests|groups|group-invites|reports|media\/uploads|media\/attachments)\/)[^/]+/,
+      /^(\/v1\/(?:calls|devices|conversations|contacts|blocks|messages|friend-requests|groups|group-invites|reports|media\/uploads|media\/attachments)\/)[^/]+/,
       '$1:id',
     );
 }
@@ -444,6 +444,22 @@ class DesktopApi {
         this.#cacheForSession((cache, owner) => cache.removeProfile(owner, key));
       }
       throw error;
+    }
+  }
+
+  calls({ operation, conversation, call, action, user, request, mode, page } = {}) {
+    switch (operation) {
+      case 'active': return this.#request(conversation ? '/v1/conversations/' + id(conversation) + '/calls/active' : '/v1/calls/active', { auth: true });
+      case 'history': return this.#request('/v1/calls' + (page ? '?page_token=' + encodeURIComponent(page) : ''), { auth: true });
+      case 'view': return this.#request('/v1/calls/' + id(call), { auth: true });
+      case 'start': return this.#request('/v1/conversations/' + id(conversation) + '/calls', {
+        method: 'POST', auth: true, body: { client_request_id: id(request), media_mode: mode },
+      });
+      case 'action': return this.#request('/v1/calls/' + id(call) + '/actions', {
+        method: 'POST', auth: true, body: { client_request_id: id(request), action, ...(user && { user_id: id(user) }) },
+      });
+      case 'token': return this.#request('/v1/calls/' + id(call) + '/media-token', { method: 'POST', auth: true });
+      default: throw new DesktopError('REQUEST_INVALID');
     }
   }
 

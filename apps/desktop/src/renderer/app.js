@@ -182,6 +182,7 @@ function setAuth(view) {
 function showAccount(result) {
   if (state.account !== result) peerAvatars.clear();
   state.account = result;
+  window.dispatchEvent(new Event('blackhole:call-context'));
   if (result.device_status !== 'ACTIVE') {
     setAuth('verify');
     element('activate-device').disabled = !state.mode.fixtures;
@@ -842,6 +843,7 @@ async function openThread(conversation, label) {
 
 function updateThreadRoom() {
   const conversation = state.selected;
+  window.dispatchEvent(new Event('blackhole:call-context'));
   element('thread-details').disabled = !(conversation?.group_id || conversation?.peer_user_id);
   element('thread-details').title = conversation?.group_id ? '查看群组资料' : conversation?.peer_user_id ? '查看用户资料' : '';
   element('thread-menu').hidden = !conversation;
@@ -849,7 +851,7 @@ function updateThreadRoom() {
   element('thread-parent').textContent = conversation?.reply_to ? '返回频道' : '返回群聊';
   element('thread-origin').hidden = !conversation?.reply_to;
   element('thread-pin').hidden = !conversation?.pinned_message_id;
-  element('mention-member').hidden = conversation?.type !== 'GROUP';
+  element('mention-options').hidden = true;
   element('composer').hidden = !state.mode.fixtures || !conversation ||
     (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || conversation.can_send === false));
   sendingAllowed = !element('composer').hidden;
@@ -860,7 +862,7 @@ function updateThreadRoom() {
 
 function syncComposeActions() {
   const hasText = Boolean(element('message').value.trim());
-  element('send-message').hidden = !hasText;
+  element('send-message').setAttribute('aria-disabled', String(!hasText));
   element('record-voice').hidden = hasText;
 }
 
@@ -1838,13 +1840,16 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
     } else if (item.event === 'group.updated' || item.event === 'group_invite.updated') {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
+      if (item.event === 'group.updated' && mentionCache?.group === data.group_id) mentionCache = undefined;
       if (item.event === 'group.updated' && currentGroup?.group_id === data.group_id && element('group-dialog').open) {
         if (data.visible === false) element('group-dialog').close();
         else void openGroup(data.group_id);
       }
       if (item.event === 'group.updated' && state.selected?.group_id === data.group_id) {
         if (data.visible === false) leaveRoomThread();
-        else void refreshRoomThread(data.group_id).catch(() => {});
+        else void refreshRoomThread(data.group_id).then(() => {
+          if (mentionToken()) void updateMentions();
+        }).catch(() => {});
       }
     } else if (item.event === 'contact.updated' || item.event === 'friend_request.updated' ||
         item.event === 'block.updated' || item.event === 'device.updated') {
@@ -2044,6 +2049,7 @@ async function logoutAccount() {
     await call('logout');
   } finally {
     state.account = state.selected = null;
+    window.dispatchEvent(new Event('blackhole:call-context'));
     peerAvatars.clear();
     realtimeReady = false;
     state.view++;
@@ -2248,27 +2254,77 @@ click('thread-parent', 'thread-feedback', async () => {
 click('thread-pin', 'thread-feedback', async () => { if (state.selected?.pinned_message_id) await showMessage(state.selected.pinned_message_id); });
 click('thread-origin', 'thread-feedback', async () => { if (state.selected?.reply_to) await showMessage(state.selected.reply_to); });
 element('reply-target').addEventListener('click', () => setReply(null));
-click('mention-member', 'thread-feedback', async () => {
-  const selected = state.selected;
-  if (!sendingAllowed || selected?.type !== 'GROUP') return;
+async function mentionMembers(groupId) {
   let pageToken;
-  const choices = [];
+  const usernames = [];
   do {
-    const page = await call('groupMembers', { groupId: selected.group_id, pageToken });
-    for (const member of page.items) {
-      if (member.username) choices.push({ group_id: member.username, group_name: '@' + member.username });
-    }
+    const page = await call('groupMembers', { groupId, pageToken });
+    for (const member of page.items) if (member.username) usernames.push(member.username);
     pageToken = page.next_page_token;
   } while (pageToken);
-  if (state.selected !== selected || !choices.length) return;
-  choices.sort((a, b) => a.group_name.localeCompare(b.group_name));
-  const username = await roomInput('提及成员', choices[0].group_id, false, choices);
-  if (state.selected !== selected || !username) return;
+  return usernames.sort((a, b) => a.localeCompare(b));
+}
+
+let mentionCache;
+let mentionVersion = 0;
+let mentionIndex = -1;
+
+function mentionToken() {
   const input = element('message');
-  input.setRangeText(`@${username} `, input.selectionStart, input.selectionEnd, 'end');
+  if (!sendingAllowed || state.selected?.type !== 'GROUP' || !state.selected.group_id ||
+      document.activeElement !== input || input.readOnly || input.selectionStart !== input.selectionEnd) return;
+  const caret = input.selectionStart;
+  const match = /(?:^|[^a-z0-9_@])@([a-z0-9_]*)$/i.exec(input.value.slice(0, caret));
+  if (!match) return;
+  const tail = /^[a-z0-9_]*/i.exec(input.value.slice(caret))[0];
+  return { start: caret - match[1].length - 1, end: caret + tail.length, query: match[1].toLowerCase() };
+}
+
+function chooseMention(username) {
+  const token = mentionToken();
+  if (!token) return;
+  const input = element('message');
+  const separator = /^\s/.test(input.value.slice(token.end));
+  input.setRangeText(`@${username}${separator ? '' : ' '}`, token.start, token.end, 'end');
+  if (separator) {
+    const afterSpace = input.selectionEnd + 1;
+    input.setSelectionRange(afterSpace, afterSpace);
+  }
   input.dispatchEvent(new Event('input'));
-  input.focus();
-});
+}
+
+async function updateMentions() {
+  const version = ++mentionVersion;
+  const panel = element('mention-options');
+  const token = mentionToken();
+  mentionIndex = -1;
+  if (!token) { panel.hidden = true; return; }
+  const { group_id: group, conversation_id: conversation } = state.selected;
+  const account = state.account;
+  if (mentionCache?.group !== group || mentionCache.account !== account) {
+    const request = { group, account, names: mentionMembers(group) };
+    mentionCache = request;
+    void request.names.catch(() => { if (mentionCache === request) mentionCache = undefined; });
+  }
+  panel.hidden = false;
+  panel.replaceChildren(node('p', 'meta', '正在加载成员…'));
+  try {
+    const names = await mentionCache.names;
+    if (version !== mentionVersion || state.account !== account ||
+        state.selected?.conversation_id !== conversation || !mentionToken()) return;
+    const matches = names.filter(name => name.toLowerCase().startsWith(token.query));
+    panel.replaceChildren(...matches.map(name => {
+      const button = node('button', '', '@' + name);
+      button.type = 'button';
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', () => chooseMention(name));
+      return button;
+    }));
+    if (!matches.length) panel.append(node('p', 'meta', '没有匹配的成员'));
+  } catch {
+    if (version === mentionVersion) panel.replaceChildren(node('p', 'meta', '无法加载成员，请重新输入 @ 重试。'));
+  }
+}
 submit('invite-group', 'group-feedback', async fields => {
   const groupId = currentGroup?.group_id;
   const version = groupView;
@@ -2436,9 +2492,42 @@ element('search').addEventListener('input', event => {
 element('message').addEventListener('input', event => {
   if (state.selected) state.drafts.set(draftKey(state.selected), event.currentTarget.value);
   syncComposeActions();
+  if (!event.isComposing) void updateMentions();
+});
+element('message').addEventListener('compositionend', () => void updateMentions());
+element('message').addEventListener('click', () => void updateMentions());
+element('message').addEventListener('blur', () => {
+  mentionVersion++;
+  element('mention-options').hidden = true;
 });
 element('message').addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  if (event.isComposing || event.keyCode === 229) return;
+  const panel = element('mention-options');
+  if (!panel.hidden) {
+    if (event.key === 'Escape') {
+      mentionVersion++;
+      panel.hidden = true;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const options = [...panel.querySelectorAll('button')];
+    if (options.length && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      const step = event.key === 'ArrowUp' ? -1 : 1;
+      mentionIndex = mentionIndex < 0 && step === -1 ? options.length - 1 : (mentionIndex + step + options.length) % options.length;
+      options.forEach((option, index) => { option.dataset.current = String(index === mentionIndex); });
+      options[mentionIndex].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (mentionIndex >= 0 && event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      options[mentionIndex]?.click();
+      return;
+    }
+  }
+  if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) setTimeout(updateMentions, 0);
+  if (event.key !== 'Enter' || event.shiftKey) return;
   event.preventDefault();
   if (!element('send-message').disabled && !event.currentTarget.readOnly && event.currentTarget.value.trim()) {
     element('composer').requestSubmit(element('send-message'));
@@ -2499,7 +2588,7 @@ async function openProfile(userId) {
   const view = { userId, account: state.account };
   profileView = view;
   element('profile-title').textContent = userId ? '用户资料' : '我的个人资料';
-  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile', 'edit-profile', 'profile-chat']) element(id).hidden = true;
+  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile', 'edit-profile', 'profile-chat', 'profile-calls']) element(id).hidden = true;
   if (!dialog.open) dialog.showModal();
   feedback('profile-feedback', '正在加载资料…');
   try {
@@ -2526,6 +2615,7 @@ function showProfile(view, profile) {
   element('profile-identity').hidden = false;
   showProfilePhoto(view.photo, name);
   element('profile-chat').hidden = !view.userId || !(state.selected?.peer_user_id === view.userId || state.contacts.has(view.userId));
+  window.dispatchEvent(new Event('blackhole:call-profile'));
   if (!view.userId) {
     const form = element('profile-form');
     form.elements.display_name.value = name;

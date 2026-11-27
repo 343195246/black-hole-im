@@ -10,7 +10,7 @@ const methods = [
   'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
   'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
   'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
-  'startRealtime',
+  'startRealtime', 'calls', 'callPreview', 'callSurface',
   'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',
   'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
   'report', 'reportStatus',
@@ -24,5 +24,8 @@ contextBridge.exposeInMainWorld('blackhole', {
   },
   onRealtime: callback => {
     ipcRenderer.on('blackhole:realtime', (_event, update) => callback(update));
+  },
+  onCallRefresh: callback => {
+    ipcRenderer.on('blackhole:call-refresh', () => callback());
   },
 });

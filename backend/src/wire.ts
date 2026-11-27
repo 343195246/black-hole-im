@@ -128,6 +128,10 @@ export function errorFrame(error: unknown, request: string) {
 
 export function eventFrame(event: StreamEvent) {
   switch (event.event) {
+    case 'call.updated': {
+      const data = event.data as { call_id: string; conversation_id: string; version: string };
+      return frame({ callUpdated: { callId: data.call_id, conversationId: data.conversation_id, version: data.version } }, undefined, event);
+    }
     case 'message.receive': {
       const m = event.data as MessageView;
       return frame({ messageReceive: {

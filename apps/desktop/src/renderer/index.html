@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="style.css">
   <script src="voice.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="calls.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -121,6 +122,7 @@
           <button type="button" id="manage-recovery" class="directory-link" hidden>账号恢复 <span aria-hidden="true">›</span></button>
         </div>
         <div class="settings-group">
+          <button type="button" id="show-call-history" class="directory-link" hidden>通话记录 <span aria-hidden="true">›</span></button>
           <button type="button" id="settings-cache" class="directory-link" hidden>清理媒体缓存 <span aria-hidden="true">›</span></button>
           <button type="button" id="logout" class="directory-link danger" hidden>退出登录</button>
         </div>
@@ -136,6 +138,15 @@
           <span class="thread-label"><span id="thread-title" role="heading" aria-level="1" tabindex="-1">消息</span><span id="thread-meta" class="meta"></span></span>
         </button>
         <button type="button" id="thread-parent" class="quiet" hidden>返回频道</button>
+        <details id="call-menu" class="action-menu" hidden>
+          <summary aria-label="音视频通话" title="音视频通话">通话<span class="call-chevron" aria-hidden="true"></span></summary>
+          <div class="menu-items">
+            <button type="button" id="audio-call">语音通话</button>
+            <button type="button" id="video-call">视频通话</button>
+            <button type="button" id="join-call-menu" hidden>加入群通话</button>
+            <p id="call-menu-status" class="meta" hidden></p>
+          </div>
+        </details>
         <details id="thread-menu" class="action-menu" hidden>
           <summary aria-label="会话操作" title="会话操作">⋯</summary>
           <div class="menu-items">
@@ -145,20 +156,23 @@
           </div>
         </details>
       </header>
+      <button type="button" id="join-group-call" class="quiet call-join" hidden></button>
       <button id="thread-pin" class="quiet" type="button" hidden>查看置顶消息</button>
       <button id="thread-origin" class="quiet" type="button" hidden>查看频道帖子</button>
       <div id="timeline" class="timeline" role="log" aria-label="消息记录">
         <p class="empty thread-placeholder">选择会话查看消息</p>
       </div>
       <form id="composer" class="composer" hidden>
+        <div id="mention-options" class="mention-options" role="group" aria-label="提及成员" hidden></div>
         <button type="button" id="reply-target" class="quiet" hidden>取消回复</button>
         <div class="compose-controls" id="compose-controls">
-          <button type="button" id="mention-member" class="quiet" title="提及成员" aria-label="提及成员" hidden>@</button>
-          <button type="button" id="send-attachment">添加附件</button>
           <label class="visually-hidden" for="message">输入消息</label>
           <textarea id="message" placeholder="输入消息" rows="1" maxlength="4000" aria-describedby="compose-hint" required></textarea>
-          <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
-          <button type="submit" class="primary" id="send-message">发送</button>
+          <div class="compose-toolbar">
+            <button type="button" id="send-attachment" class="quiet">添加附件</button>
+            <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
+            <button type="submit" class="primary" id="send-message" aria-disabled="true">发送</button>
+          </div>
         </div>
         <div id="voice-composer" class="voice-composer" hidden>
           <button type="button" id="cancel-voice" class="quiet">取消</button>
@@ -210,6 +224,10 @@
       </div>
       <p class="profile-bio" id="profile-bio" hidden></p>
       <button type="button" id="profile-chat" class="primary" hidden>发消息</button>
+      <div id="profile-calls" class="call-actions" hidden>
+        <button type="button" id="profile-audio-call">语音通话</button>
+        <button type="button" id="profile-video-call">视频通话</button>
+      </div>
       <button type="button" id="edit-profile" class="quiet" hidden>编辑资料</button>
       <form id="profile-form" hidden>
         <div class="form-inline">
@@ -325,6 +343,30 @@
       <div id="viewer-progress" class="transfer-progress" hidden><span></span><progress max="100"></progress></div>
       <p id="viewer-feedback" class="feedback" role="status"></p>
     </div>
+  </dialog>
+  <aside id="incoming-call" class="call-notice" aria-label="来电" hidden>
+    <div class="call-notice-identity"><span id="incoming-call-avatar" class="avatar" aria-hidden="true"></span><strong id="incoming-call-title"></strong></div>
+    <div class="call-actions">
+      <button type="button" id="reject-call">拒绝</button>
+      <button type="button" id="answer-call" class="primary">接听</button>
+      <button type="button" id="answer-video-call" hidden>视频接听</button>
+    </div>
+  </aside>
+  <button type="button" id="return-to-call" class="call-notice" hidden>返回通话</button>
+  <dialog id="call-preview" class="account-dialog">
+    <header class="viewer-toolbar"><h2 id="call-preview-title"></h2><button type="button" data-close-dialog>取消</button></header>
+    <div class="call-preview-body">
+      <video id="call-preview-video" autoplay playsinline muted hidden aria-label="本机摄像头预览"></video>
+      <p id="call-preview-feedback" class="feedback" role="status" hidden></p>
+      <label><input id="call-preview-mic" type="checkbox"> 开启麦克风</label>
+      <label><input id="call-preview-camera" type="checkbox"> 开启摄像头</label>
+      <button type="button" id="confirm-call-preview" class="primary">继续</button>
+    </div>
+  </dialog>
+  <dialog id="call-history" class="account-dialog">
+    <header class="viewer-toolbar"><h2>通话记录</h2><button type="button" data-close-dialog>关闭</button></header>
+    <div id="call-history-list" class="directory-list"></div>
+    <button type="button" id="call-history-more" hidden>加载更多</button>
   </dialog>
 </body>
 </html>

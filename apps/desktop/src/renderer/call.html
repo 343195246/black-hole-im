@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data:; media-src 'self' blob:; connect-src wss: https: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'">
+  <title>Black Hole IM · 通话</title>
+  <link rel="stylesheet" href="call.css">
+  <script src="livekit.js" defer></script>
+  <script src="call-window.js" defer></script>
+</head>
+<body data-ui="call">
+  <header>
+    <div><small>Black Hole IM</small><h1 id="title">通话</h1><p id="status" role="status">正在连接…</p></div>
+    <button type="button" id="minimize">收起</button>
+  </header>
+  <main>
+    <section id="stage" aria-label="通话画面"></section>
+    <details id="people" hidden>
+      <summary>通话成员</summary>
+      <ul id="members"></ul>
+    </details>
+  </main>
+  <p id="call-error" role="status" hidden></p>
+  <footer>
+    <button type="button" id="mic" disabled>打开麦克风</button>
+    <button type="button" id="camera" disabled>开启摄像头</button>
+    <details id="devices" hidden>
+      <summary>设备</summary>
+      <div id="device-list"></div>
+    </details>
+    <button type="button" class="hang-up" id="leave">挂断</button>
+    <button type="button" id="end" hidden>结束群通话</button>
+  </footer>
+  <dialog id="end-dialog">
+    <p>为所有成员结束通话？</p>
+    <form method="dialog">
+      <button type="submit" value="cancel">取消</button>
+      <button type="submit" class="hang-up" value="end">结束通话</button>
+    </form>
+  </dialog>
+</body>
+</html>

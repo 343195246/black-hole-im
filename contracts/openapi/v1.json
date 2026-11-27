@@ -4,6 +4,280 @@
   "servers": [{"url":"/","description":"当前服务地址"}],
   "security": [{"bearerAuth":[]}],
   "paths": {
+    "/v1/conversations/{id}/calls": {
+      "post": {
+        "operationId": "startCall",
+        "summary": "发起单聊或群内通话",
+        "tags": ["通话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "client_request_id": {"$ref":"#/components/schemas/Id"},
+                  "media_mode": {"type":"string","enum":["AUDIO","VIDEO"]}
+                },
+                "required": ["client_request_id","media_mode"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"data":{"$ref":"#/components/schemas/CallView"}},
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/conversations/{id}/calls/active": {
+      "get": {
+        "operationId": "activeConversationCall",
+        "summary": "获取会话当前通话",
+        "tags": ["通话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"data":{"$ref":"#/components/schemas/ActiveCall"}},
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/calls/active": {
+      "get": {
+        "operationId": "activeAccountCall",
+        "summary": "获取本账号当前通话",
+        "tags": ["通话"],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"data":{"$ref":"#/components/schemas/ActiveCall"}},
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/calls": {
+      "get": {
+        "operationId": "listCallHistory",
+        "summary": "查询个人通话记录",
+        "tags": ["通话"],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {"type":"integer","minimum":1,"maximum":200}
+          },
+          {"name":"page_token","in":"query","required":false,"schema":{"type":"string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "items": {"type":"array","items":{"$ref":"#/components/schemas/CallView"}},
+                        "next_page_token": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                      },
+                      "required": ["items","next_page_token"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/calls/{id}": {
+      "get": {
+        "operationId": "getCall",
+        "summary": "获取通话状态",
+        "tags": ["通话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"data":{"$ref":"#/components/schemas/CallView"}},
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/calls/{id}/actions": {
+      "post": {
+        "operationId": "actOnCall",
+        "summary": "操作通话",
+        "tags": ["通话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "client_request_id": {"$ref":"#/components/schemas/Id"},
+                  "action": {
+                    "type": "string",
+                    "enum": ["ACCEPT","DECLINE","CANCEL","JOIN","LEAVE","END","REMOVE_PARTICIPANT"]
+                  },
+                  "user_id": {"$ref":"#/components/schemas/Id"}
+                },
+                "required": ["client_request_id","action"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"data":{"$ref":"#/components/schemas/CallView"}},
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/calls/{id}/media-token": {
+      "post": {
+        "operationId": "requestCallMediaToken",
+        "summary": "申请限时媒体加入凭证",
+        "tags": ["通话"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}],
+        "responses": {
+          "200": {
+            "description": "处理成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "url": {"type":"string","format":"uri"},
+                        "token": {"type":"string"},
+                        "generation": {"type":"integer","minimum":1}
+                      },
+                      "required": ["url","token","generation"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {"$ref":"#/components/responses/Conflict"},
+          "429": {"$ref":"#/components/responses/RateLimited"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
     "/v1/auth/sms-verifications": {
       "post": {
         "operationId": "requestSmsVerification",
@@ -2921,6 +3195,82 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "ActiveCall": {
+        "type": "object",
+        "properties": {
+          "enabled": {"type":"boolean"},
+          "call": {"anyOf":[{"$ref":"#/components/schemas/CallView"},{"type":"null"}]}
+        },
+        "required": ["enabled","call"],
+        "additionalProperties": false
+      },
+      "CallView": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref":"#/components/schemas/Id"},
+          "conversation_id": {"$ref":"#/components/schemas/Id"},
+          "creator_id": {"$ref":"#/components/schemas/Id"},
+          "kind": {"type":"string","enum":["DIRECT","GROUP"]},
+          "media_mode": {"type":"string","enum":["AUDIO","VIDEO"]},
+          "state": {"type":"string","enum":["RINGING","PREPARING","CONNECTING","ACTIVE","ENDED"]},
+          "version": {"$ref":"#/components/schemas/Counter"},
+          "generation": {"type":"integer","minimum":1},
+          "created_at": {"$ref":"#/components/schemas/Time"},
+          "deadline_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]},
+          "connected_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]},
+          "ended_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]},
+          "end_reason": {"anyOf":[{"type":"string"},{"type":"null"}]},
+          "title": {"type":"string"},
+          "direction": {"type":"string","enum":["INCOMING","OUTGOING","GROUP"]},
+          "can_manage": {"type":"boolean"},
+          "muted": {"type":"boolean"},
+          "participation": {
+            "anyOf": [
+              {"type":"string","enum":["INVITED","JOINING","CONNECTED","RECONNECTING","LEFT"]},
+              {"type":"null"}
+            ]
+          },
+          "is_this_device": {"type":"boolean"},
+          "participant_count": {"type":"integer","minimum":0,"maximum":12},
+          "participants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "identity": {"$ref":"#/components/schemas/Id"},
+                "user_id": {"$ref":"#/components/schemas/Id"}
+              },
+              "required": ["identity","user_id"],
+              "additionalProperties": false
+            }
+          },
+          "peer_user_id": {"$ref":"#/components/schemas/Id"}
+        },
+        "required": [
+          "id",
+          "conversation_id",
+          "creator_id",
+          "kind",
+          "media_mode",
+          "state",
+          "version",
+          "generation",
+          "created_at",
+          "deadline_at",
+          "connected_at",
+          "ended_at",
+          "end_reason",
+          "title",
+          "direction",
+          "can_manage",
+          "muted",
+          "participation",
+          "is_this_device",
+          "participant_count",
+          "participants"
+        ],
+        "additionalProperties": false
+      },
       "UserProfile": {
         "type": "object",
         "additionalProperties": false,

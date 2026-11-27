@@ -45,6 +45,13 @@ export class Sync {
     const items: StreamEvent[] = [];
     for (const { position, target_id, ...event } of rows.slice(0, limit)) {
       after = BigInt(position);
+      if (event.event === 'call.updated' && !await first(q, `SELECT 1 FROM im.calls call JOIN im.conversations c
+        ON c.app_id=call.app_id AND c.id=call.conversation_id WHERE call.app_id=$1 AND call.id=$2
+        AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members m
+          WHERE m.app_id=c.app_id AND m.group_id=c.group_id AND m.user_id=$3 AND m.state='ACTIVE'))`, [app, target_id, p.user_id])) {
+        // The missed event still advances the cursor. A room removal also revokes media admission.
+        continue;
+      }
       if (event.event === 'message.receive' || event.event === 'message.edited') {
         const message = await loadMessage(q, app, p, target_id, false, { key: this.cloudKey });
         if (!message) continue;

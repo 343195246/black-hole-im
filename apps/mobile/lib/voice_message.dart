@@ -76,6 +76,14 @@ class _VoiceComposerState extends State<VoiceComposer>
   }
 
   @override
+  void didUpdateWidget(covariant VoiceComposer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.enabled && !widget.enabled && _recorder != null) {
+      unawaited(_finish(cancel: true));
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);

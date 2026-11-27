@@ -29,7 +29,9 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择个人头像或要在聊天中发送的图片。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>用于在聊天中录制语音消息。</string>
+	<string>用于语音消息录制和通话。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于视频通话和本机画面预览。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

@@ -621,6 +621,51 @@ class ImApi {
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
 
+  Future<JsonObject> activeCall(
+    Session session, {
+    String? conversation,
+  }) => _request(
+    'GET',
+    conversation == null
+        ? '/v1/calls/active'
+        : '/v1/conversations/${Uri.encodeComponent(conversation)}/calls/active',
+    session: session,
+  );
+
+  Future<JsonObject> callHistory(Session session, {String? page}) =>
+      _request('GET', '/v1/calls', session: session, query: _page(page));
+
+  Future<JsonObject> startCall(
+    Session session,
+    String conversation,
+    String request,
+    String mode,
+  ) => _request(
+    'POST',
+    '/v1/conversations/${Uri.encodeComponent(conversation)}/calls',
+    session: session,
+    body: {'client_request_id': request, 'media_mode': mode},
+  );
+
+  Future<JsonObject> callAction(
+    Session session,
+    String call,
+    String request,
+    String action, {
+    String? user,
+  }) => _request(
+    'POST',
+    '/v1/calls/${Uri.encodeComponent(call)}/actions',
+    session: session,
+    body: {'client_request_id': request, 'action': action, 'user_id': ?user},
+  );
+
+  Future<JsonObject> callMediaToken(Session session, String call) => _request(
+    'POST',
+    '/v1/calls/${Uri.encodeComponent(call)}/media-token',
+    session: session,
+  );
+
   Future<JsonObject> userProfile(Session session, {String? user}) async {
     final epoch = _cacheEpoch;
     final key = user ?? 'me';

@@ -11,12 +11,16 @@ const { desktopConfig } = require('./runtime-config.cjs');
 const { chatCache } = require('./chat-cache.cjs');
 
 const page = 'blackhole://desktop/index.html';
+const callPage = 'blackhole://desktop/call.html';
 const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
 protocol.registerSchemesAsPrivileged([
   { scheme: 'blackhole', privileges: { standard: true, secure: true, stream: true } },
 ]);
 
 let window;
+let callWindow;
+let callContext;
+let cameraPreviewUntil = 0;
 let pickedAttachment;
 const inlineTransfers = new Map();
 const activeVideos = new Map();
@@ -114,6 +118,11 @@ function loadResources() {
     ['/style.css', join(renderer, 'style.css')],
     ['/app.js', join(renderer, 'app.js')],
     ['/voice.js', join(renderer, 'voice.js')],
+    ['/calls.js', join(renderer, 'calls.js')],
+    ['/call.html', join(renderer, 'call.html')],
+    ['/call-window.js', join(renderer, 'call-window.js')],
+    ['/call.css', join(renderer, 'call.css')],
+    ['/livekit.js', require.resolve('livekit-client')],
     ['/inter.woff2', require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')],
   ]);
   protocol.handle('blackhole', request => {
@@ -147,6 +156,41 @@ function loadResources() {
   });
 }
 
+function closeCallWindow() {
+  callContext = undefined;
+  callWindow?.destroy();
+  callWindow = undefined;
+}
+
+function updateCallWindow(state, choices, show) {
+  if (!state?.is_this_device || state.state === 'ENDED' || state.participation === 'LEFT') {
+    closeCallWindow();
+    return;
+  }
+  if (!callWindow && !show) return;
+  if (callContext?.state.id !== state.id) closeCallWindow();
+  callContext = { state, choices: choices ?? callContext?.choices ?? {} };
+  if (!callWindow) {
+    callWindow = new BrowserWindow({
+      title: 'Black Hole IM · 通话', show: false, autoHideMenuBar: true,
+      width: 740, height: 580, minWidth: 400, minHeight: 420,
+      backgroundColor: '#211a22',
+      webPreferences: { preload: join(__dirname, 'call-preload.cjs'), sandbox: true, contextIsolation: true,
+        nodeIntegration: false, autoplayPolicy: 'no-user-gesture-required' },
+    });
+    const surface = callWindow;
+    surface.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    surface.webContents.on('will-navigate', event => event.preventDefault());
+    surface.on('close', event => { event.preventDefault(); surface.minimize(); });
+    surface.webContents.on('render-process-gone', () => { if (callWindow === surface) closeCallWindow(); });
+    surface.once('ready-to-show', () => surface.show());
+    void surface.loadURL(callPage);
+  } else {
+    callWindow.webContents.send('blackhole:call-state', callContext);
+    if (show) { callWindow.restore(); callWindow.show(); callWindow.focus(); }
+  }
+}
+
 function createWindow() {
   window = new BrowserWindow({
     title: 'Black Hole IM',
@@ -174,6 +218,7 @@ function createWindow() {
     });
   }
   window.on('closed', () => {
+    closeCallWindow();
     pickedAttachment = window = undefined;
     releaseVideos();
   });
@@ -206,13 +251,36 @@ app.whenReady().then(async () => {
   }
   const api = new DesktopApi({ url, fixtures, deviceStore: localDevices(), localState: fixtures ? localOutbox() : undefined, cache, trace });
   const notificationSettings = new Map();
+  let ringNotice;
+  let notifiedOffer;
+  async function refreshRingNotice() {
+    if (!window || !Notification.isSupported()) return;
+    const { call } = await api.calls({ operation: 'active' });
+    if (!window || call?.state !== 'RINGING' || call.direction !== 'INCOMING' || call.muted) {
+      ringNotice?.close();
+      return;
+    }
+    if (notifiedOffer === call.id || window.isFocused()) return;
+    notifiedOffer = call.id;
+    ringNotice?.close();
+    ringNotice = new Notification({
+      title: 'Black Hole IM',
+      body: call.media_mode === 'VIDEO' ? '你有一通视频来电。' : '你有一通语音来电。',
+    });
+    ringNotice.on('click', () => { window?.show(); window?.focus(); });
+    ringNotice.show();
+  }
   function rememberConversation(data) {
     if (data?.conversation_id) notificationSettings.set(data.conversation_id, {
       ...notificationSettings.get(data.conversation_id), ...data,
     });
   }
   const realtime = new Realtime(api, update => {
-    if (update.error) api.clearCachedSession();
+    if (update.error) {
+      api.clearCachedSession();
+      closeCallWindow();
+      ringNotice?.close();
+    }
     const contents = window?.webContents;
     if (contents && !contents.isDestroyed()) contents.send('blackhole:realtime', update);
     if (update.snapshot) {
@@ -222,6 +290,9 @@ app.whenReady().then(async () => {
       }
     }
     if (!update.events) return;
+    if (update.events.some(event => event.event === 'call.updated')) {
+      void refreshRingNotice().catch(() => {});
+    }
     for (const event of update.events) {
       if (event.event === 'conversation.updated') rememberConversation(event.data.conversation ?? event.data);
     }
@@ -245,7 +316,7 @@ app.whenReady().then(async () => {
     'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
-    'startRealtime',
+    'startRealtime', 'calls', 'callPreview', 'callSurface',
     'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',
     'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
     'report', 'reportStatus',
@@ -255,17 +326,51 @@ app.whenReady().then(async () => {
   loadResources();
   const microphone = (contents, permission, details, audio) => fixtures && contents === window?.webContents &&
     permission === 'media' && details.isMainFrame && details.requestingUrl === page && audio;
+  const capture = (contents, permission, details, types) => permission === 'media' && details.isMainFrame &&
+    Boolean(types?.length) && ((contents === callWindow?.webContents && details.requestingUrl === callPage &&
+      callContext?.state.is_this_device && ['PREPARING', 'CONNECTING', 'ACTIVE'].includes(callContext.state.state) &&
+      types.every(type => type === 'audio' || type === 'video')) ||
+      (contents === window?.webContents && details.requestingUrl === page && Date.now() < cameraPreviewUntil &&
+        types.length === 1 && types[0] === 'video'));
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
     callback(Boolean(microphone(contents, permission, details,
-      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'))));
+      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio') || capture(contents, permission, details, details.mediaTypes))));
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    Boolean(microphone(contents, permission, details, details.mediaType === 'audio')));
+    Boolean(microphone(contents, permission, details, details.mediaType === 'audio') ||
+      capture(contents, permission, details, [details.mediaType])));
+  ipcMain.handle('blackhole:call-window', async (event, operation, args) => {
+    if (event.sender !== callWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+        event.senderFrame.url !== callPage || !callContext) return { ok: false, error: 'FORBIDDEN' };
+    const call = callContext.state;
+    try {
+      if (operation === 'state') return { ok: true, data: callContext };
+      if (operation === 'minimize') { callWindow.minimize(); return { ok: true }; }
+      if (operation === 'token') return { ok: true, data: await api.calls({ operation, call: call.id }) };
+      if (operation === 'action' && ['END', 'LEAVE', 'CANCEL', 'REMOVE_PARTICIPANT'].includes(args?.action)) {
+        const data = await api.calls({ operation, call: call.id, request: randomUUID(), ...args });
+        if (callContext?.state.id === call.id) updateCallWindow(data, undefined, false);
+        window?.webContents.send('blackhole:call-refresh');
+        return { ok: true, data };
+      }
+      return { ok: false, error: 'FORBIDDEN' };
+    } catch (error) { return { ok: false, error: error instanceof DesktopError ? error.code : 'REQUEST_FAILED' }; }
+  });
   ipcMain.handle('blackhole:command', async (event, command, args) => {
     if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame ||
         event.senderFrame.url !== page || !methods.has(command)) {
       return { ok: false, error: 'FORBIDDEN' };
     }
     try {
+      if (command === 'calls' && args?.operation === 'token') throw new DesktopError('FORBIDDEN');
+      if (command === 'callPreview') {
+        cameraPreviewUntil = args === true && (await api.calls({ operation: 'active' })).enabled ? Date.now() + 30000 : 0;
+        return { ok: true, data: cameraPreviewUntil > 0 };
+      }
+      if (command === 'callSurface') {
+        const current = await api.calls({ operation: 'active' });
+        updateCallWindow(current.call?.id === args?.id ? current.call : null, args?.choices, args?.show === true);
+        return { ok: true };
+      }
       const progress = (direction, id = args) => detail => {
         if (event.sender.isDestroyed()) return;
         try {
@@ -353,6 +458,10 @@ app.whenReady().then(async () => {
         return { ok: true, data: true };
       }
       if (command === 'logout') {
+        cameraPreviewUntil = 0;
+        closeCallWindow();
+        ringNotice?.close();
+        notifiedOffer = undefined;
         realtime.stop();
         notificationSettings.clear();
         pickedAttachment = undefined;

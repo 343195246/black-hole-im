@@ -675,6 +675,40 @@ try {
 }
 console.log('Passed: default cloud history on a newly authorized device, separate E2EE history, and recalled cloud content.');
 
+if (process.env.IM_TEST_CALLS === '1') {
+  const requestId = randomUUID();
+  const values = { client_request_id: requestId, media_mode: 'VIDEO' };
+  const path = '/v1/conversations/' + cloud.conversation_id + '/calls';
+  const active = token => request('/v1/calls/active', { token });
+  assert.deepEqual(await active(sender.token), { enabled: true, call: null });
+  await request('/v1/conversations/' + opened.conversation_id + '/calls', {
+    method: 'POST', token: sender.token, status: 404, body: values,
+  });
+  const invitation = await request(path, { method: 'POST', token: sender.token, body: values });
+  assert.equal(invitation.state, 'RINGING');
+  assert.equal((await request(path, { method: 'POST', token: sender.token, body: values })).id, invitation.id);
+  assert.equal((await active(recipient.token)).call.direction, 'INCOMING');
+  assert.equal((await active(laterDevice.token)).call.id, invitation.id);
+  const callPath = '/v1/calls/' + invitation.id;
+  const answer = token => fetch(new URL(callPath + '/actions', base), {
+    method: 'POST', signal: AbortSignal.timeout(10000),
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: JSON.stringify({ client_request_id: randomUUID(), action: 'ACCEPT' }),
+  });
+  const attempts = await Promise.all([recipient.token, laterDevice.token].map(answer));
+  assert.deepEqual(attempts.map(response => response.status).sort(), [200, 409]);
+  const denied = await attempts.find(response => response.status === 409).json();
+  assert.equal(denied.error.code, 'CALL_ALREADY_ANSWERED');
+  const rejected = attempts[0].status === 409 ? recipient.token : laterDevice.token;
+  await request(callPath + '/media-token', { method: 'POST', token: rejected, status: 404 });
+  await request(callPath + '/actions', { method: 'POST', token: sender.token,
+    body: { client_request_id: randomUUID(), action: 'END' } });
+  assert.equal((await active(sender.token)).call, null);
+  const history = await request('/v1/calls', { token: recipient.token });
+  assert.ok(history.items.some(item => item.id === invitation.id && item.end_reason === 'HUNG_UP'));
+  console.log('Passed: call idempotency, private conversation policy, multi-device pickup and call history.');
+}
+
 {
   const create = (type, name) => request('/v1/groups', { method: 'POST', token: sender.token, status: 201,
     body: { type, name, description: '', encryption_mode: 'CLOUD' } });

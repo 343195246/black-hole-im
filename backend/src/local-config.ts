@@ -195,7 +195,7 @@ export async function configureLocalApi(command: DevelopmentCommand) {
     'IM_SERVICE_ADMIN_USER', 'IM_SERVICE_ADMIN_PASSWORD_HASH', 'IM_SERVICE_CONFIG_KEY',
     'IM_SERVICE_ADMIN_ORIGIN', 'IM_SERVICE_CONFIG_TEST_DESTINATIONS', 'IM_OPENAPI_FILE',
     'IM_ADMIN_ORIGIN', 'IM_ADMIN_OIDC_ISSUER', 'IM_ADMIN_OIDC_CLIENT_ID', 'IM_ADMIN_OIDC_CLIENT_SECRET',
-    'IM_MEDIA_ORIGIN',
+    'IM_MEDIA_ORIGIN', 'IM_CALLS_URL', 'IM_CALLS_INTERNAL_URL', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET',
   ]) {
     const value = setting(key);
     if (value) process.env[key] = value;

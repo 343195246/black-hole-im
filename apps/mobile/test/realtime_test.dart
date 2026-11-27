@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test('authenticates the socket and restores a paginated snapshot after reconnect', () async {
-    final directory = await Directory.systemTemp.createTemp('blackhole-sync-test-');
+    final directory = await Directory.systemTemp.createTemp(
+      'blackhole-sync-test-',
+    );
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final sockets = <WebSocket>[];
     final authFrames = <List<int>>[];
@@ -21,6 +23,8 @@ void main() {
     final received = <String>[];
     final first = Completer<void>();
     final second = Completer<void>();
+    final callReceived = Completer<void>();
+    var callPending = false;
     var expiration = false;
     var recovered = false;
     server.listen((request) async {
@@ -30,10 +34,15 @@ void main() {
         socket.listen((value) {
           final frame = value as List<int>;
           if (frame.length >= historyId.length &&
-              utf8.decode(frame.sublist(frame.length - historyId.length), allowMalformed: true) == 'history-message') {
+              utf8.decode(
+                    frame.sublist(frame.length - historyId.length),
+                    allowMalformed: true,
+                  ) ==
+                  'history-message') {
             historyReceipts.add(socket);
             if (!historyReported.isCompleted) historyReported.complete();
-            if (sockets.indexOf(socket) == 2 && !historyReplayed.isCompleted) historyReplayed.complete();
+            if (sockets.indexOf(socket) == 2 && !historyReplayed.isCompleted)
+              historyReplayed.complete();
             return;
           }
           if (frame.length < 2 ||
@@ -95,7 +104,16 @@ void main() {
                     'data': {'message_id': 'msg_2'},
                   },
                 ]
+              : cursor == 'caught_up' && callPending
+              ? [
+                  {
+                    'event_id': 'call_event',
+                    'event': 'call.updated',
+                    'data': {'call_id': 'call_test'},
+                  },
+                ]
               : [];
+          callPending = false;
           payload = {
             'data': {
               'items': items,
@@ -126,6 +144,7 @@ void main() {
       if (update.event == 'message.receive' && !first.isCompleted)
         first.complete();
       if (update.event == 'message.view_deleted') second.complete();
+      if (update.event == 'call.updated') callReceived.complete();
     });
     try {
       realtime.setForeground(true);
@@ -137,8 +156,10 @@ void main() {
       );
       expect(received, ['snapshot', 'message.receive']);
       final row = {
-        'message_id': 'history-message', 'receipt_pending': true,
-        'is_own': false, 'content_state': 'AVAILABLE',
+        'message_id': 'history-message',
+        'receipt_pending': true,
+        'is_own': false,
+        'content_state': 'AVAILABLE',
       };
       realtime.recordHistory([row, row]);
       await historyReported.future.timeout(const Duration(seconds: 5));
@@ -146,6 +167,15 @@ void main() {
         const Session('sample-token', 'device', DeviceStatus.active),
       );
       expect(persisted?['deliveries'], ['history-message']);
+      callPending = true;
+      sockets.first.add([
+        8,
+        1,
+        234,
+        1,
+        0,
+      ]); // ServerFrame.call_updated (field 29).
+      await callReceived.future.timeout(const Duration(seconds: 5));
       expiration = true;
       await sockets.first.close(WebSocketStatus.goingAway);
       await second.future.timeout(const Duration(seconds: 5));
@@ -155,6 +185,7 @@ void main() {
       expect(received, [
         'snapshot',
         'message.receive',
+        'call.updated',
         'snapshot',
         'message.view_deleted',
       ]);
@@ -164,12 +195,17 @@ void main() {
         api,
         const Session('sample-token', 'device', DeviceStatus.active),
       );
-      final restored = restarted.updates.firstWhere((update) => update.event == 'snapshot');
+      final restored = restarted.updates.firstWhere(
+        (update) => update.event == 'snapshot',
+      );
       try {
         restarted.setForeground(true);
         await restored.timeout(const Duration(seconds: 5));
         await historyReplayed.future.timeout(const Duration(seconds: 5));
-        expect(historyReceipts.where((socket) => socket == sockets.first), hasLength(1));
+        expect(
+          historyReceipts.where((socket) => socket == sockets.first),
+          hasLength(1),
+        );
         expect(cursors.first, 'final');
         expect(pages, [null, 'next', null]);
       } finally {

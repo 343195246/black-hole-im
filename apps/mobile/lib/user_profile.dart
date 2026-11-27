@@ -48,12 +48,14 @@ class UserProfilePage extends StatefulWidget {
     required this.session,
     this.user,
     this.onMessage,
+    this.onCall,
   });
 
   final ImApi api;
   final Session session;
   final String? user;
   final VoidCallback? onMessage;
+  final ValueChanged<bool>? onCall;
 
   @override
   State<UserProfilePage> createState() => _UserProfilePageState();
@@ -318,6 +320,20 @@ class _UserProfilePageState extends State<UserProfilePage> {
                         child: const Text('发消息'),
                       ),
                     ),
+                  ),
+                if (widget.onCall case final action? when !_editing)
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () => action(false),
+                        child: const Text('语音通话'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => action(true),
+                        child: const Text('视频通话'),
+                      ),
+                    ],
                   ),
               ],
               if (_busy) const LinearProgressIndicator(),

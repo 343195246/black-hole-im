@@ -45,6 +45,7 @@ message ServerFrame {
     SyncRequired sync_required = 26;
     CommandOk command_ok = 27;
     Error error = 28;
+    CallUpdated call_updated = 29;
   }
 }
 
@@ -261,6 +262,12 @@ message DeviceUpdated {
 
 message SyncRequired {
   string reason = 1;
+}
+
+message CallUpdated {
+  string call_id = 1;
+  string conversation_id = 2;
+  uint64 version = 3;
 }
 
 message CommandOk {}

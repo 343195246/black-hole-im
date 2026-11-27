@@ -10,6 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import readRawBody from 'raw-body';
 import { map } from 'rxjs';
 import { Admin, AdminModule } from './admin.js';
+import { Calls, CallsModule } from './calls.js';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, invalid, newId, notImplemented, pageLimit, payloadLimit,
   sqlState, unauthorized, unavailable, type Principal,
@@ -757,9 +758,59 @@ class StatusController {
   }
 }
 
+@Controller('v1')
+class CallsController {
+  constructor(private readonly calls: Calls, private readonly tokens: Tokens) {}
+
+  @Get('calls/active') @Access('active')
+  active(@User() p: Principal) { return this.calls.active(p); }
+
+  @Get('conversations/:id/calls/active') @Access('active')
+  activeInConversation(@User() p: Principal, @Param('id') id: string) { return this.calls.active(p, id); }
+
+  @Get('calls') @Access('active')
+  async history(@User() p: Principal, @QueryParams() query: URLSearchParams, @Path() path: string) {
+    const { limit, after } = this.tokens.page(query, path, p);
+    const items = await this.calls.history(p, limit, after);
+    return this.tokens.list(query, path, p, items, limit, 'id');
+  }
+
+  @Get('calls/:id') @Access('active')
+  view(@User() p: Principal, @Param('id') id: string) { return this.calls.view(p, id); }
+
+  @Post('conversations/:id/calls') @HttpCode(200) @Access('active')
+  start(@User() p: Principal, @Param('id') id: string,
+    @JsonBody(fields({ client_request_id: string, media_mode: string })) body: { client_request_id: string; media_mode: string }) {
+    return this.calls.start(p, id, body.client_request_id, body.media_mode);
+  }
+
+  @Post('calls/:id/actions') @HttpCode(200) @Access('active')
+  action(@User() p: Principal, @Param('id') id: string,
+    @JsonBody(fields({ client_request_id: string, action: string, user_id: optional(string) }))
+    body: { client_request_id: string; action: string; user_id?: string }) {
+    return this.calls.action(p, id, body.client_request_id, body.action, body.user_id);
+  }
+
+  @Post('calls/:id/media-token') @HttpCode(200) @Access('active')
+  token(@User() p: Principal, @Param('id') id: string) { return this.calls.token(p, id); }
+
+  @Get('internal/calls/admission') @HttpCode(204)
+  async admission(@Req() req: Request) {
+    const token = req.get('x-media-token') || req.get('authorization')?.replace(/^Bearer /i, '') || '';
+    try { await this.calls.admit(token); }
+    catch { throw fail(403, 'FORBIDDEN', 'Media admission denied.'); }
+  }
+
+  @Post('internal/calls/webhook') @HttpCode(204)
+  async webhook(@Req() req: Request) {
+    const body = await readRawBody(req, { limit: payloadLimit, encoding: 'utf8' });
+    await this.calls.webhook(body, req.headers.authorization);
+  }
+}
+
 @Module({
-  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule],
-  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, StatusController],
+  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule],
+  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, CallsController, StatusController],
   providers: [
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },

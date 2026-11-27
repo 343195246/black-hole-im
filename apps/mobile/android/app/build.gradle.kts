@@ -1,6 +1,6 @@
 plugins {
     id("com.android.application")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
+    // Apply the Flutter Gradle plugin after the Android application plugin.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
