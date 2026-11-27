@@ -107,6 +107,22 @@ class _PhoneApi extends ImApi {
     String conversation,
     String seq,
   ) async {}
+
+  @override
+  Future<JsonObject> userProfile(Session session, {String? user}) async => {
+    'user_id': 'usr_fixture_peer',
+    'username': 'fixture_peer',
+    'display_name': '测试好友',
+    'bio': '明早确认设计稿。',
+    'avatar_png': null,
+  };
+
+  @override
+  Future<JsonObject> devices(Session session, {String? page}) async => {
+    'items': [
+      {'device_id': 'device', 'device_name': '联调设备', 'status': 'ACTIVE'},
+    ],
+  };
 }
 
 class _GroupApi extends _PhoneApi {
@@ -483,10 +499,10 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, '登录'));
       await tester.pumpAndSettle();
       expect(find.text('fixture_chat'), findsNothing);
-      await tester.tap(find.widgetWithText(ChoiceChip, '群聊'));
+      await tester.tap(find.widgetWithText(Tab, '群聊'));
       await tester.pumpAndSettle();
       expect(find.text('当前列表没有匹配的会话'), findsOneWidget);
-      await tester.tap(find.widgetWithText(ChoiceChip, '未读'));
+      await tester.tap(find.widgetWithText(Tab, '未读'));
       await tester.pumpAndSettle();
       final search = find.widgetWithText(TextField, '搜索会话名称');
       await tester.enterText(search, '无匹配');
@@ -497,7 +513,7 @@ void main() {
       await tester.tap(find.text('测试好友'));
       await tester.pumpAndSettle();
       expect(api.historyCursors, [null]);
-      expect(find.text('云聊天 · 历史按账号同步'), findsOneWidget);
+      expect(find.text('云聊天'), findsOneWidget);
       expect(find.text('消息 100'), findsOneWidget);
       final latest = find.byKey(const ValueKey('message_100'));
       expect(
@@ -507,6 +523,16 @@ void main() {
       expect(find.text('usr_fixture_peer'), findsNothing);
       expect(find.text('消息 51'), findsNothing);
       expect(find.text('消息 50'), findsNothing);
+      await tester.tap(find.byTooltip('用户资料'));
+      await tester.pumpAndSettle();
+      expect(find.text('明早确认设计稿。'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('消息 100'));
+      await tester.pumpAndSettle();
+      expect(find.text('为自己删除'), findsOneWidget);
+      await tester.tapAt(const Offset(5, 100));
+      await tester.pumpAndSettle();
       final list = find.byType(CustomScrollView);
       final position = tester
           .state<ScrollableState>(
@@ -534,12 +560,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('测试好友'), findsOneWidget);
       expect(tester.widget<TextField>(search).controller!.text, '测试');
-      expect(
-        tester
-            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '未读'))
-            .selected,
-        isTrue,
-      );
+      final unread = tester.element(find.widgetWithText(Tab, '未读'));
+      expect(DefaultTabController.of(unread).index, 1);
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('登录设备'));
+      await tester.pumpAndSettle();
+      expect(find.text('联调设备'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('联调设备'), findsNothing);
+      expect(find.text('登录设备'), findsOneWidget);
     },
   );
 
@@ -580,7 +611,9 @@ void main() {
       );
       await tester.tap(find.widgetWithText(FilledButton, '登录'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('新建群聊'));
+      await tester.tap(find.byTooltip('发起会话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('新建群聊'));
       await tester.pumpAndSettle();
       await tester.enterText(find.widgetWithText(TextField, '群名称'), '项目讨论群');
       await tester.pump();

@@ -46,6 +46,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑资料'));
+    await tester.pumpAndSettle();
     final fields = find.byType(TextFormField);
     expect(
       tester.widget<TextFormField>(fields.first).controller!.text,

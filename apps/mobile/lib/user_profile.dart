@@ -14,11 +14,13 @@ class UserProfilePage extends StatefulWidget {
     required this.api,
     required this.session,
     this.user,
+    this.onMessage,
   });
 
   final ImApi api;
   final Session session;
   final String? user;
+  final VoidCallback? onMessage;
 
   @override
   State<UserProfilePage> createState() => _UserProfilePageState();
@@ -32,6 +34,7 @@ class _UserProfilePageState extends State<UserProfilePage> {
   Uint8List? _photo;
   bool _photoChanged = false;
   bool _busy = false;
+  bool _editing = false;
   String? _status;
   bool get _own => widget.user == null;
 
@@ -91,7 +94,10 @@ class _UserProfilePageState extends State<UserProfilePage> {
       if (bio != profile['bio']) 'bio': bio,
       if (_photoChanged) 'avatar_png': photo == null ? '' : base64Encode(photo),
     };
-    if (patch.isEmpty) return;
+    if (patch.isEmpty) {
+      _cancelEdit();
+      return;
+    }
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
@@ -101,12 +107,22 @@ class _UserProfilePageState extends State<UserProfilePage> {
       final result = await widget.api.updateProfile(widget.session, patch);
       if (!mounted) return;
       _show(result);
+      _editing = false;
       _status = '资料已保存。';
     } on ImApiError catch (error) {
       if (mounted) _status = error.message;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  void _cancelEdit() {
+    if (_busy || !_editing) return;
+    setState(() {
+      _show(_profile!);
+      _editing = false;
+      _status = null;
+    });
   }
 
   Future<void> _pickPhoto() async {
@@ -153,86 +169,135 @@ class _UserProfilePageState extends State<UserProfilePage> {
   Widget build(BuildContext context) {
     final profile = _profile;
     final username = profile?['username'] as String? ?? '';
-    return Scaffold(
-      appBar: AppBar(title: Text(_own ? '我的个人资料' : '用户资料')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            if (profile != null) ...[
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(
-                  radius: 28,
-                  foregroundImage: _photo == null ? null : MemoryImage(_photo!),
-                  onForegroundImageError: _photo == null ? null : (_, _) {},
-                  child: Text(username.characters.first.toUpperCase()),
-                ),
-                title: Text(_name.text),
-                subtitle: Text('@$username'),
+    final initial =
+        _name.text.trim().characters.firstOrNull ??
+        username.characters.firstOrNull ??
+        '·';
+    return PopScope(
+      canPop: !_editing,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _cancelEdit();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: _editing ? BackButton(onPressed: _cancelEdit) : null,
+          title: Text(
+            _editing
+                ? '编辑资料'
+                : _own
+                ? '我的个人资料'
+                : '用户资料',
+          ),
+          actions: [
+            if (_own && !_editing && profile != null)
+              TextButton(
+                onPressed: _busy
+                    ? null
+                    : () => setState(() {
+                        _editing = true;
+                        _status = null;
+                      }),
+                child: const Text('编辑资料'),
               ),
-              const SizedBox(height: 16),
-              if (!_own)
-                SelectableText(_bio.text.isEmpty ? '暂无个人简介' : _bio.text)
-              else
-                Form(
-                  key: _form,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          OutlinedButton(
-                            onPressed: _busy ? null : _pickPhoto,
-                            child: const Text('更换头像'),
-                          ),
-                          if (_photo != null)
-                            TextButton(
-                              onPressed: _busy
-                                  ? null
-                                  : () => setState(() {
-                                      _photo = null;
-                                      _photoChanged = true;
-                                    }),
-                              child: const Text('移除头像'),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      TextFormField(
-                        controller: _name,
-                        enabled: !_busy,
-                        maxLength: 64,
-                        decoration: const InputDecoration(labelText: '显示名称'),
-                        validator: (value) =>
-                            value!.trim().isEmpty ? '请输入显示名称' : null,
-                      ),
-                      TextFormField(
-                        controller: _bio,
-                        enabled: !_busy,
-                        minLines: 3,
-                        maxLines: 5,
-                        maxLength: 160,
-                        decoration: const InputDecoration(labelText: '个人简介'),
-                      ),
-                      FilledButton(
-                        onPressed: _busy ? null : _save,
-                        child: const Text('保存资料'),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-            if (_busy) const LinearProgressIndicator(),
-            if (_status case final status?)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Semantics(liveRegion: true, child: Text(status)),
-              ),
-            if (profile == null && !_busy)
-              OutlinedButton(onPressed: _load, child: const Text('重试')),
           ],
+        ),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              if (profile != null) ...[
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: CircleAvatar(
+                    radius: 28,
+                    foregroundImage: _photo == null
+                        ? null
+                        : MemoryImage(_photo!),
+                    onForegroundImageError: _photo == null ? null : (_, _) {},
+                    child: Text(initial.toUpperCase()),
+                  ),
+                  title: Text(
+                    _name.text,
+                    style: Theme.of(context).textTheme.titleLarge,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text('@$username'),
+                ),
+                const SizedBox(height: 16),
+                if (!_editing)
+                  SelectableText(_bio.text.isEmpty ? '暂无个人简介' : _bio.text)
+                else
+                  Form(
+                    key: _form,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            OutlinedButton(
+                              onPressed: _busy ? null : _pickPhoto,
+                              child: const Text('更换头像'),
+                            ),
+                            if (_photo != null)
+                              TextButton(
+                                onPressed: _busy
+                                    ? null
+                                    : () => setState(() {
+                                        _photo = null;
+                                        _photoChanged = true;
+                                      }),
+                                child: const Text('移除头像'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        TextFormField(
+                          controller: _name,
+                          enabled: !_busy,
+                          maxLength: 64,
+                          decoration: const InputDecoration(labelText: '显示名称'),
+                          validator: (value) =>
+                              value!.trim().isEmpty ? '请输入显示名称' : null,
+                        ),
+                        TextFormField(
+                          controller: _bio,
+                          enabled: !_busy,
+                          minLines: 3,
+                          maxLines: 5,
+                          maxLength: 160,
+                          decoration: const InputDecoration(labelText: '个人简介'),
+                        ),
+                        FilledButton(
+                          onPressed: _busy ? null : _save,
+                          child: const Text('保存资料'),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (!_editing && widget.onMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 14),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton(
+                        onPressed: widget.onMessage,
+                        child: const Text('发消息'),
+                      ),
+                    ),
+                  ),
+              ],
+              if (_busy) const LinearProgressIndicator(),
+              if (_status case final status?)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Semantics(liveRegion: true, child: Text(status)),
+                ),
+              if (profile == null && !_busy)
+                OutlinedButton(onPressed: _load, child: const Text('重试')),
+            ],
+          ),
         ),
       ),
     );

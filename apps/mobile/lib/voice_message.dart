@@ -22,12 +22,14 @@ class VoiceComposer extends StatefulWidget {
     required this.playback,
     required this.onSend,
     required this.controls,
+    this.showMicrophone = true,
   });
 
   final bool enabled;
   final ValueNotifier<Object?> playback;
   final Future<bool> Function(VoiceDraft) onSend;
   final Widget controls;
+  final bool showMicrophone;
 
   @override
   State<VoiceComposer> createState() => _VoiceComposerState();
@@ -275,7 +277,8 @@ class _VoiceComposerState extends State<VoiceComposer>
         ),
         // Keep the gesture target mounted while its pointer is down.
         Offstage(
-          offstage: draft != null,
+          offstage:
+              draft != null || (!widget.showMicrophone && _recorder == null),
           child: Tooltip(
             message: '录制语音',
             child: Semantics(

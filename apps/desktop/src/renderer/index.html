@@ -14,9 +14,6 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
     <div class="top-actions">
       <span class="connection" id="connection">正在检查连接</span>
-      <button type="button" id="my-profile" class="quiet" hidden>个人资料</button>
-      <button type="button" id="manage-recovery" class="quiet" hidden>账号恢复</button>
-      <button type="button" id="logout" class="quiet" hidden>退出</button>
     </div>
   </header>
   <p id="fixture-banner" class="fixture-banner" hidden>开发联调 · 仅使用合成消息，消息内容未经加密。</p>
@@ -62,6 +59,7 @@
         <div class="form-inline">
           <button class="primary" type="button" id="activate-device">验证设备</button>
           <button type="button" id="check-device">查看状态</button>
+          <button type="button" id="exit-verification" class="quiet">退出登录</button>
         </div>
       </section>
       <p class="feedback" id="auth-feedback" role="status"></p>
@@ -71,16 +69,24 @@
   </main>
   <main id="workspace" class="workspace" hidden>
     <nav class="rail" aria-label="工作区">
-      <button type="button" data-section="conversations" aria-current="page">会话</button>
-      <button type="button" data-section="groups">群聊</button>
-      <button type="button" data-section="contacts">联系人</button>
-      <button type="button" data-section="inbox">好友申请</button>
-      <button type="button" data-section="blocks">黑名单</button>
-      <button type="button" data-section="devices">设备</button>
+      <button type="button" data-section="conversations" aria-current="page"><span class="rail-icon chat-icon" aria-hidden="true"></span>会话</button>
+      <button type="button" data-section="contacts"><span class="rail-icon contacts-icon" aria-hidden="true"></span>联系人</button>
+      <button type="button" data-section="settings"><span class="rail-icon settings-icon" aria-hidden="true"></span>设置</button>
     </nav>
     <section class="directory" aria-labelledby="directory-title">
       <div class="pane-heading">
+        <button type="button" id="directory-back" class="quiet" aria-label="返回上一级" hidden>‹</button>
         <h1 id="directory-title" tabindex="-1">会话</h1>
+        <details id="compose-menu" class="action-menu">
+          <summary aria-label="发起会话" title="发起会话">＋</summary>
+          <div class="menu-items">
+            <button type="button" data-section="contacts">发消息</button>
+            <button type="button" data-room-flow="GROUP">新建群聊</button>
+            <button type="button" data-room-flow="CHANNEL">新建频道</button>
+            <button type="button" data-room-flow="join">查找或加入</button>
+            <button type="button" data-section="groups">我的群组和邀请</button>
+          </div>
+        </details>
         <button type="button" id="refresh-directory" class="quiet">刷新</button>
       </div>
       <div id="conversation-tools">
@@ -102,30 +108,42 @@
         <input id="search" placeholder="用户名或用户 ID" maxlength="128" required>
         <button type="submit">搜索</button>
       </form>
-      <form id="create-group" class="search-form group-form" hidden>
-        <label>类型<select name="type"><option value="GROUP">云群聊</option><option value="CHANNEL">频道</option></select></label>
-        <label>群名称<input name="name" maxlength="80" required></label>
-        <label>群描述<input name="description" maxlength="500"></label>
-        <button type="submit">创建群聊</button>
-      </form>
-      <form id="join-room" class="search-form group-form" hidden>
-        <label>查找或加入<input name="query" placeholder="@公开名称或邀请链接" maxlength="256" required></label>
-        <button type="submit">查找</button>
-      </form>
+      <button type="button" id="friend-requests" class="directory-link" data-section="inbox" hidden>好友申请 <span aria-hidden="true">›</span></button>
+      <div id="settings-home" class="settings-home" hidden>
+        <div class="settings-group">
+          <button type="button" id="my-profile" class="directory-link settings-identity" aria-label="个人资料" hidden>
+            <span id="settings-avatar" class="avatar" aria-hidden="true">·</span>
+            <span class="settings-person"><strong id="settings-name">个人资料</strong><span id="settings-handle" class="meta" hidden></span></span>
+            <span aria-hidden="true">›</span>
+          </button>
+          <button type="button" data-section="devices" class="directory-link">登录设备 <span aria-hidden="true">›</span></button>
+          <button type="button" data-section="blocks" class="directory-link">黑名单 <span aria-hidden="true">›</span></button>
+          <button type="button" id="manage-recovery" class="directory-link" hidden>账号恢复 <span aria-hidden="true">›</span></button>
+        </div>
+        <div class="settings-group">
+          <button type="button" id="settings-cache" class="directory-link" hidden>清理媒体缓存 <span aria-hidden="true">›</span></button>
+          <button type="button" id="logout" class="directory-link danger" hidden>退出登录</button>
+        </div>
+      </div>
       <p class="feedback directory-feedback" id="directory-feedback" role="status"></p>
       <div id="directory-list" class="directory-list"></div>
     </section>
     <section class="thread" aria-labelledby="thread-title">
       <header class="thread-heading">
         <button type="button" id="back" class="quiet" aria-label="返回会话列表">返回</button>
-        <span id="thread-avatar" class="avatar" aria-hidden="true" hidden></span>
-        <div class="thread-identity"><h1 id="thread-title" tabindex="-1">消息</h1><p id="thread-meta" class="meta"></p></div>
-        <button type="button" id="thread-pinned" class="quiet" hidden>置顶</button>
-        <button type="button" id="thread-muted" class="quiet" hidden>免打扰</button>
-        <button type="button" id="thread-room" class="quiet" hidden>资料</button>
-        <button type="button" id="thread-profile" class="quiet" hidden>资料</button>
+        <button type="button" id="thread-details" class="thread-identity quiet" disabled>
+          <span id="thread-avatar" class="avatar" aria-hidden="true" hidden></span>
+          <span class="thread-label"><span id="thread-title" role="heading" aria-level="1" tabindex="-1">消息</span><span id="thread-meta" class="meta"></span></span>
+        </button>
         <button type="button" id="thread-parent" class="quiet" hidden>返回频道</button>
-        <button type="button" id="history-more" class="quiet" hidden>加载更早消息</button>
+        <details id="thread-menu" class="action-menu" hidden>
+          <summary aria-label="会话操作" title="会话操作">⋯</summary>
+          <div class="menu-items">
+            <button type="button" id="thread-pinned" hidden>置顶</button>
+            <button type="button" id="thread-muted" hidden>免打扰</button>
+            <button type="button" id="history-more" hidden>加载更早消息</button>
+          </div>
+        </details>
       </header>
       <button id="thread-pin" class="quiet" type="button" hidden>查看置顶消息</button>
       <button id="thread-origin" class="quiet" type="button" hidden>查看频道帖子</button>
@@ -138,7 +156,7 @@
           <button type="button" id="mention-member" class="quiet" title="提及成员" aria-label="提及成员" hidden>@</button>
           <button type="button" id="send-attachment">添加附件</button>
           <label class="visually-hidden" for="message">输入消息</label>
-          <textarea id="message" placeholder="输入消息" rows="2" maxlength="4000" aria-describedby="compose-hint" required></textarea>
+          <textarea id="message" placeholder="输入消息" rows="1" maxlength="4000" aria-describedby="compose-hint" required></textarea>
           <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
           <button type="submit" class="primary" id="send-message">发送</button>
         </div>
@@ -157,7 +175,30 @@
       <p id="thread-feedback" class="feedback" role="status"></p>
     </section>
   </main>
-  <dialog id="profile-dialog" class="account-dialog profile-dialog" aria-labelledby="profile-title">
+  <dialog id="room-flow-dialog" class="account-dialog compact-dialog" aria-labelledby="room-flow-title">
+    <header class="viewer-toolbar"><h2 id="room-flow-title"></h2><button type="button" data-close-dialog>关闭</button></header>
+    <div class="group-body">
+      <form id="create-group" class="flow-form" hidden>
+        <input type="hidden" name="type">
+        <label><span id="create-room-label">群名称</span><input name="name" maxlength="80" required></label>
+        <label>简介<textarea name="description" maxlength="500" rows="3"></textarea></label>
+        <button type="submit" class="primary">创建</button>
+      </form>
+      <form id="join-room" class="flow-form" hidden>
+        <label>公开名称或邀请链接<input name="query" placeholder="@公开名称或邀请链接" maxlength="256" required></label>
+        <button type="submit" class="primary">查找</button>
+      </form>
+      <p id="room-flow-feedback" class="feedback" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="confirm-dialog" class="account-dialog compact-dialog" aria-labelledby="confirm-title">
+    <form method="dialog" class="confirm-body">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-detail" hidden></p>
+      <div class="confirm-actions"><button value="cancel" autofocus>取消</button><button value="confirm" id="confirm-action" class="primary">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="profile-dialog" class="account-dialog profile-dialog detail-panel" aria-labelledby="profile-title">
     <header class="viewer-toolbar">
       <h2 id="profile-title">个人资料</h2>
       <button type="button" id="profile-close" autofocus>关闭</button>
@@ -168,6 +209,8 @@
         <div><h3 id="profile-name"></h3><p class="meta" id="profile-username"></p></div>
       </div>
       <p class="profile-bio" id="profile-bio" hidden></p>
+      <button type="button" id="profile-chat" class="primary" hidden>发消息</button>
+      <button type="button" id="edit-profile" class="quiet" hidden>编辑资料</button>
       <form id="profile-form" hidden>
         <div class="form-inline">
           <input type="file" id="profile-photo" accept="image/png,image/jpeg,image/webp" hidden>
@@ -176,10 +219,12 @@
         </div>
         <label>显示名称<input name="display_name" maxlength="64" required></label>
         <label>个人简介<textarea name="bio" rows="3" maxlength="160" placeholder="填写个人简介"></textarea></label>
-        <button type="submit" class="primary" id="save-profile">保存资料</button>
+        <div class="form-inline">
+          <button type="button" id="cancel-profile-edit">取消</button>
+          <button type="submit" class="primary" id="save-profile">保存资料</button>
+        </div>
       </form>
       <p class="feedback" id="profile-feedback" role="status"></p>
-      <button type="button" id="clear-media-cache" class="quiet" hidden>清理媒体缓存</button>
       <button type="button" id="retry-profile" hidden>重试</button>
     </div>
   </dialog>
@@ -217,7 +262,7 @@
       <p id="recovery-feedback" class="feedback" role="status"></p>
     </div>
   </dialog>
-  <dialog id="group-dialog" aria-labelledby="group-title">
+  <dialog id="group-dialog" class="detail-panel" aria-labelledby="group-title">
     <header class="viewer-toolbar">
       <h2 id="group-title">群聊</h2>
       <button type="button" id="group-report" hidden>举报群聊</button>

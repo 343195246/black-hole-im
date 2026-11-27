@@ -1,26 +1,50 @@
 part of 'main.dart';
 
-class _CreateGroupDialog extends StatefulWidget {
-  const _CreateGroupDialog({this.channel = false});
+class _CreateGroupPage extends StatefulWidget {
+  const _CreateGroupPage({required this.create, this.channel = false});
+  final Future<JsonObject> Function(String name, String description) create;
   final bool channel;
 
   @override
-  State<_CreateGroupDialog> createState() => _CreateGroupDialogState();
+  State<_CreateGroupPage> createState() => _CreateGroupPageState();
 }
 
-class _CreateGroupDialogState extends State<_CreateGroupDialog> {
+class _CreateGroupPageState extends State<_CreateGroupPage> {
   String _name = '';
   String _description = '';
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _submit() async {
+    if (_busy || _name.isEmpty) return;
+    FocusScope.of(context).unfocus();
+    final name = _name;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final group = await widget.create(name, _description);
+      if (!mounted) return;
+      Navigator.pop(context, (group, name));
+    } on ImApiError catch (error) {
+      if (mounted)
+        setState(() {
+          _busy = false;
+          _error = error.message;
+        });
+    }
+  }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: Text(widget.channel ? '新建频道' : '新建群聊'),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(widget.channel ? '新建频道' : '新建群聊')),
+    body: ListView(
+      padding: const EdgeInsets.all(20),
       children: [
         TextField(
           autofocus: true,
+          enabled: !_busy,
           maxLength: 80,
           decoration: InputDecoration(
             labelText: widget.channel ? '频道名称' : '群名称',
@@ -28,25 +52,20 @@ class _CreateGroupDialogState extends State<_CreateGroupDialog> {
           onChanged: (value) => setState(() => _name = value.trim()),
         ),
         TextField(
+          enabled: !_busy,
           maxLength: 500,
           maxLines: 3,
-          decoration: const InputDecoration(labelText: '群简介（选填）'),
+          decoration: const InputDecoration(labelText: '简介（选填）'),
           onChanged: (value) => _description = value.trim(),
+        ),
+        const SizedBox(height: 12),
+        if (_error case final error?) _Status(error, error: true),
+        FilledButton(
+          onPressed: _busy || _name.isEmpty ? null : _submit,
+          child: Text(_busy ? '正在创建…' : '创建'),
         ),
       ],
     ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      FilledButton(
-        onPressed: _name.isEmpty
-            ? null
-            : () => Navigator.pop(context, (_name, _description)),
-        child: const Text('创建'),
-      ),
-    ],
   );
 }
 

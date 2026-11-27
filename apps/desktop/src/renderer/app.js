@@ -1,8 +1,10 @@
 'use strict';
 
 const element = id => document.getElementById(id);
-const buttons = Array.from(document.querySelectorAll('[data-section]'));
-const titles = { conversations: '会话', groups: '群聊', contacts: '联系人', blocks: '黑名单', inbox: '好友申请', devices: '登录设备' };
+const buttons = Array.from(document.querySelectorAll('.rail [data-section]'));
+const titles = { conversations: '会话', groups: '群组和频道', contacts: '联系人', blocks: '黑名单', inbox: '好友申请', devices: '登录设备', settings: '设置' };
+const sectionParents = { groups: 'conversations', inbox: 'contacts', blocks: 'settings', devices: 'settings' };
+const directoryScroll = new Map();
 const errors = {
   AUTH_REQUIRED: '请重新登录。',
   TOKEN_EXPIRED: '会话已过期，请重新登录。',
@@ -172,6 +174,7 @@ function setAuth(view) {
   element('logout').hidden = !state.account;
   element('my-profile').hidden = true;
   element('manage-recovery').hidden = true;
+  element('settings-cache').hidden = true;
   element('forgot-password').hidden = view !== 'login' || !state.mode.fixtures;
   feedback('auth-feedback');
 }
@@ -192,6 +195,7 @@ function showAccount(result) {
   element('logout').hidden = false;
   element('my-profile').hidden = false;
   element('manage-recovery').hidden = !state.mode.fixtures;
+  element('settings-cache').hidden = !state.mode.fixtures;
   void selectSection('conversations');
   if (window.blackhole?.startRealtime) void call('startRealtime').catch(() => {});
 }
@@ -202,6 +206,43 @@ function makeButton(label, perform, errorBox = 'directory-feedback') {
   button.addEventListener('click', () => { void action(button, errorBox, perform); });
   return button;
 }
+
+function confirmAction(title, { detail = '', label = '确认', destructive = false } = {}) {
+  const dialog = element('confirm-dialog');
+  if (dialog.open) return Promise.resolve(false);
+  element('confirm-title').textContent = title;
+  element('confirm-detail').textContent = detail;
+  element('confirm-detail').hidden = !detail;
+  element('confirm-action').textContent = label;
+  element('confirm-action').classList.toggle('danger-fill', destructive);
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener('close', () => {
+    resolve(dialog.returnValue === 'confirm');
+  }, { once: true }));
+}
+
+function closeActionMenus(except) {
+  for (const menu of document.querySelectorAll('.action-menu[open], .message-menu[open]')) {
+    if (menu !== except) menu.open = false;
+  }
+}
+
+document.addEventListener('click', event => {
+  const menu = event.target.closest('.action-menu, .message-menu');
+  const selected = menu && event.target.closest('button');
+  if (selected) menu.querySelector('summary').focus({ preventScroll: true });
+  closeActionMenus(selected ? null : menu);
+}, { capture: true });
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+  const menu = document.querySelector('.action-menu[open], .message-menu[open]');
+  if (menu) {
+    event.preventDefault();
+    closeActionMenus();
+    menu.querySelector('summary').focus();
+  }
+});
 
 function row(parent, title, detail, actions) {
   const item = node('div', 'row');
@@ -238,26 +279,50 @@ function updateThreadSettings() {
 }
 
 async function selectSection(section) {
-  if (section !== state.section) element('directory-list').replaceChildren();
+  if (!Object.hasOwn(titles, section)) return;
+  const list = element('directory-list');
+  if (section !== state.section) {
+    directoryScroll.set(state.section, list.scrollTop);
+    list.replaceChildren();
+  }
   state.section = section;
   state.searchQuery = '';
   element('conversation-tools').hidden = section !== 'conversations';
   element('search-form').hidden = section !== 'contacts';
-  element('create-group').hidden = section !== 'groups';
-  element('join-room').hidden = section !== 'groups';
+  element('friend-requests').hidden = section !== 'contacts';
+  element('settings-home').hidden = section !== 'settings';
+  element('directory-back').hidden = !sectionParents[section];
+  element('refresh-directory').hidden = section === 'settings';
+  element('compose-menu').hidden = !['conversations', 'groups'].includes(section);
   element('directory-title').textContent = titles[section];
   element('workspace').dataset.thread = 'false';
   buttons.forEach(button => {
-    if (button.dataset.section === section) button.setAttribute('aria-current', 'page');
+    if (button.dataset.section === (sectionParents[section] ?? section)) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   });
   await refreshSection();
+  if (state.section === section) list.scrollTop = directoryScroll.get(section) ?? 0;
 }
 
 async function refreshSection() {
   const current = ++state.view;
   const section = state.section;
   const list = element('directory-list');
+  if (section === 'settings') {
+    list.replaceChildren();
+    list.hidden = true;
+    feedback('directory-feedback');
+    const account = state.account;
+    const profile = await call('profile').catch(() => null);
+    if (current !== state.view || account !== state.account) return;
+    const name = profile?.display_name || profile?.username;
+    element('settings-name').textContent = name || '个人资料';
+    element('settings-handle').hidden = !profile?.username;
+    element('settings-handle').textContent = profile?.username ? '@' + profile.username : '';
+    setAvatar(element('settings-avatar'), name || '', false);
+    return;
+  }
+  list.hidden = false;
   feedback('directory-feedback', '加载中…');
   try {
     if (section === 'conversations' && !state.conversationPage) {
@@ -433,12 +498,12 @@ function paintDirectoryItem(section, item, list) {
     const controls = [button];
     if (known) controls.push(makeButton('秘密聊天（联调）', () => openContact('E2EE')));
     if (known) controls.push(makeButton('移除', async () => {
-      if (!window.confirm('移除该联系人？')) return;
+      if (!await confirmAction('移除该联系人？', { label: '移除', destructive: true })) return;
       await call('removeContact', item.user_id);
       await refreshSection();
     }));
     controls.push(makeButton('拉黑', async () => {
-      if (!window.confirm('拉黑该用户？')) return;
+      if (!await confirmAction('拉黑该用户？', { label: '拉黑', destructive: true })) return;
       await call('blockContact', item.user_id);
       await refreshSection();
     }));
@@ -551,7 +616,7 @@ async function openGroup(groupId) {
           const { token } = await call('room', { operation: 'link', target: groupId, body: { hours: 24 } });
           await roomInput('邀请链接 · 24 小时有效', 'blackhole://invite/' + token, true);
         }, 'group-feedback'), makeButton('撤销邀请链接', async () => {
-          if (!window.confirm('撤销所有邀请链接？')) return;
+          if (!await confirmAction('撤销所有邀请链接？', { label: '撤销', destructive: true })) return;
           await call('room', { operation: 'revoke', target: groupId });
         }, 'group-feedback'));
         const requests = (await call('room', { operation: 'requests', target: groupId })).items;
@@ -626,7 +691,7 @@ async function openGroup(groupId) {
       contact => new Option(contact.display_name || contact.username, contact.user_id)));
     if (!channel || manager) list.append(node('h3', 'group-list-title', channel ? '订阅者' : '群成员'));
     if (detail.role !== 'OWNER' && detail.self_user_id) list.append(makeButton(channel ? '取消订阅' : '退出群聊', async () => {
-      if (!window.confirm(channel ? '确认取消订阅此频道？' : '确认退出此群聊？')) return;
+      if (!await confirmAction(channel ? '取消订阅此频道？' : '退出此群聊？', { destructive: true })) return;
       await call('removeGroupMember', { groupId, userId: detail.self_user_id });
       if (currentGroup?.group_id === groupId) dialog.close();
       await refreshSection();
@@ -648,7 +713,7 @@ function renderGroupMembers(list, group, page, version) {
     const self = userId === group.self_user_id;
     const controls = [];
     const actionFor = (label, command, args = {}, confirmation = '') => makeButton(label, async () => {
-      if (confirmation && !window.confirm(confirmation)) return;
+      if (confirmation && !await confirmAction(confirmation, { label, destructive: true })) return;
       await call(command, { groupId, userId, ...args });
       if (currentGroup?.group_id === groupId && element('group-dialog').open) await openGroup(groupId);
     }, 'group-feedback');
@@ -676,6 +741,7 @@ function renderGroupMembers(list, group, page, version) {
 async function openThread(conversation, label) {
   closeMediaViewer();
   const workspace = element('workspace');
+  element('back').setAttribute('aria-label', '返回' + titles[state.section]);
   workspace.dataset.thread = 'true';
   if (state.selected?.conversation_id === conversation.conversation_id &&
       state.selected.topic_id === conversation.topic_id && state.selected.reply_to === conversation.reply_to) {
@@ -717,7 +783,10 @@ async function openThread(conversation, label) {
         input.value = pending;
       }
     } finally {
-      if (version === state.historyView) input.readOnly = false;
+      if (version === state.historyView) {
+        input.readOnly = false;
+        syncComposeActions();
+      }
     }
   }
   await history;
@@ -725,8 +794,9 @@ async function openThread(conversation, label) {
 
 function updateThreadRoom() {
   const conversation = state.selected;
-  element('thread-room').hidden = !conversation?.group_id;
-  element('thread-profile').hidden = !conversation?.peer_user_id;
+  element('thread-details').disabled = !(conversation?.group_id || conversation?.peer_user_id);
+  element('thread-details').title = conversation?.group_id ? '查看群组资料' : conversation?.peer_user_id ? '查看用户资料' : '';
+  element('thread-menu').hidden = !conversation;
   element('thread-parent').hidden = !conversation?.parent;
   element('thread-parent').textContent = conversation?.reply_to ? '返回频道' : '返回群聊';
   element('thread-origin').hidden = !conversation?.reply_to;
@@ -737,6 +807,13 @@ function updateThreadRoom() {
   sendingAllowed = !element('composer').hidden;
   if (!sendingAllowed) clearVoiceComposer();
   element('send-message').textContent = conversation?.type === 'CHANNEL' ? '发布' : '发送';
+  syncComposeActions();
+}
+
+function syncComposeActions() {
+  const hasText = Boolean(element('message').value.trim());
+  element('send-message').hidden = !hasText;
+  element('record-voice').hidden = hasText;
 }
 
 function draftRoom(room) {
@@ -835,6 +912,7 @@ async function loadHistory(older, background) {
     if (state.retryDraft && !(await call('pending', draftRoom(state.selected))) && generation === state.historyView) {
       if (element('message').value.trim() === state.retryDraft) element('message').value = '';
       state.retryDraft = null;
+      syncComposeActions();
       feedback('thread-feedback');
     }
     if (generation !== state.historyView) return;
@@ -1506,12 +1584,19 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       summary.setAttribute('aria-label', '消息操作');
       menu.append(summary);
       footer.append(meta, menu);
+      item.addEventListener('contextmenu', event => {
+        if (getSelection()?.toString()) return;
+        event.preventDefault();
+        closeActionMenus(menu);
+        menu.open = true;
+        summary.focus({ preventScroll: true });
+      });
       const actions = node('div', 'row-actions');
       const generation = state.historyView;
       const manager = ['OWNER', 'ADMIN'].includes(state.selected.role);
       if ((own || manager) && entry.content_state !== 'RECALLED') {
         actions.append(makeButton('撤回', async () => {
-          if (!window.confirm('撤回该消息？')) return;
+          if (!await confirmAction('撤回该消息？', { label: '撤回', destructive: true })) return;
           await call('recallMessage', { messageId: entry.message_id, conversationId: entry.conversation_id });
           if (generation !== state.historyView) return;
           state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_attachment: undefined });
@@ -1539,7 +1624,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
         }, 'thread-feedback'));
       }
       actions.append(makeButton('为自己删除', async () => {
-        if (!window.confirm('仅从自己的消息记录中删除？')) return;
+        if (!await confirmAction('为自己删除这条消息？', { detail: '对方的消息记录仍会保留。', label: '删除', destructive: true })) return;
         await call('deleteMessageView', { messageId: entry.message_id, conversationId: entry.conversation_id });
         if (!state.account) return;
         hiddenMessages.add(entry.message_id);
@@ -1590,7 +1675,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
   if (typeof ready === 'boolean') realtimeReady = ready;
   if (error) {
     feedback('thread-feedback', errors[error] ?? '实时同步已断开。', true);
-    element('logout').click();
+    void logoutAccount().catch(() => {});
     return;
   }
   if (snapshot) {
@@ -1858,9 +1943,12 @@ for (const input of [element('register-form').elements.prefix, element('register
 click('toggle-auth', 'auth-feedback', async () => setAuth(element('register-form').hidden ? 'register' : 'login'));
 click('activate-device', 'auth-feedback', async () => showAccount(await call('activate')));
 click('check-device', 'auth-feedback', async () => showAccount(await call('verification')));
-click('logout', 'auth-feedback', async () => {
+async function logoutAccount() {
   closeMediaViewer();
   clearVoiceComposer();
+  for (const id of ['room-flow-dialog', 'confirm-dialog', 'room-input']) {
+    if (element(id).open) element(id).close();
+  }
   if (element('profile-dialog').open) element('profile-dialog').close();
   if (element('report-dialog').open) element('report-dialog').close();
   if (element('recovery-dialog').open) closeRecovery();
@@ -1875,6 +1963,7 @@ click('logout', 'auth-feedback', async () => {
     state.contacts.clear();
     state.messages.clear();
     state.drafts.clear();
+    directoryScroll.clear();
     state.conversationPage = null;
     element('conversation-search').value = '';
     setConversationFilter('all');
@@ -1884,6 +1973,7 @@ click('logout', 'auth-feedback', async () => {
     element('directory-list').replaceChildren();
     resetTimeline('选择会话查看消息');
     element('composer').hidden = true;
+    updateThreadRoom();
     element('thread-title').textContent = '消息';
     element('thread-avatar').hidden = true;
     element('thread-meta').textContent = '';
@@ -1891,8 +1981,17 @@ click('logout', 'auth-feedback', async () => {
     element('message').value = '';
     setAuth('login');
   }
+}
+click('logout', 'directory-feedback', async () => {
+  if (await confirmAction('退出登录？', { detail: '退出后将清除此设备保存的登录状态和云聊天缓存。', label: '退出', destructive: true })) {
+    await logoutAccount();
+  }
 });
-buttons.forEach(button => button.addEventListener('click', () => { void selectSection(button.dataset.section); }));
+click('exit-verification', 'auth-feedback', logoutAccount);
+document.querySelectorAll('[data-section]').forEach(button => {
+  button.addEventListener('click', () => { void selectSection(button.dataset.section); });
+});
+click('directory-back', 'directory-feedback', () => selectSection(sectionParents[state.section]));
 click('refresh-directory', 'directory-feedback', refreshSection);
 let recoveryMode;
 let recoveryView = 0;
@@ -1939,7 +2038,7 @@ for (const [control, mode, form, method, value] of [
 click('manage-recovery', 'auth-feedback', async () => openRecovery('manage'));
 click('forgot-password', 'auth-feedback', async () => openRecovery('reset'));
 click('issue-recovery-code', 'recovery-feedback', async () => {
-  if (recoveryMode !== 'manage' || !window.confirm('生成后，旧恢复码会失效。继续生成？')) return;
+  if (recoveryMode !== 'manage' || !await confirmAction('生成新恢复码？', { detail: '旧恢复码将失效。', label: '生成' })) return;
   const version = recoveryView;
   element('recovery-code-value').textContent = '';
   element('recovery-code-result').hidden = true;
@@ -1986,29 +2085,74 @@ element('recovery-dialog').addEventListener('cancel', event => {
   event.preventDefault();
   closeRecovery();
 });
-submit('create-group', 'directory-feedback', async fields => {
+function openRoomFlow(kind) {
+  const join = kind === 'join';
+  const channel = kind === 'CHANNEL';
+  const dialog = element('room-flow-dialog');
+  element('room-flow-title').textContent = join ? '查找或加入' : channel ? '新建频道' : '新建群聊';
+  element('create-room-label').textContent = channel ? '频道名称' : '群名称';
+  const create = element('create-group');
+  create.reset();
+  create.elements.type.value = kind;
+  create.hidden = join;
+  element('join-room').reset();
+  element('join-room').hidden = !join;
+  feedback('room-flow-feedback');
+  dialog.showModal();
+  (join ? element('join-room').elements.query : create.elements.name).focus();
+}
+document.querySelectorAll('[data-room-flow]').forEach(button => {
+  button.addEventListener('click', () => openRoomFlow(button.dataset.roomFlow));
+});
+document.querySelectorAll('[data-close-dialog]').forEach(button => {
+  button.addEventListener('click', () => button.closest('dialog').close());
+});
+for (const drawer of document.querySelectorAll('dialog.detail-panel')) {
+  drawer.addEventListener('click', event => {
+    if (event.target !== drawer || (drawer.id === 'profile-dialog' && !element('profile-form').hidden)) return;
+    const bounds = drawer.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) drawer.close();
+  });
+}
+
+submit('create-group', 'room-flow-feedback', async fields => {
   const account = state.account;
   const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim(), type: fields.type, encryptionMode: 'CLOUD' });
-  if (state.account !== account || state.section !== 'groups') return;
-  element('create-group').reset();
+  if (state.account !== account || !element('room-flow-dialog').open) return;
+  element('room-flow-dialog').close();
+  if (group.encryption_mode === 'CLOUD' && group.conversation_id) {
+    await selectSection('conversations');
+    if (state.account === account) await openThread({
+      ...group, group_name: fields.name.trim(), role: 'OWNER', can_send: true,
+    }, fields.name.trim());
+    return;
+  }
   await refreshSection();
-  if (state.account === account && state.section === 'groups') await openGroup(group.group_id);
+  if (state.account === account) await openGroup(group.group_id);
 });
-submit('join-room', 'directory-feedback', async fields => {
+submit('join-room', 'room-flow-feedback', async fields => {
   const query = fields.query.trim();
   const token = /^(?:blackhole:\/\/invite\/)?([\w-]{32})$/.exec(query)?.[1];
   const room = token ? await call('room', { operation: 'preview', target: token }) :
     (await call('room', { operation: 'discover', query })).items[0];
-  if (!room) { feedback('directory-feedback', '未找到公开会话。'); return; }
+  if (!element('room-flow-dialog').open) return;
+  if (!room) { feedback('room-flow-feedback', '未找到公开会话。'); return; }
   const kind = room.type === 'CHANNEL' ? '订阅频道' : '加入群聊';
-  if (!window.confirm(`${kind}「${room.name}」？\n${room.description || ''}\n${room.full_history ? '加入后可查看历史消息' : '加入后可查看新消息'}`)) return;
+  if (!await confirmAction(`${kind}「${room.name}」？`, {
+    label: kind, detail: [room.description, room.full_history ? '加入后可查看历史消息' : '加入后可查看新消息'].filter(Boolean).join('\n'),
+  })) return;
   const result = await call('room', { operation: token ? 'joinLink' : 'join', target: token || room.group_id });
-  if (result.pending) { feedback('directory-feedback', '申请已提交，等待管理员审批。'); return; }
+  if (!element('room-flow-dialog').open) return;
+  if (result.pending) { feedback('room-flow-feedback', '申请已提交，等待管理员审批。'); return; }
+  element('room-flow-dialog').close();
   await refreshSection();
   await openGroup(room.group_id);
 });
-click('thread-room', 'thread-feedback', async () => { if (state.selected?.group_id) await openGroup(state.selected.group_id); });
-click('thread-profile', 'thread-feedback', () => openProfile(state.selected.peer_user_id));
+click('thread-details', 'thread-feedback', async () => {
+  if (state.selected?.group_id) await openGroup(state.selected.group_id);
+  else if (state.selected?.peer_user_id) await openProfile(state.selected.peer_user_id);
+});
 click('thread-parent', 'thread-feedback', async () => {
   const parent = state.selected?.parent;
   if (parent) await openThread(parent, parent.label);
@@ -2203,6 +2347,7 @@ element('search').addEventListener('input', event => {
 });
 element('message').addEventListener('input', event => {
   if (state.selected) state.drafts.set(draftKey(state.selected), event.currentTarget.value);
+  syncComposeActions();
 });
 element('message').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -2231,6 +2376,7 @@ submit('composer', 'thread-feedback', async () => {
     state.retryDraft = null;
     setReply(null);
     if (input.value === message) input.value = '';
+    syncComposeActions();
     await refreshHistory();
   }
 });
@@ -2265,8 +2411,7 @@ async function openProfile(userId) {
   const view = { userId, account: state.account };
   profileView = view;
   element('profile-title').textContent = userId ? '用户资料' : '我的个人资料';
-  element('clear-media-cache').hidden = Boolean(userId) || !state.mode.fixtures;
-  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile']) element(id).hidden = true;
+  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile', 'edit-profile', 'profile-chat']) element(id).hidden = true;
   if (!dialog.open) dialog.showModal();
   feedback('profile-feedback', '正在加载资料…');
   try {
@@ -2289,14 +2434,16 @@ function showProfile(view, profile) {
   element('profile-name').textContent = name;
   element('profile-username').textContent = '@' + profile.username;
   element('profile-bio').textContent = profile.bio || '暂无个人简介';
-  element('profile-bio').hidden = !view.userId;
+  element('profile-bio').hidden = false;
   element('profile-identity').hidden = false;
   showProfilePhoto(view.photo, name);
+  element('profile-chat').hidden = !view.userId || !(state.selected?.peer_user_id === view.userId || state.contacts.has(view.userId));
   if (!view.userId) {
     const form = element('profile-form');
     form.elements.display_name.value = name;
     form.elements.bio.value = profile.bio;
-    form.hidden = false;
+    form.hidden = true;
+    element('edit-profile').hidden = false;
   }
 }
 
@@ -2313,9 +2460,34 @@ function showProfilePhoto(photo, name = element('profile-name').textContent) {
 }
 
 click('my-profile', 'auth-feedback', () => openProfile());
-click('clear-media-cache', 'profile-feedback', async () => {
+click('profile-chat', 'profile-feedback', async () => {
+  const view = profileView;
+  if (!view?.userId) return;
+  if (state.selected?.peer_user_id === view.userId) {
+    element('profile-dialog').close();
+    if (!element('composer').hidden) element('message').focus();
+    return;
+  }
+  const opened = await call('open', { userId: view.userId, encryptionMode: 'CLOUD' });
+  if (profileView !== view || !element('profile-dialog').open || state.account !== view.account) return;
+  element('profile-dialog').close();
+  await selectSection('conversations');
+  await openThread({ ...opened, peer_user_id: view.userId, type: 'DIRECT', encryption_mode: 'CLOUD' },
+    view.profile.display_name || view.profile.username);
+});
+element('edit-profile').addEventListener('click', () => {
+  element('edit-profile').hidden = true;
+  element('profile-form').hidden = false;
+  element('profile-form').elements.display_name.focus();
+});
+element('cancel-profile-edit').addEventListener('click', () => {
+  showProfile(profileView, profileView.profile);
+  feedback('profile-feedback');
+  element('edit-profile').focus();
+});
+click('settings-cache', 'directory-feedback', async () => {
   await call('clearMediaCache');
-  feedback('profile-feedback', '已清理媒体缓存。');
+  feedback('directory-feedback', '已清理媒体缓存。');
 });
 click('retry-profile', 'profile-feedback', () => openProfile(profileView?.userId));
 element('profile-close').addEventListener('click', () => element('profile-dialog').close());
@@ -2379,6 +2551,8 @@ submit('profile-form', 'profile-feedback', async fields => {
     if (profileView !== view || !element('profile-dialog').open || view.account !== state.account) return;
     showProfile(view, profile);
     feedback('profile-feedback', '资料已保存。');
+    element('edit-profile').focus();
+    if (state.section === 'settings') void refreshSection();
   } finally {
     form.inert = false;
   }
@@ -2591,6 +2765,7 @@ void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(
   element('fixture-banner').hidden = !mode.fixtures;
   element('forgot-password').hidden = !mode.fixtures || element('login-form').hidden || element('auth').hidden;
   element('manage-recovery').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
+  element('settings-cache').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
   element('connection').textContent = mode.connected ? '服务已连接' : '服务未连接';
   element('connection').dataset.connected = mode.connected;
   if (session && !state.account) showAccount(session);
