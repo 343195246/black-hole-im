@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport, RenderBox;
@@ -77,6 +79,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   bool _busy = false;
   int? _percent;
   Uint8List? _image;
+  double? _coverAspect;
   Future<Uint8List>? _thumbnail;
   VideoPlayerController? _video;
   Directory? _videoDirectory;
@@ -128,6 +131,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   void initState() {
     super.initState();
     if (_autoplay) widget.inlinePlayback!.addListener(_inlinePlaybackChanged);
+    final poster = _item.poster;
+    if (poster != null) unawaited(_measureImage(poster));
     if (_item.isImage && _item.size <= _thumbnailLimit) {
       final thumbnail = widget.api.downloadFixtureAttachment(
         widget.session,
@@ -137,13 +142,38 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       unawaited(
         thumbnail.then(
           (bytes) {
-            if (mounted) setState(() => _image = bytes);
+            if (mounted) _showImage(bytes);
           },
           onError: (Object error) {
             _thumbnail = null;
           },
         ),
       );
+    }
+  }
+
+  void _showImage(Uint8List bytes) {
+    setState(() => _image = bytes);
+    unawaited(_measureImage(bytes));
+  }
+
+  Future<void> _measureImage(Uint8List bytes) async {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    try {
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      try {
+        if (mounted &&
+            _video == null &&
+            identical(bytes, _image ?? _item.poster)) {
+          setState(() => _coverAspect = descriptor.width / descriptor.height);
+        }
+      } finally {
+        descriptor.dispose();
+      }
+    } on Exception {
+      // The image widget retains its error placeholder.
+    } finally {
+      buffer.dispose();
     }
   }
 
@@ -357,6 +387,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       if (cancel.isCompleted || !_shouldLoadVideo) return;
       setState(() {
         _video = controller;
+        _coverAspect = controller!.value.aspectRatio;
         _videoDirectory = directory;
       });
       adopted = true;
@@ -397,6 +428,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       });
       setState(() {
         _video = player;
+        _coverAspect = player.value.aspectRatio;
         _videoSource = source;
       });
       adopted = true;
@@ -434,7 +466,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         );
         if (selected != null) _notice('${_kind}已保存。');
       } else {
-        setState(() => _image = bytes);
+        _showImage(bytes);
       }
     } on ImApiError catch (error) {
       _notice(error.message);
@@ -497,7 +529,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     ],
   );
 
-  Widget _cover() {
+  Widget _cover(double ratio) {
     if (_autoplay) _scheduleVisibility();
     final colors = Theme.of(context).colorScheme;
     final label = _item.isVideo ? '播放视频' : '查看图片';
@@ -510,7 +542,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           key: _coverKey,
           borderRadius: BorderRadius.circular(12),
           child: AspectRatio(
-            aspectRatio: 16 / 10,
+            aspectRatio: ratio,
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -518,14 +550,14 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                 if (image != null)
                   Image.memory(
                     image,
-                    fit: BoxFit.cover,
+                    fit: BoxFit.contain,
                     cacheWidth: 720,
                     errorBuilder: (_, _, _) =>
                         const Center(child: Icon(Icons.broken_image_outlined)),
                   ),
                 if (video != null)
                   FittedBox(
-                    fit: BoxFit.cover,
+                    fit: BoxFit.contain,
                     child: SizedBox.fromSize(
                       size: video.value.size,
                       child: VideoPlayer(video),
@@ -567,22 +599,27 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                   ),
                 Positioned(
                   left: 8,
+                  right: 8,
                   bottom: 8,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black87,
+                        borderRadius: BorderRadius.circular(20),
                       ),
-                      child: Text(
-                        '$_kind · ${formatAttachmentSize(_item.size)}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: Colors.white,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          '$_kind · ${formatAttachmentSize(_item.size)}',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.white,
+                          ),
                         ),
                       ),
                     ),
@@ -618,9 +655,18 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       child: _media
           ? Align(
               alignment: AlignmentDirectional.centerStart,
+              widthFactor: 1,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 360),
-                child: _cover(),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final ratio = (_coverAspect ?? 1.6).clamp(0.35, 4.0);
+                    return SizedBox(
+                      width: math.min(constraints.maxWidth, 300 * ratio),
+                      child: _cover(ratio),
+                    );
+                  },
+                ),
               ),
             )
           : DecoratedBox(

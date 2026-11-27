@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -8,6 +9,7 @@ const maxAttachmentSize = 100000000;
 const maxAttachmentPreview = 8000000;
 const maxVoiceSize = 4000000;
 const maxVoiceDurationMs = 120000;
+const voiceWaveformBars = 32;
 const maxVideoPosterSize = 1800;
 const videoChunkSize = 512 * 1024;
 const attachmentTagSize = 16;
@@ -31,6 +33,51 @@ bool validVoiceDuration(Object? duration, int size) =>
     size > 44 &&
     size <= maxVoiceSize;
 
+List<int>? voiceWaveform(Uint8List bytes) {
+  if (bytes.length <= 44 || bytes.length > maxVoiceSize) return null;
+  final data = ByteData.sublistView(bytes);
+  if (data.getUint32(0) != 0x52494646 || data.getUint32(8) != 0x57415645) {
+    return null;
+  }
+  var pcm16 = false;
+  for (var start = 12; start + 8 <= bytes.length;) {
+    final chunk = data.getUint32(start);
+    final length = data.getUint32(start + 4, Endian.little);
+    final offset = start + 8;
+    final end = offset + length;
+    if (end > bytes.length) return null;
+    if (chunk == 0x666d7420 && length >= 16) {
+      pcm16 =
+          data.getUint16(offset, Endian.little) == 1 &&
+          data.getUint16(offset + 14, Endian.little) == 16;
+    } else if (chunk == 0x64617461 && pcm16 && length >= 2) {
+      final count = length ~/ 2;
+      final peaks = List.filled(voiceWaveformBars, 0);
+      var scale = 1024;
+      for (var sample = 0; sample < count; sample++) {
+        final bar = sample * voiceWaveformBars ~/ count;
+        final amplitude = data
+            .getInt16(offset + sample * 2, Endian.little)
+            .abs();
+        peaks[bar] = math.max(peaks[bar], amplitude);
+        scale = math.max(scale, amplitude);
+      }
+      return peaks.map((peak) => (peak * 31 / scale).round()).toList();
+    }
+    start = end + length % 2;
+  }
+  return null;
+}
+
+List<int>? _parseWaveform(Object? value) {
+  if (value is! List ||
+      value.length != voiceWaveformBars ||
+      !value.every((bar) => bar is int && bar >= 0 && bar <= 31)) {
+    return null;
+  }
+  return List<int>.unmodifiable(value);
+}
+
 String? attachmentMediaType(String name) =>
     _mediaTypes[name.split('.').last.toLowerCase()];
 
@@ -52,6 +99,7 @@ class FixtureAttachment {
     this.chunkedVideo = false,
     this.poster,
     this.voiceDurationMs,
+    this.waveform,
     this.cacheKey,
   });
 
@@ -64,6 +112,7 @@ class FixtureAttachment {
   final bool chunkedVideo;
   final Uint8List? poster;
   final int? voiceDurationMs;
+  final List<int>? waveform;
   final String? cacheKey;
 
   bool get isVideo => type?.startsWith('video/') ?? false;
@@ -122,6 +171,7 @@ class FixtureAttachment {
         iv,
         chunkedVideo: chunked,
         voiceDurationMs: voice ? duration as int : null,
+        waveform: voice ? _parseWaveform(value['voice_waveform']) : null,
         cacheKey: cloudMessage == null ? null : '$cloudMessage|$entryId',
         poster: type?.startsWith('video/') == true
             ? _videoPoster(value['poster'])
@@ -208,6 +258,7 @@ sealFixtureAttachment(
   final type = voiceDurationMs != null
       ? 'audio/wav'
       : attachmentMediaType(name);
+  final waveform = voiceDurationMs == null ? null : voiceWaveform(plain);
   final chunked = plain.isNotEmpty && type?.startsWith('video/') == true;
   final nonce = _cipher.newNonce();
   final sealed = BytesBuilder(copy: false);
@@ -239,6 +290,7 @@ sealFixtureAttachment(
       'nonce': base64Encode(nonce),
       if (chunked) 'video_chunks': 1,
       if (voiceDurationMs != null) 'voice_duration_ms': voiceDurationMs,
+      if (waveform != null) 'voice_waveform': waveform,
       if (type?.startsWith('video/') == true &&
           poster != null &&
           poster.length <= maxVideoPosterSize)

@@ -1,7 +1,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFile, stat, writeFile } = require('node:fs/promises');
 const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
-  videoChunkSize, tagSize, ciphertextSize, unpackChunk } = require('./attachments.cjs');
+  videoChunkSize, tagSize, ciphertextSize, unpackChunk, voiceWaveform } = require('./attachments.cjs');
 
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const ids = /^[A-Za-z0-9_-]{1,128}$/;
@@ -698,6 +698,7 @@ class DesktopApi {
         inline: canLoadInline(attachment.type, attachment.size),
         streaming: attachment.video_chunks === 1,
         ...(attachment.voice_duration_ms ? { voiceDuration: attachment.voice_duration_ms } : {}),
+        ...(attachment.voice_waveform ? { waveform: attachment.voice_waveform } : {}),
         ...(attachment.poster ? { poster: attachment.poster } : {}),
       } };
     }
@@ -906,7 +907,8 @@ class DesktopApi {
 
   async previewAttachment(id, onProgress, inline, signal) {
     const { entry, bytes } = await this.#attachmentBytes(id, true, onProgress, inline, signal);
-    return { name: entry.name, type: entry.type, bytes };
+    const waveform = entry.voice_duration_ms && (entry.voice_waveform ?? voiceWaveform(bytes));
+    return { name: entry.name, type: entry.type, bytes, ...(waveform ? { waveform } : {}) };
   }
 
   async saveAttachment(id, filename, onProgress) {

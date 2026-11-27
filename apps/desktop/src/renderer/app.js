@@ -180,6 +180,7 @@ function setAuth(view) {
 }
 
 function showAccount(result) {
+  if (state.account !== result) peerAvatars.clear();
   state.account = result;
   if (result.device_status !== 'ACTIVE') {
     setAuth('verify');
@@ -319,7 +320,7 @@ async function refreshSection() {
     element('settings-name').textContent = name || '个人资料';
     element('settings-handle').hidden = !profile?.username;
     element('settings-handle').textContent = profile?.username ? '@' + profile.username : '';
-    setAvatar(element('settings-avatar'), name || '', false);
+    setAvatar(element('settings-avatar'), name || '', false, null, profile?.avatar_png);
     return;
   }
   list.hidden = false;
@@ -397,10 +398,52 @@ function conversationLabel(item) {
     : item.group_name || '群聊';
 }
 
-function setAvatar(avatar, label, group) {
+const peerAvatars = new Map();
+const avatarRequests = new WeakMap();
+
+function invalidatePeerAvatar(userId) {
+  peerAvatars.delete(userId);
+  for (const avatar of document.querySelectorAll('.avatar[data-user-id]')) {
+    if (avatar.dataset.userId !== userId) continue;
+    setAvatar(avatar, avatar.textContent, false, userId);
+  }
+}
+
+function peerAvatar(userId) {
+  const cached = peerAvatars.get(userId);
+  if (cached?.until > Date.now()) return cached.photo;
+  const photo = call('profile', userId).then(profile => profile.avatar_png, () => null);
+  peerAvatars.delete(userId);
+  peerAvatars.set(userId, { photo, until: Date.now() + 60000 });
+  if (peerAvatars.size > 128) peerAvatars.delete(peerAvatars.keys().next().value);
+  return photo;
+}
+
+function setAvatar(avatar, label, group, userId, photo) {
   avatar.textContent = group ? '群' : Array.from(label.trim())[0]?.toUpperCase() || '·';
   avatar.dataset.group = group;
   avatar.setAttribute('aria-hidden', 'true');
+  avatarRequests.delete(avatar);
+  delete avatar.dataset.userId;
+  const show = png => {
+    if (!png) return;
+    const image = node('img');
+    image.alt = '';
+    image.addEventListener('error', () => image.remove(), { once: true });
+    avatar.append(image);
+    image.src = 'data:image/png;base64,' + png;
+  };
+  if (!userId) {
+    show(photo);
+    return;
+  }
+  avatar.dataset.userId = userId;
+  const account = state.account;
+  const request = peerAvatar(userId);
+  avatarRequests.set(avatar, request);
+  void request.then(png => {
+    if (state.account === account && avatarRequests.get(avatar) === request) show(png);
+  });
 }
 
 function renderConversations({ resetScroll = false } = {}) {
@@ -476,7 +519,7 @@ function paintDirectoryItem(section, item, list) {
     const details = [mode, item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
     identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
     const avatar = node('span', 'avatar');
-    setAvatar(avatar, label, item.type === 'GROUP');
+    setAvatar(avatar, label, item.type === 'GROUP', item.peer_user_id);
     control.append(avatar, identity);
     if (item.unread_count > 0) {
       const count = node('span', 'count', item.unread_count > 99 ? '99+' : String(item.unread_count));
@@ -505,14 +548,19 @@ function paintDirectoryItem(section, item, list) {
     controls.push(makeButton('拉黑', async () => {
       if (!await confirmAction('拉黑该用户？', { label: '拉黑', destructive: true })) return;
       await call('blockContact', item.user_id);
+      invalidatePeerAvatar(item.user_id);
       await refreshSection();
     }));
     controls.push(makeButton('资料', () => openProfile(item.user_id)));
     controls.push(makeButton('举报', async () => openReport('USER', item.user_id, item.display_name || item.username)));
-    row(list, item.display_name || item.username, item.display_name ? '@' + item.username : '', controls);
+    const name = item.display_name || item.username;
+    const avatar = node('span', 'avatar');
+    setAvatar(avatar, name, false, item.user_id);
+    row(list, name, item.display_name ? '@' + item.username : '', controls).prepend(avatar);
   } else if (section === 'blocks') {
     row(list, contactLabel(item.user_id), '', [makeButton('解除拉黑', async () => {
       await call('unblockContact', item.user_id);
+      invalidatePeerAvatar(item.user_id);
       await refreshSection();
     })]);
   } else if (section === 'inbox' || section === 'outgoing') {
@@ -764,7 +812,7 @@ async function openThread(conversation, label) {
   element('thread-meta').textContent = conversation.type !== 'DIRECT' ? (conversation.type === 'CHANNEL' ? '频道' : '云群聊') :
     conversation.encryption_mode === 'CLOUD' ? '云聊天 · 历史按账号同步' : '秘密聊天（联调）';
   const avatar = element('thread-avatar');
-  setAvatar(avatar, label, conversation.type === 'GROUP');
+  setAvatar(avatar, label, conversation.type === 'GROUP', conversation.peer_user_id);
   avatar.hidden = false;
   element('thread-title').focus({ preventScroll: true });
   resetTimeline('加载消息…');
@@ -1026,8 +1074,12 @@ async function openMedia(attachment) {
   updateInlinePlayback();
   updateViewerNavigation();
   try {
+    let blob;
     const url = attachment.streaming ? await call('openVideo', attachment.id) : await call('previewAttachment', attachment.id)
-      .then(preview => URL.createObjectURL(new Blob([preview.bytes], { type: preview.type })));
+      .then(preview => {
+        blob = new Blob([preview.bytes], { type: preview.type });
+        return URL.createObjectURL(blob);
+      });
     if (version !== viewerVersion || !dialog.open) {
       releaseVideoUrl(url);
       return;
@@ -1047,7 +1099,10 @@ async function openMedia(attachment) {
     } else {
       player.alt = attachment.name;
       player.addEventListener('load', () => {
-        if (version === viewerVersion) element('zoom-viewer-image').hidden = false;
+        if (version !== viewerVersion) return;
+        element('zoom-viewer-image').hidden = false;
+        const cover = timeline.querySelector(`.media-cover[data-thumbnail="${CSS.escape(attachment.id)}"]`);
+        if (!attachment.inline && cover && !cover.dataset.thumbnailUrl && blob) showImageThumbnail(cover, blob);
       }, { once: true });
     }
     surface.replaceChildren(player);
@@ -1139,8 +1194,19 @@ function showVideoPoster(cover, poster) {
   const image = node('img', 'media-thumbnail video-poster');
   image.alt = '';
   image.setAttribute('aria-hidden', 'true');
+  image.addEventListener('load', () => {
+    if (!cover.dataset.videoDimensions) sizeMediaCover(cover, image.naturalWidth, image.naturalHeight);
+  }, { once: true });
   image.src = posterUrl(poster);
   cover.prepend(image);
+}
+
+function sizeMediaCover(cover, width, height) {
+  if (!(width > 0 && height > 0)) return;
+  // Give the controls room on unusually narrow media and contain its pixels.
+  const ratio = Math.max(0.35, Math.min(4, width / height));
+  cover.style.aspectRatio = String(ratio);
+  cover.parentElement.style.setProperty('--media-width', Math.min(380, 320 * ratio) + 'px');
 }
 
 // Include a small positive threshold so a cover touching the edge is checked again when it becomes visible.
@@ -1181,21 +1247,28 @@ async function loadThumbnail(cover) {
   try {
     const preview = await call('thumbnailAttachment', cover.dataset.thumbnail);
     if (!cover.isConnected) return;
-    const thumbnail = node('img', 'media-thumbnail');
-    thumbnail.alt = '';
-    thumbnail.setAttribute('aria-hidden', 'true');
-    const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.type }));
-    cover.dataset.thumbnailUrl = url;
-    thumbnail.addEventListener('error', () => {
-      thumbnail.remove();
-      URL.revokeObjectURL(url);
-      delete cover.dataset.thumbnailUrl;
-    }, { once: true });
-    thumbnail.src = url;
-    cover.prepend(thumbnail);
+    showImageThumbnail(cover, new Blob([preview.bytes], { type: preview.type }));
   } catch {
     // Keep the tap-to-open cover when a thumbnail cannot be loaded.
   }
+}
+
+function showImageThumbnail(cover, blob) {
+  const thumbnail = node('img', 'media-thumbnail');
+  thumbnail.alt = '';
+  thumbnail.setAttribute('aria-hidden', 'true');
+  const url = URL.createObjectURL(blob);
+  cover.dataset.thumbnailUrl = url;
+  thumbnail.addEventListener('load', () => {
+    sizeMediaCover(cover, thumbnail.naturalWidth, thumbnail.naturalHeight);
+  }, { once: true });
+  thumbnail.addEventListener('error', () => {
+    thumbnail.remove();
+    URL.revokeObjectURL(url);
+    delete cover.dataset.thumbnailUrl;
+  }, { once: true });
+  thumbnail.src = url;
+  cover.prepend(thumbnail);
 }
 
 function releaseInlineVideo(cover) {
@@ -1280,6 +1353,11 @@ async function loadInlineVideo(player) {
     const existingPoster = cover.querySelector('.video-poster');
     if (existingPoster) video.poster = existingPoster.src;
     observeVideoBuffer(video, buffer);
+    video.addEventListener('resize', () => {
+      if (inlineVideos.get(cover) !== player || !video.videoWidth || !video.videoHeight) return;
+      cover.dataset.videoDimensions = 'true';
+      sizeMediaCover(cover, video.videoWidth, video.videoHeight);
+    });
     video.addEventListener('playing', () => {
       if (inlineVideos.get(cover) === player) cover.classList.add('is-playing', 'has-video-frame');
     });
@@ -1438,6 +1516,7 @@ function addAttachment(item, attachment) {
     const title = (video ? '播放视频' : '查看图片') + '：' + attachment.name;
     cover.setAttribute('aria-label', title);
     cover.title = title;
+    cover.dataset.thumbnail = attachment.id;
     cover.append(node('span', 'media-play', video ? '▶' : '▧'),
       node('span', 'media-overlay-info', (video ? '视频' : '图片') + ' · ' + formatBytes(attachment.size)));
     if (video) {
@@ -1450,7 +1529,6 @@ function addAttachment(item, attachment) {
     card.prepend(cover);
     if (attachment.inline) {
       cover.dataset.video = String(Boolean(video));
-      cover.dataset.thumbnail = attachment.id;
       thumbnailObserver.observe(cover);
     }
   }
@@ -1569,6 +1647,12 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       const own = entry.is_own ?? (entry.sender_device_id === state.account?.device_id ||
         (state.selected.peer_user_id && entry.sender_user_id !== state.selected.peer_user_id));
       item.dataset.mine = state.selected.type !== 'CHANNEL' && own;
+      if (state.selected.type === 'GROUP' && !own && entry.sender_user_id) {
+        const avatar = node('span', 'avatar message-avatar');
+        setAvatar(avatar, entry.sender_username || '', false, entry.sender_user_id);
+        item.append(avatar);
+        item.classList.add('has-message-avatar');
+      }
       const meta = node('p', 'meta');
       const date = new Date(entry.committed_at);
       const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
@@ -1576,7 +1660,9 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       if (entry.reply_message_id) {
         item.append(makeButton('查看原消息', () => showMessage(entry.reply_message_id), 'thread-feedback'));
       }
-      if (attachment) addAttachment(item, attachment);
+      const voice = attachment?.voiceDuration && existing.get(entry.message_id)?.querySelector('.voice-message');
+      if (voice && voice.dataset.attachmentId === attachment.id) item.append(voice);
+      else if (attachment) addAttachment(item, attachment);
       else item.append(node('p', 'message-bubble', content));
       const footer = node('div', 'message-footer');
       const menu = node('details', 'message-menu');
@@ -1762,6 +1848,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       }
     } else if (item.event === 'contact.updated' || item.event === 'friend_request.updated' ||
         item.event === 'block.updated' || item.event === 'device.updated') {
+      if (item.event === 'block.updated' && data.user_id) invalidatePeerAvatar(data.user_id);
       directoryChanged = true;
     }
   }
@@ -1957,6 +2044,7 @@ async function logoutAccount() {
     await call('logout');
   } finally {
     state.account = state.selected = null;
+    peerAvatars.clear();
     realtimeReady = false;
     state.view++;
     state.historyView++;
@@ -2449,13 +2537,7 @@ function showProfile(view, profile) {
 
 function showProfilePhoto(photo, name = element('profile-name').textContent) {
   const avatar = element('profile-avatar');
-  setAvatar(avatar, name, false);
-  if (photo) {
-    const image = node('img');
-    image.alt = '';
-    image.src = 'data:image/png;base64,' + photo;
-    avatar.replaceChildren(image);
-  }
+  setAvatar(avatar, name, false, null, photo);
   element('remove-profile-photo').hidden = !photo;
 }
 
@@ -2577,37 +2659,87 @@ function clearVoiceComposer() {
 
 function releaseVoiceMessage() {
   if (!activeVoice) return;
-  const { player, button, url } = activeVoice;
+  const { player, url, reset } = activeVoice;
   activeVoice = undefined;
   player.pause();
-  player.remove();
-  button.hidden = false;
+  player.removeAttribute('src');
+  player.load();
   if (url) URL.revokeObjectURL(url);
+  reset();
 }
 
 function addVoiceMessage(item, attachment) {
   const row = node('div', 'voice-message');
-  const button = makeButton('播放语音', async () => {
+  row.dataset.attachmentId = attachment.id;
+  const track = node('div', 'voice-track');
+  const waveform = node('div', 'voice-waveform');
+  waveform.setAttribute('aria-hidden', 'true');
+  const bars = Array.from({ length: 32 }, () => node('span'));
+  waveform.append(...bars);
+  const timer = node('span', 'meta');
+  const seek = node('input', 'voice-seek');
+  seek.type = 'range';
+  seek.max = '1000';
+  seek.setAttribute('aria-label', '语音播放进度');
+  function shape(samples) {
+    bars.forEach((bar, index) => { bar.style.height = (3 + (samples?.[index] ?? 0) * 0.7) + 'px'; });
+  }
+  function update(position = 0, duration = attachment.voiceDuration / 1000) {
+    const remaining = Math.max(0, Math.ceil(duration - position));
+    const progress = Math.min(1, position / duration);
+    timer.textContent = voiceTime(remaining * 1000);
+    seek.value = String(Math.round(progress * 1000));
+    seek.setAttribute('aria-valuetext', '剩余 ' + timer.textContent);
+    bars.forEach((bar, index) => { bar.dataset.played = progress >= (index + 0.5) / bars.length; });
+  }
+  function setPlaying(playing) {
+    const label = playing ? '暂停语音' : '播放语音';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.dataset.playing = playing;
+  }
+  function reset() {
+    setPlaying(false);
+    seek.disabled = true;
+    update();
+  }
+  const button = makeButton('', async () => {
     if (voiceDraft && !voiceDraft.bytes) return;
     voicePreview.pause();
+    if (activeVoice?.button === button) {
+      const player = activeVoice.player;
+      if (player.paused) await player.play();
+      else player.pause();
+      return;
+    }
     releaseVoiceMessage();
     const player = node('audio');
-    player.controls = true;
-    player.setAttribute('aria-label', '语音消息');
-    const playback = { player, button };
+    const playback = { player, button, reset };
     activeVoice = playback;
+    const sync = () => {
+      if (activeVoice !== playback) return;
+      const duration = player.duration > 0 && Number.isFinite(player.duration)
+        ? player.duration : attachment.voiceDuration / 1000;
+      seek.disabled = player.readyState < HTMLMediaElement.HAVE_METADATA;
+      update(player.currentTime, duration);
+      setPlaying(!player.paused && !player.ended);
+    };
+    for (const event of ['loadedmetadata', 'timeupdate', 'play', 'pause']) player.addEventListener(event, sync);
+    player.addEventListener('ended', () => {
+      if (activeVoice === playback) releaseVoiceMessage();
+    });
+    player.addEventListener('error', () => {
+      if (activeVoice !== playback) return;
+      releaseVoiceMessage();
+      feedback('thread-feedback', '无法播放语音，请重试。', true);
+    });
     try {
+      timer.textContent = '加载中…';
       const file = await call('previewAttachment', attachment.id);
       if (activeVoice !== playback || !row.isConnected) return;
+      if (file.waveform) shape(file.waveform);
       playback.url = URL.createObjectURL(new Blob([file.bytes], { type: 'audio/wav' }));
       player.src = playback.url;
-      player.addEventListener('error', () => {
-        if (activeVoice !== playback) return;
-        releaseVoiceMessage();
-        feedback('thread-feedback', '无法播放语音，请重试。', true);
-      });
-      row.prepend(player);
-      button.hidden = true;
       await player.play();
     } catch (error) {
       if (activeVoice !== playback) return;
@@ -2615,7 +2747,20 @@ function addVoiceMessage(item, attachment) {
       throw error;
     }
   }, 'thread-feedback');
-  row.append(button, node('span', 'meta', voiceTime(attachment.voiceDuration)));
+  seek.addEventListener('input', () => {
+    if (activeVoice?.button !== button) return;
+    const player = activeVoice.player;
+    const duration = player.duration > 0 && Number.isFinite(player.duration)
+      ? player.duration : attachment.voiceDuration / 1000;
+    player.currentTime = Number(seek.value) * duration / 1000;
+    update(player.currentTime, duration);
+  });
+  button.className = 'voice-toggle';
+  button.append(node('span'));
+  shape(attachment.waveform);
+  reset();
+  track.append(waveform, seek, timer);
+  row.append(button, track);
   item.append(row);
 }
 

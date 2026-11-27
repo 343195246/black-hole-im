@@ -5,6 +5,7 @@ const marker = 'BLACKHOLE-ATTACHMENT-1:';
 const maxAttachmentSize = 100_000_000;
 const maxVoiceDuration = 120000;
 const maxVoiceSize = 4_000_000;
+const waveformBars = 32;
 const previewLimit = 8_000_000;
 const thumbnailLimit = 512_000;
 const posterLimit = 1800;
@@ -47,6 +48,7 @@ function pack(bytes, filename, firstFrame, voiceDuration) {
   const name = safeName(filename);
   const type = voiceDuration ? 'audio/wav' : mediaType(name);
   const poster = videoPoster(firstFrame, type);
+  const waveform = voiceDuration ? voiceWaveform(bytes) : undefined;
   const chunked = bytes.length > 0 && type?.startsWith('video/');
   const chunks = [];
   if (chunked) {
@@ -65,6 +67,7 @@ function pack(bytes, filename, firstFrame, voiceDuration) {
       ...(chunked ? { video_chunks: 1 } : {}),
       ...(poster ? { poster } : {}),
       ...(voiceDuration ? { voice_duration_ms: voiceDuration } : {}),
+      ...(waveform ? { voice_waveform: waveform } : {}),
     },
   };
 }
@@ -72,6 +75,32 @@ function pack(bytes, filename, firstFrame, voiceDuration) {
 function validVoiceDuration(duration, size) {
   return Number.isInteger(duration) && duration >= 300 && duration <= maxVoiceDuration &&
     Number.isInteger(size) && size > 44 && size <= maxVoiceSize;
+}
+
+function voiceWaveform(bytes) {
+  if (bytes.length <= 44 || bytes.length > maxVoiceSize ||
+      bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') return;
+  let pcm16 = false;
+  for (let start = 12; start + 8 <= bytes.length;) {
+    const chunk = bytes.toString('ascii', start, start + 4);
+    const length = bytes.readUInt32LE(start + 4);
+    const data = start + 8;
+    const end = data + length;
+    if (end > bytes.length) return;
+    if (chunk === 'fmt ' && length >= 16) {
+      pcm16 = bytes.readUInt16LE(data) === 1 && bytes.readUInt16LE(data + 14) === 16;
+    } else if (chunk === 'data' && pcm16 && length >= 2) {
+      const count = Math.floor(length / 2);
+      const peaks = Array(waveformBars).fill(0);
+      for (let sample = 0; sample < count; sample++) {
+        const bar = Math.floor(sample * waveformBars / count);
+        peaks[bar] = Math.max(peaks[bar], Math.abs(bytes.readInt16LE(data + sample * 2)));
+      }
+      const scale = Math.max(1024, ...peaks);
+      return peaks.map(peak => Math.round(peak * 31 / scale));
+    }
+    start = end + (length % 2);
+  }
 }
 
 function chunkNonce(base, index) {
@@ -129,11 +158,15 @@ function parseAttachment(text, ids) {
     if (!voice) delete entry.voice_duration_ms;
     const type = voice ? 'audio/wav' : mediaType(name);
     if (entry.video_chunks !== undefined && (entry.video_chunks !== 1 || !type?.startsWith('video/') || !entry.size)) return null;
-    return { ...entry, name, type, poster: videoPoster(entry.poster, type) };
+    const waveform = entry.voice_waveform;
+    const validWaveform = voice && Array.isArray(waveform) && waveform.length === waveformBars &&
+      waveform.every(bar => Number.isInteger(bar) && bar >= 0 && bar <= 31);
+    return { ...entry, name, type, poster: videoPoster(entry.poster, type),
+      voice_waveform: validWaveform ? waveform : undefined };
   } catch {
     return null;
   }
 }
 
 module.exports = { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
-  videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange, validVoiceDuration };
+  videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange, validVoiceDuration, voiceWaveform };

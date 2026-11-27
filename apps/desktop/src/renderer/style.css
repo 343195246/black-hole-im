@@ -174,6 +174,8 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-color: 
 .conversation-row .row-primary p { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .avatar { flex: none; width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; background: var(--accent-soft); color: var(--accent-ink); font-size: 15px; font-weight: 600; }
 .avatar[data-group="true"] { background: #f1e8ed; color: #692e4b; }
+.avatar { position: relative; overflow: hidden; }
+.avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .row p { overflow-wrap: anywhere; }
 .row-primary { min-width: 0; }
 .row-title { font-weight: 600; }
@@ -200,6 +202,8 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-color: 
 .timeline-spacer { pointer-events: none; }
 .message-row { display: flex; flex-direction: column; align-items: flex-start; padding-bottom: 12px; }
 .message-row[data-mine="true"] { align-items: flex-end; }
+.message-row.has-message-avatar { position: relative; padding-inline-start: 36px; }
+.message-avatar { position: absolute; inset-inline-start: 0; bottom: 16px; width: 28px; height: 28px; font-size: 12px; }
 .message-bubble {
   max-width: min(80%, 620px); padding: 9px 13px; border: 1px solid var(--rule); border-radius: 4px 14px 14px 14px; color: var(--ink);
   background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere;
@@ -219,10 +223,25 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-color: 
 .mic-button span { position: relative; width: 7px; height: 12px; border: 1.5px solid currentColor; border-radius: 6px; transform: translateY(-2px); }
 .mic-button span::before { content: ""; position: absolute; inset: 3px -5px -4px; border: 1.5px solid currentColor; border-top: 0; border-radius: 0 0 8px 8px; }
 .mic-button span::after { content: ""; position: absolute; left: 50%; top: 13px; width: 1.5px; height: 3px; background: currentColor; }
-.voice-composer, .voice-message { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.voice-composer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .voice-composer .primary { margin-left: auto; }
-.voice-composer audio, .voice-message audio { width: 226px; max-width: 100%; height: 34px; }
+.voice-composer audio { width: 226px; max-width: 100%; height: 34px; }
 .recording-time { color: var(--accent-ink); font-variant-numeric: tabular-nums; }
+.voice-message {
+  display: flex; align-items: center; gap: 10px; width: min(100%, 248px); padding: 8px 12px;
+  color: var(--accent-ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 4px 14px 14px 14px;
+}
+.message-row[data-mine="true"] .voice-message { background: var(--accent-soft); border-radius: 14px 4px 14px 14px; }
+.voice-message .voice-toggle { border: 0; border-radius: 50%; padding: 0; width: 38px; height: 38px; flex: none; color: white; background: var(--accent); }
+.voice-toggle span { display: block; width: 0; height: 0; margin-inline: auto; transform: translateX(1px); border: 7px solid transparent; border-right: 0; border-left: 10px solid currentColor; }
+.voice-toggle[data-playing="true"] span { width: 10px; height: 13px; transform: none; border: solid currentColor; border-width: 0 3px; }
+.voice-track { position: relative; min-width: 0; flex: 1; }
+.voice-waveform { height: 25px; display: grid; grid-template-columns: repeat(32, minmax(0, 1fr)); align-items: center; gap: 2px; }
+.voice-waveform span { border-radius: 3px; background: currentColor; opacity: .32; }
+.voice-waveform span[data-played="true"] { opacity: 1; }
+.voice-seek { position: absolute; inset: 0 0 auto; width: 100%; height: 25px; margin: 0; opacity: 0; cursor: pointer; }
+.voice-seek:disabled { pointer-events: none; }
+.voice-track:focus-within .voice-waveform { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .voice-message .meta { font-variant-numeric: tabular-nums; }
 .account-dialog.profile-dialog { width: min(92vw, 440px); }
 .profile-dialog .group-body { display: grid; gap: 16px; padding: 18px; }
@@ -244,14 +263,14 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-color: 
 .attachment-glyph { font-size: 16px; }
 .attachment-caption { min-width: 0; overflow-wrap: anywhere; }
 .attachment-download-icon { font-size: 16px; padding-right: 5px; }
-.attachment-card[data-kind="media"] { position: relative; width: min(100%, 380px); padding: 0; border-radius: 12px; }
+.attachment-card[data-kind="media"] { position: relative; width: min(100%, var(--media-width, 380px)); padding: 0; border-radius: 12px; }
 .media-cover {
   position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 10;
   overflow: hidden; padding: 0; border: 0; border-radius: 11px; background: #24201b; color: white;
 }
 .media-cover:hover { background: #332b20; }
 .media-cover:disabled { opacity: 1; }
-.media-thumbnail { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.media-thumbnail { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
 .inline-video { opacity: 0; }
 .media-cover.has-video-frame .inline-video { opacity: 1; }
 .media-play, .media-overlay-info, .attachment-card[data-kind="media"] .attachment-actions button {
@@ -266,7 +285,7 @@ button.row[aria-current="true"] { background: var(--accent-soft); border-color: 
 .media-buffer::before { content: ''; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #ffffff50; border-top-color: white; animation: media-spin .8s linear infinite; }
 @keyframes media-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .media-buffer::before { animation: none; } }
-.media-overlay-info { bottom: 8px; left: 8px; padding: 2px 8px; font-size: 12px; }
+.media-overlay-info { bottom: 8px; left: 8px; max-width: calc(100% - 16px); padding: 2px 8px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .attachment-card[data-kind="media"] .attachment-actions { padding: 0; }
 .attachment-card[data-kind="media"] .attachment-actions button { top: 8px; right: 8px; width: 36px; padding: 0; }
 .attachment-card[data-kind="media"] .attachment-download-icon { padding: 0; }

@@ -44,6 +44,17 @@ void main() {
 
   test('a bound voice note keeps its WAV bytes and duration', () async {
     final wav = Uint8List(16044);
+    ByteData.sublistView(wav)
+      ..setUint32(0, 0x52494646)
+      ..setUint32(4, wav.length - 8, Endian.little)
+      ..setUint32(8, 0x57415645)
+      ..setUint32(12, 0x666d7420)
+      ..setUint32(16, 16, Endian.little)
+      ..setUint16(20, 1, Endian.little)
+      ..setUint16(34, 16, Endian.little)
+      ..setUint32(36, 0x64617461)
+      ..setUint32(40, wav.length - 44, Endian.little)
+      ..setInt16(8044, -12000, Endian.little);
     final sealed = await sealFixtureAttachment(
       wav,
       '语音.wav',
@@ -58,6 +69,18 @@ void main() {
     expect(voice.type, 'audio/wav');
     expect(voice.voiceDurationMs, 500);
     expect(await voice.open(sealed.bytes), wav);
+    expect(voice.waveform, List<int>.filled(32, 0)..[16] = 31);
+    expect(
+      parse({
+        ...metadata,
+        'voice_waveform': [999],
+      })!.waveform,
+      isNull,
+    );
+    expect(
+      parse({...metadata}..remove('voice_waveform'))!.voiceDurationMs,
+      500,
+    );
     expect(
       parse({...metadata, 'voice_duration_ms': 120001})!.voiceDurationMs,
       isNull,

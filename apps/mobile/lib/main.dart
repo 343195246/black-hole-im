@@ -877,12 +877,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       widget.onLogout();
       return;
     }
+    if (update.data['user_id'] case final String user
+        when update.event == 'block.updated') {
+      invalidatePeerAvatar(session, user);
+    }
     final relevant =
         update.event == 'snapshot' ||
         switch (_tab) {
           0 =>
             update.event.startsWith('message.') ||
-                update.event == 'conversation.updated',
+                update.event == 'conversation.updated' ||
+                update.event == 'block.updated',
           1 => const {
             'friend_request.updated',
             'contact.updated',
@@ -1206,12 +1211,14 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   Future<void> _contactAction(String user, String operation) async {
     final confirmed = await _confirmOperation(context, operation);
     if (!confirmed || !mounted) return;
-    await _action(
-      () => operation == '移除好友'
-          ? api.removeContact(session, user)
-          : api.setBlocked(session, user, true),
-      '已${operation}',
-    );
+    await _action(() async {
+      if (operation == '移除好友') {
+        await api.removeContact(session, user);
+      } else {
+        await api.setBlocked(session, user, true);
+        invalidatePeerAvatar(session, user);
+      }
+    }, '已${operation}');
   }
 
   Future<void> _loadMoreRows(JsonObject current) async {
@@ -1403,6 +1410,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         title,
                         group: isGroup,
                         channel: row['type'] == 'CHANNEL',
+                        photo: _peerPhoto(api, session, row['peer_user_id']),
                       ),
                       title: Text(
                         title,
@@ -1484,7 +1492,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     );
                   case 1:
                     return ListTile(
-                      leading: _ChatAvatar(_profileLabel(row)),
+                      leading: _ChatAvatar(
+                        _profileLabel(row),
+                        photo: _peerPhoto(api, session, row['user_id']),
+                      ),
                       title: Text(_profileLabel(row)),
                       trailing: IconButton(
                         tooltip: '联系人操作',
@@ -1612,10 +1623,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             final username = profile?['username'];
             return ListTile(
               minTileHeight: 72,
-              leading: const Icon(
-                Icons.person_outline,
-                color: _accentInk,
-                size: 28,
+              leading: _ChatAvatar(
+                profile == null ? '' : _profileLabel(profile),
+                bytes: decodeProfileAvatar(profile?['avatar_png']),
+                radius: 24,
               ),
               title: Text(
                 profile == null ? '个人资料' : _profileLabel(profile),
@@ -1758,11 +1769,9 @@ class _BlockedUsersState extends State<_BlockedUsers> {
   Future<void> _unblock(JsonObject row) async {
     if (!await _confirmOperation(context, '解除拉黑') || !mounted) return;
     try {
-      await widget.api.setBlocked(
-        widget.session,
-        stringField(row, 'user_id'),
-        false,
-      );
+      final user = stringField(row, 'user_id');
+      await widget.api.setBlocked(widget.session, user, false);
+      invalidatePeerAvatar(widget.session, user);
       if (mounted) await _refresh();
     } on ImApiError catch (error) {
       if (mounted)
@@ -1852,27 +1861,51 @@ String _conversationTitle(JsonObject row) =>
         fallback: _usernameLabel(row['title'], fallback: '单聊'),
       );
 
+Future<Uint8List?>? _peerPhoto(ImApi api, Session session, Object? user) =>
+    user is String ? loadPeerAvatar(api, session, user) : null;
+
 class _ChatAvatar extends StatelessWidget {
   const _ChatAvatar(
     this.title, {
     this.group = false,
     this.channel = false,
     this.radius = 20,
+    this.photo,
+    this.bytes,
   });
 
   final String title;
   final bool group;
   final bool channel;
   final double radius;
+  final Future<Uint8List?>? photo;
+  final Uint8List? bytes;
 
   @override
   Widget build(BuildContext context) {
+    final pending = photo;
+    if (pending != null) {
+      return FutureBuilder<Uint8List?>(
+        future: pending,
+        builder: (context, snapshot) => _avatar(
+          snapshot.connectionState == ConnectionState.done
+              ? snapshot.data
+              : null,
+        ),
+      );
+    }
+    return _avatar(bytes);
+  }
+
+  Widget _avatar(Uint8List? image) {
     final label = title.trim();
     return ExcludeSemantics(
       child: CircleAvatar(
         radius: radius,
         backgroundColor: group ? const Color(0xfff1e8ed) : _accentSoft,
         foregroundColor: _accentInk,
+        foregroundImage: image == null ? null : MemoryImage(image),
+        onForegroundImageError: image == null ? null : (_, _) {},
         child: channel
             ? const Icon(Icons.campaign_outlined, size: 18)
             : group
@@ -2809,6 +2842,14 @@ class _ConversationState extends State<_Conversation>
             : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
+          if (widget.group && !_channel && !own && sender is String) ...[
+            _ChatAvatar(
+              caption,
+              radius: 14,
+              photo: _peerPhoto(widget.api, widget.session, sender),
+            ),
+            const SizedBox(width: 6),
+          ],
           Flexible(
             child: DecoratedBox(
               decoration: BoxDecoration(
@@ -2836,6 +2877,7 @@ class _ConversationState extends State<_Conversation>
                       VoiceMessagePlayer(
                         key: ValueKey(attachment!.id),
                         durationMs: duration,
+                        waveform: attachment.waveform,
                         playback: _voicePlayback,
                         load: () => widget.api.downloadFixtureAttachment(
                           widget.session,
@@ -3022,6 +3064,7 @@ class _ConversationState extends State<_Conversation>
                   group: widget.group,
                   channel: _channel,
                   radius: 17,
+                  photo: _peerPhoto(widget.api, widget.session, widget.peer),
                 ),
                 const SizedBox(width: 9),
                 Flexible(

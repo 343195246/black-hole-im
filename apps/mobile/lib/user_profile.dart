@@ -8,6 +8,39 @@ import 'package:material_ui/material_ui.dart';
 
 import 'api/im_api.dart';
 
+final _peerPhotos =
+    Expando<Map<String, ({DateTime until, Future<Uint8List?> photo})>>();
+
+Uint8List? decodeProfileAvatar(Object? value) {
+  if (value is! String || value.isEmpty) return null;
+  try {
+    return base64Decode(value);
+  } on FormatException {
+    return null;
+  }
+}
+
+Future<Uint8List?> loadPeerAvatar(ImApi api, Session session, String user) {
+  final cache = _peerPhotos[session] ??= {};
+  final now = DateTime.now();
+  final previous = cache[user];
+  if (previous != null && previous.until.isAfter(now)) return previous.photo;
+  final photo = api
+      .userProfile(session, user: user)
+      .then(
+        (profile) => decodeProfileAvatar(profile['avatar_png']),
+        onError: (Object _) => null,
+      );
+  cache.remove(user);
+  cache[user] = (until: now.add(const Duration(minutes: 1)), photo: photo);
+  if (cache.length > 128) cache.remove(cache.keys.first);
+  return photo;
+}
+
+void invalidatePeerAvatar(Session session, String user) {
+  _peerPhotos[session]?.remove(user);
+}
+
 class UserProfilePage extends StatefulWidget {
   const UserProfilePage({
     super.key,
@@ -56,8 +89,7 @@ class _UserProfilePageState extends State<UserProfilePage> {
     _name.text = (profile['display_name'] as String?)?.trim() ?? '';
     if (_name.text.isEmpty) _name.text = stringField(profile, 'username');
     _bio.text = profile['bio'] as String? ?? '';
-    final encoded = profile['avatar_png'];
-    _photo = encoded is String ? base64Decode(encoded) : null;
+    _photo = decodeProfileAvatar(profile['avatar_png']);
     _photoChanged = false;
   }
 

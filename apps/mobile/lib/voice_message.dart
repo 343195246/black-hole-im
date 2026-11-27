@@ -43,6 +43,7 @@ class _VoiceComposerState extends State<VoiceComposer>
   Timer? _timer;
   final _clock = Stopwatch();
   VoiceDraft? _draft;
+  List<int>? _draftWaveform;
   bool _locked = false;
   bool _finishing = false;
   bool _cancel = false;
@@ -192,7 +193,10 @@ class _VoiceComposerState extends State<VoiceComposer>
       _starting = null;
       _finishing = false;
       if (mounted && !_disposed)
-        setState(() => _draft = _cancel ? null : draft);
+        setState(() {
+          _draft = _cancel ? null : draft;
+          _draftWaveform = _draft == null ? null : voiceWaveform(_draft!.bytes);
+        });
     }
   }
 
@@ -247,6 +251,7 @@ class _VoiceComposerState extends State<VoiceComposer>
                       Expanded(
                         child: VoiceMessagePlayer(
                           durationMs: draft.durationMs,
+                          waveform: _draftWaveform,
                           playback: widget.playback,
                           load: () async => draft.bytes,
                           preview: true,
@@ -325,12 +330,14 @@ class VoiceMessagePlayer extends StatefulWidget {
     required this.durationMs,
     required this.load,
     required this.playback,
+    this.waveform,
     this.preview = false,
   });
 
   final int durationMs;
   final Future<Uint8List> Function() load;
   final ValueNotifier<Object?> playback;
+  final List<int>? waveform;
   final bool preview;
 
   @override
@@ -342,6 +349,7 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
   Directory? _directory;
   bool _loading = false;
   String? _error;
+  List<int>? _decodedWaveform;
 
   @override
   void initState() {
@@ -393,6 +401,7 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
       if (_player == null) {
         final bytes = await widget.load();
         if (!mounted || widget.playback.value != this) return;
+        if (widget.waveform == null) _decodedWaveform = voiceWaveform(bytes);
         final directory = await Directory.systemTemp.createTemp('bh-play-');
         if (!mounted) {
           await _deleteVoiceDirectory(directory);
@@ -426,42 +435,99 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
   Widget build(BuildContext context) => StreamBuilder<PlayerState>(
     stream: _player?.playerStateStream,
     builder: (context, snapshot) {
-      final playing =
-          snapshot.data?.playing == true &&
-          snapshot.data?.processingState != ProcessingState.completed;
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            tooltip: playing
-                ? '暂停语音'
-                : widget.preview
-                ? '试听录音'
-                : '播放语音',
-            onPressed: _loading ? null : _toggle,
-            icon: Icon(
-              playing ? Icons.pause_circle_outline : Icons.play_circle_outline,
+      final completed =
+          snapshot.data?.processingState == ProcessingState.completed;
+      final playing = snapshot.data?.playing == true && !completed;
+      final player = _player;
+      final colors = Theme.of(context).colorScheme;
+      return ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 230),
+        child: Row(
+          children: [
+            IconButton.filled(
+              tooltip: playing
+                  ? '暂停语音'
+                  : widget.preview
+                  ? '试听录音'
+                  : '播放语音',
+              onPressed: _loading ? null : _toggle,
+              icon: Icon(playing ? Icons.pause : Icons.play_arrow),
             ),
-          ),
-          Flexible(
-            child: StreamBuilder<Duration>(
-              stream: _player?.positionStream,
-              builder: (context, position) => Text(
-                _loading
-                    ? '加载中…'
-                    : _error ??
-                          (playing
-                                  ? '${_time(position.data?.inMilliseconds ?? 0)} / '
-                                  : '') +
-                              _time(widget.durationMs),
-                overflow: TextOverflow.ellipsis,
+            const SizedBox(width: 8),
+            Expanded(
+              child: StreamBuilder<Duration>(
+                stream: player?.positionStream,
+                builder: (context, position) {
+                  final duration =
+                      player?.duration?.inMilliseconds ?? widget.durationMs;
+                  final elapsed = completed
+                      ? 0
+                      : (position.data?.inMilliseconds ?? 0).clamp(0, duration);
+                  final remaining = ((duration - elapsed) / 1000).ceil();
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: double.infinity,
+                        height: 24,
+                        child: CustomPaint(
+                          painter: _VoiceWaveform(
+                            widget.waveform ?? _decodedWaveform,
+                            duration == 0 ? 0 : elapsed / duration,
+                            colors.primary,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        _loading ? '加载中…' : _error ?? _time(remaining * 1000),
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       );
     },
   );
+}
+
+class _VoiceWaveform extends CustomPainter {
+  const _VoiceWaveform(this.samples, this.progress, this.color);
+
+  final List<int>? samples;
+  final double progress;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final step = size.width / voiceWaveformBars;
+    final paint = Paint()
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = (step * 0.55).clamp(1.0, 3.0);
+    for (var index = 0; index < voiceWaveformBars; index++) {
+      final x = (index + 0.5) * step;
+      final half = 1 + (samples?[index] ?? 0) / 31 * (size.height / 2 - 3);
+      paint.color = progress >= (index + 0.5) / voiceWaveformBars
+          ? color
+          : color.withValues(alpha: 0.35);
+      canvas.drawLine(
+        Offset(x, size.height / 2 - half),
+        Offset(x, size.height / 2 + half),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_VoiceWaveform oldDelegate) =>
+      samples != oldDelegate.samples ||
+      progress != oldDelegate.progress ||
+      color != oldDelegate.color;
 }
 
 Future<void> _deleteVoiceDirectory(Directory? directory) async {

@@ -195,6 +195,68 @@ void main() {
     },
   );
 
+  testWidgets('portrait and landscape covers retain their image proportions', (
+    tester,
+  ) async {
+    final images = [
+      'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAHCAIAAACgB3uHAAAAEUlEQVR4nGPYohsMRwxU5QAACBkhsdJO93sAAAAASUVORK5CYII=',
+      'iVBORw0KGgoAAAANSUhEUgAAAAcAAAAECAIAAADNpLIqAAAAEUlEQVR4nGPYohuMiRgoFgUA1X8hsVQ1DHUAAAAASUVORK5CYII=',
+    ];
+    final portrait = _PreviewApi();
+    final landscape = _PreviewApi();
+    addTearDown(portrait.close);
+    addTearDown(landscape.close);
+    Widget image(String id, _PreviewApi api) => AttachmentMessage(
+      attachment: FixtureAttachment(id, '$id.png', 100, 'image/png', [], []),
+      api: api,
+      session: session,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 280,
+            child: ListView(
+              children: [
+                image('portrait', portrait),
+                image('landscape', landscape),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      portrait.complete.complete(base64Decode(images[0]));
+      landscape.complete.complete(base64Decode(images[1]));
+      for (var attempt = 0; attempt < 20; attempt++) {
+        await tester.pump();
+        if (tester
+                    .widget<AspectRatio>(find.byType(AspectRatio).first)
+                    .aspectRatio ==
+                4 / 7 &&
+            tester
+                    .widget<AspectRatio>(find.byType(AspectRatio).last)
+                    .aspectRatio ==
+                7 / 4) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    final covers = find.byType(AspectRatio);
+    final narrow = tester.getSize(covers.first);
+    final wide = tester.getSize(covers.last);
+    expect(narrow.height, closeTo(300, 0.01));
+    expect(narrow.width / narrow.height, closeTo(4 / 7, 0.01));
+    expect(wide.width, 280);
+    expect(wide.width / wide.height, closeTo(7 / 4, 0.01));
+    expect(find.byType(InteractiveViewer), findsNothing);
+    for (final image in tester.widgetList<Image>(find.byType(Image))) {
+      expect(image.fit, BoxFit.contain);
+    }
+  });
+
   testWidgets(
     'documents show a format icon and formatted size without preview',
     (tester) async {

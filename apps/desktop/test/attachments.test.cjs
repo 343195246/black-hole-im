@@ -44,6 +44,27 @@ test('the optional first frame is bounded and only accepted for a video descript
   assert.equal(parse(pack(Buffer.from('old video'), 'old.mp4').metadata).poster, undefined);
 });
 
+test('voice messages carry 32 measured peaks and tolerate legacy descriptors', () => {
+  const wav = Buffer.alloc(44 + 8000 * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+  wav.writeInt16LE(-12000, 44 + 4000 * 2);
+  const { metadata } = pack(wav, 'voice.wav', undefined, 500);
+  const peaks = Array(32).fill(0);
+  peaks[16] = 31;
+  const parse = fields => parseAttachment(marker + JSON.stringify({ ...metadata, id: 'voice', ...fields }), ['voice']);
+  assert.deepEqual(parse({}).voice_waveform, peaks);
+  assert.equal(parse({ voice_waveform: [999] }).voice_waveform, undefined);
+  assert.equal(parse({ voice_waveform: undefined }).voice_duration_ms, 500);
+  assert.equal(parse({ voice_duration_ms: undefined }).voice_waveform, undefined);
+});
+
 test('video chunks authenticate independently and cannot be reordered', () => {
   const plain = Buffer.concat([Buffer.alloc(videoChunkSize, 1), Buffer.alloc(videoChunkSize, 2), Buffer.from('end')]);
   const { bytes, metadata } = pack(plain, 'clip.mp4');
