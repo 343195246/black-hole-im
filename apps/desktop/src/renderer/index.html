@@ -57,6 +57,12 @@
       </form>
       <section id="verify-panel" hidden>
         <p id="verification-label">验证此设备后，即可查看会话。</p>
+        <div id="pending-device-verification" class="pending-device-verification" aria-labelledby="pending-device-verification-title" hidden>
+          <h2 id="pending-device-verification-title">验证 ID</h2>
+          <p class="meta">在已授权设备的「登录设备」中，选择此设备并输入以下 ID。</p>
+          <input id="pending-device-verification-id" type="text" aria-labelledby="pending-device-verification-title" readonly spellcheck="false">
+          <p id="pending-device-verification-expiry" class="meta" hidden></p>
+        </div>
         <div class="form-inline">
           <button class="primary" type="button" id="activate-device">验证设备</button>
           <button type="button" id="check-device">查看状态</button>
@@ -104,26 +110,48 @@
           <button type="button" data-filter="channel" aria-pressed="false">频道</button>
         </div>
       </div>
-      <form id="search-form" class="search-form" hidden>
+      <form id="search-form" class="search-form contact-search" hidden>
         <label class="visually-hidden" for="search">用户名或用户 ID</label>
-        <input id="search" placeholder="用户名或用户 ID" maxlength="128" required>
+        <div class="contact-search-input">
+          <input id="search" type="search" placeholder="用户名或用户 ID" maxlength="128" autocomplete="off" required>
+          <button id="clear-contact-search" type="button" class="quiet" title="清空搜索" hidden>清空搜索</button>
+        </div>
         <button type="submit">搜索</button>
       </form>
       <button type="button" id="friend-requests" class="directory-link" data-section="inbox" hidden>好友申请 <span aria-hidden="true">›</span></button>
       <div id="settings-home" class="settings-home" hidden>
-        <div class="settings-group">
+        <div class="settings-profile">
           <button type="button" id="my-profile" class="directory-link settings-identity" aria-label="个人资料" hidden>
             <span id="settings-avatar" class="avatar" aria-hidden="true">·</span>
             <span class="settings-person"><strong id="settings-name">个人资料</strong><span id="settings-handle" class="meta" hidden></span></span>
-            <span aria-hidden="true">›</span>
+            <span class="settings-chevron" aria-hidden="true">›</span>
           </button>
-          <button type="button" data-section="devices" class="directory-link">登录设备 <span aria-hidden="true">›</span></button>
-          <button type="button" data-section="blocks" class="directory-link">黑名单 <span aria-hidden="true">›</span></button>
-          <button type="button" id="manage-recovery" class="directory-link" hidden>账号恢复 <span aria-hidden="true">›</span></button>
         </div>
-        <div class="settings-group">
-          <button type="button" id="show-call-history" class="directory-link" hidden>通话记录 <span aria-hidden="true">›</span></button>
-          <button type="button" id="settings-cache" class="directory-link" hidden>清理媒体缓存 <span aria-hidden="true">›</span></button>
+        <section class="settings-group" aria-labelledby="settings-appearance-title">
+          <h2 id="settings-appearance-title" class="settings-group-title">外观</h2>
+          <label class="appearance-setting">
+            <span class="settings-label">主题</span>
+            <select id="theme-mode">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </label>
+          <p id="appearance-feedback" class="feedback settings-feedback" role="status"></p>
+        </section>
+        <section class="settings-group" aria-labelledby="settings-security-title">
+          <h2 id="settings-security-title" class="settings-group-title">账号与安全</h2>
+          <button type="button" id="settings-devices" data-section="devices" class="directory-link">登录设备 <span class="settings-chevron" aria-hidden="true">›</span></button>
+          <button type="button" data-section="blocks" class="directory-link">黑名单 <span class="settings-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="manage-recovery" class="directory-link" hidden>账号恢复 <span class="settings-chevron" aria-hidden="true">›</span></button>
+        </section>
+        <section class="settings-group settings-usage" aria-labelledby="settings-usage-title">
+          <h2 id="settings-usage-title" class="settings-group-title">通话与存储</h2>
+          <button type="button" id="show-call-history" class="directory-link" hidden>通话记录 <span class="settings-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="settings-cache" class="directory-link" hidden>清理媒体缓存 <span class="settings-chevron" aria-hidden="true">›</span></button>
+          <p id="settings-storage-feedback" class="feedback settings-feedback" role="status"></p>
+        </section>
+        <div class="settings-group settings-exit">
           <button type="button" id="logout" class="directory-link danger" hidden>退出登录</button>
         </div>
       </div>
@@ -159,12 +187,22 @@
       <button type="button" id="join-group-call" class="quiet call-join" hidden></button>
       <button id="thread-pin" class="quiet" type="button" hidden>查看置顶消息</button>
       <button id="thread-origin" class="quiet" type="button" hidden>查看频道帖子</button>
-      <div id="timeline" class="timeline" role="log" aria-label="消息记录">
-        <p class="empty thread-placeholder">选择会话查看消息</p>
+      <div class="timeline-pane">
+        <div id="timeline" class="timeline" role="log" aria-label="消息记录">
+          <p class="empty thread-placeholder">选择会话查看消息</p>
+        </div>
+        <button id="jump-latest" class="quiet" type="button" aria-controls="timeline" hidden>回到最新消息</button>
       </div>
       <form id="composer" class="composer" hidden>
         <div id="mention-options" class="mention-options" role="group" aria-label="提及成员" hidden></div>
-        <button type="button" id="reply-target" class="quiet" hidden>取消回复</button>
+        <div id="reply-preview" class="reply-preview" hidden>
+          <div class="reply-copy">
+            <strong id="reply-author"></strong>
+            <p id="reply-excerpt" class="meta"></p>
+          </div>
+          <button type="button" id="reply-target" class="quiet">取消回复</button>
+        </div>
+        <p id="pending-send" class="meta" role="status" hidden>消息待确认，可使用原请求重试。</p>
         <div class="compose-controls" id="compose-controls">
           <label class="visually-hidden" for="message">输入消息</label>
           <textarea id="message" placeholder="输入消息" rows="1" maxlength="4000" aria-describedby="compose-hint" required></textarea>
@@ -186,6 +224,7 @@
           <label for="attachment-upload-meter"></label><progress id="attachment-upload-meter" max="100"></progress>
         </div>
       </form>
+      <p id="composer-blocked" class="meta" hidden></p>
       <p id="thread-feedback" class="feedback" role="status"></p>
     </section>
   </main>
@@ -212,37 +251,66 @@
       <div class="confirm-actions"><button value="cancel" autofocus>取消</button><button value="confirm" id="confirm-action" class="primary">确认</button></div>
     </form>
   </dialog>
+  <dialog id="device-approval-dialog" class="account-dialog compact-dialog" aria-labelledby="device-approval-title">
+    <form id="device-approval-form" class="confirm-body">
+      <h2 id="device-approval-title">批准登录设备</h2>
+      <div class="device-approval-target">
+        <strong id="device-approval-name"></strong>
+        <p id="device-approval-fingerprint" hidden></p>
+      </div>
+      <label for="device-approval-id">待验证设备上的验证 ID</label>
+      <input id="device-approval-id" name="verification_id" maxlength="128" autocomplete="off" spellcheck="false" required autofocus>
+      <p id="device-approval-feedback" class="feedback recovery-feedback" role="status"></p>
+      <div class="confirm-actions">
+        <button type="button" id="device-approval-cancel">取消</button>
+        <button type="submit" class="primary">批准设备</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="profile-dialog" class="account-dialog profile-dialog detail-panel" aria-labelledby="profile-title">
     <header class="viewer-toolbar">
       <h2 id="profile-title">个人资料</h2>
       <button type="button" id="profile-close" autofocus>关闭</button>
     </header>
     <div class="group-body">
+      <p class="meta" id="profile-loading" role="status" hidden>正在加载资料…</p>
       <div class="profile-identity" id="profile-identity" hidden>
         <span class="avatar" id="profile-avatar" aria-hidden="true"></span>
-        <div><h3 id="profile-name"></h3><p class="meta" id="profile-username"></p></div>
+        <div class="profile-identity-info">
+          <h3 id="profile-name" tabindex="-1"></h3>
+          <div class="profile-username-line">
+            <p class="meta" id="profile-username"></p>
+            <button type="button" id="copy-profile-username" class="quiet" hidden>复制用户名</button>
+          </div>
+        </div>
       </div>
-      <p class="profile-bio" id="profile-bio" hidden></p>
-      <button type="button" id="profile-chat" class="primary" hidden>发消息</button>
-      <div id="profile-calls" class="call-actions" hidden>
-        <button type="button" id="profile-audio-call">语音通话</button>
-        <button type="button" id="profile-video-call">视频通话</button>
+      <p class="feedback" id="profile-feedback" role="status"></p>
+      <div class="profile-actions" id="profile-actions" hidden>
+        <button type="button" id="profile-chat" class="primary" hidden>发消息</button>
+        <div id="profile-calls" class="call-actions" hidden>
+          <button type="button" id="profile-audio-call">语音通话</button>
+          <button type="button" id="profile-video-call">视频通话</button>
+        </div>
+        <button type="button" id="edit-profile" class="quiet" hidden>编辑资料</button>
       </div>
-      <button type="button" id="edit-profile" class="quiet" hidden>编辑资料</button>
+      <section class="profile-about" id="profile-about" aria-labelledby="profile-about-title" hidden>
+        <h3 id="profile-about-title">个人简介</h3>
+        <p class="profile-bio" id="profile-bio"></p>
+      </section>
       <form id="profile-form" hidden>
-        <div class="form-inline">
+        <div class="form-inline profile-photo-actions">
           <input type="file" id="profile-photo" accept="image/png,image/jpeg,image/webp" hidden>
           <button type="button" id="choose-profile-photo">更换头像</button>
           <button type="button" id="remove-profile-photo" class="quiet">移除头像</button>
         </div>
-        <label>显示名称<input name="display_name" maxlength="64" required></label>
+        <label>显示名称<input name="display_name" maxlength="64" autocomplete="nickname" required></label>
         <label>个人简介<textarea name="bio" rows="3" maxlength="160" placeholder="填写个人简介"></textarea></label>
-        <div class="form-inline">
+        <p class="feedback" id="profile-edit-feedback" role="status"></p>
+        <div class="form-inline profile-form-actions">
           <button type="button" id="cancel-profile-edit">取消</button>
           <button type="submit" class="primary" id="save-profile">保存资料</button>
         </div>
       </form>
-      <p class="feedback" id="profile-feedback" role="status"></p>
       <button type="button" id="retry-profile" hidden>重试</button>
     </div>
   </dialog>
@@ -251,52 +319,92 @@
       <h2 id="recovery-title">账号恢复</h2>
       <button type="button" id="recovery-close">关闭</button>
     </header>
-    <div class="group-body">
-      <p class="meta">邮件验证码使用服务端配置的联调测试码。</p>
-      <section id="recover-account">
-        <form id="recovery-email" class="report-form">
-          <label>恢复邮箱<input type="email" name="email" maxlength="254" required></label>
-          <button type="button" id="request-recovery-email">获取邮箱验证码</button>
+    <div class="recovery-body">
+      <p class="meta recovery-fixture-note">邮件验证码使用服务端配置的联调测试码。</p>
+      <div id="recover-account">
+        <section class="recovery-section" aria-labelledby="recovery-email-title">
+          <h3 id="recovery-email-title">绑定邮箱</h3>
+          <form id="recovery-email" class="recovery-form">
+            <div class="recovery-target">
+              <label>恢复邮箱<input type="email" name="email" autocomplete="email" maxlength="254" required></label>
+              <button type="button" id="request-recovery-email">获取邮箱验证码</button>
+            </div>
+            <div class="recovery-verification">
+              <label>邮箱验证码<input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
+            </div>
+            <p id="recovery-email-feedback" class="feedback recovery-feedback" role="status"></p>
+            <div class="recovery-actions"><button type="submit" class="primary">绑定恢复邮箱</button></div>
+          </form>
+        </section>
+        <section class="recovery-section" aria-labelledby="recovery-code-title">
+          <h3 id="recovery-code-title">身份恢复码</h3>
+          <div class="recovery-actions"><button type="button" id="issue-recovery-code">生成或轮换恢复码</button></div>
+          <p id="recovery-code-feedback" class="feedback recovery-feedback" role="status"></p>
+          <div id="recovery-code-result" tabindex="-1" aria-labelledby="recovery-code-title" hidden>
+            <p class="meta">恢复码仅在本次生成后显示，请离线保存。</p>
+            <code id="recovery-code-value"></code>
+          </div>
+        </section>
+      </div>
+      <form id="reset-password" class="recovery-form" hidden>
+        <div class="recovery-target">
+          <div class="phone-fields">
+            <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
+            <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
+          </div>
+          <button type="button" id="request-password-reset">获取邮箱验证码</button>
+        </div>
+        <div class="recovery-verification">
           <label>邮箱验证码<input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
-          <button type="submit">绑定恢复邮箱</button>
-        </form>
-        <button type="button" id="issue-recovery-code">生成或轮换恢复码</button>
-        <div id="recovery-code-result" hidden>
-          <p class="meta">恢复码仅在本次生成后显示，请离线保存。</p>
-          <code id="recovery-code-value"></code>
         </div>
-      </section>
-      <form id="reset-password" class="report-form" hidden>
-        <div class="phone-fields">
-          <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
-          <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
-        </div>
-        <button type="button" id="request-password-reset">获取邮箱验证码</button>
-        <label>邮箱验证码<input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
         <label>新密码<input name="password" type="password" autocomplete="new-password" minlength="6" maxlength="128" required></label>
         <label>确认新密码<input name="confirmPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" required></label>
-        <button type="submit">重置密码</button>
+        <p id="recovery-reset-feedback" class="feedback recovery-feedback" role="status"></p>
+        <div class="recovery-actions"><button type="submit" class="primary">重置密码</button></div>
       </form>
-      <p id="recovery-feedback" class="feedback" role="status"></p>
+      <p id="recovery-feedback" class="feedback recovery-feedback" role="status"></p>
     </div>
   </dialog>
   <dialog id="group-dialog" class="detail-panel" aria-labelledby="group-title">
     <header class="viewer-toolbar">
       <h2 id="group-title">群聊</h2>
       <button type="button" id="group-report" hidden>举报群聊</button>
-      <button type="button" id="group-close">关闭</button>
+      <button type="button" id="group-close" autofocus>关闭</button>
     </header>
-    <div class="group-body">
-      <p id="group-description"></p>
-      <p id="group-state" class="meta"></p>
-      <div id="room-actions" class="row-actions"></div>
-      <form id="invite-group" class="search-form group-form" hidden>
-        <label>邀请好友<input name="userId" list="group-friends" placeholder="选择好友或输入用户 ID" required></label>
-        <datalist id="group-friends"></datalist>
-        <button type="submit">发送邀请</button>
-      </form>
+    <div class="group-body group-panel-body">
+      <div class="group-overview">
+        <div id="group-identity" class="group-identity" hidden>
+          <span id="group-avatar" class="avatar" aria-hidden="true"></span>
+          <p id="group-description"></p>
+        </div>
+        <p id="group-state" class="meta"></p>
+        <div id="group-chat-actions" class="row-actions group-actions" hidden></div>
+      </div>
       <p id="group-feedback" class="feedback" role="status"></p>
-      <div id="group-members"></div>
+      <button type="button" id="retry-group" hidden>重试</button>
+      <section id="group-invitations-section" class="group-section" aria-labelledby="group-invitations-title" hidden>
+        <h3 id="group-invitations-title">邀请与审批</h3>
+        <div id="group-invite-actions" class="row-actions group-actions"></div>
+        <form id="invite-group" class="search-form group-form" hidden>
+          <label>邀请好友<input name="userId" list="group-friends" placeholder="选择好友或输入用户 ID" required></label>
+          <datalist id="group-friends"></datalist>
+          <button type="submit">发送邀请</button>
+        </form>
+        <div id="group-requests"></div>
+      </section>
+      <section id="group-settings-section" class="group-section" aria-labelledby="group-settings-title" hidden>
+        <h3 id="group-settings-title">管理设置</h3>
+        <div id="room-actions" class="row-actions group-actions"></div>
+      </section>
+      <section id="group-topics-section" class="group-section" aria-labelledby="group-topics-title" hidden>
+        <h3 id="group-topics-title">群话题</h3>
+        <div id="group-topics" class="row-actions group-actions"></div>
+      </section>
+      <section id="group-members-section" class="group-section" aria-labelledby="group-members-title" hidden>
+        <h3 id="group-members-title">群成员</h3>
+        <div id="group-members"></div>
+      </section>
+      <div id="group-exit-actions" class="row-actions group-actions" hidden></div>
     </div>
   </dialog>
   <dialog id="room-input" class="account-dialog" aria-labelledby="room-input-title">
@@ -363,8 +471,8 @@
       <button type="button" id="confirm-call-preview" class="primary">继续</button>
     </div>
   </dialog>
-  <dialog id="call-history" class="account-dialog">
-    <header class="viewer-toolbar"><h2>通话记录</h2><button type="button" data-close-dialog>关闭</button></header>
+  <dialog id="call-history" class="account-dialog" aria-labelledby="call-history-title">
+    <header class="viewer-toolbar"><h2 id="call-history-title">通话记录</h2><button type="button" data-close-dialog autofocus>关闭</button></header>
     <div id="call-history-list" class="directory-list"></div>
     <button type="button" id="call-history-more" hidden>加载更多</button>
   </dialog>

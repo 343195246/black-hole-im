@@ -96,6 +96,8 @@ class _GroupDetailsState extends State<_GroupDetails> {
   StreamSubscription<RealtimeUpdate>? _updates;
   bool _busy = false;
   bool _refreshPending = false;
+  bool _accessLost = false;
+  int _accessEpoch = 0;
 
   Future<List<JsonObject>> _load() => Future.wait([
     widget.api.groupDetail(widget.session, widget.id),
@@ -103,12 +105,19 @@ class _GroupDetailsState extends State<_GroupDetails> {
   ]);
 
   Future<void> _reload() async {
+    final accessEpoch = _accessEpoch;
     final next = _load();
     setState(() {
       _group = next;
     });
     try {
       await next;
+      if (mounted &&
+          _accessLost &&
+          _accessEpoch == accessEpoch &&
+          identical(next, _group)) {
+        setState(() => _accessLost = false);
+      }
     } on ImApiError {
       // The page presents API errors directly.
     }
@@ -122,6 +131,11 @@ class _GroupDetailsState extends State<_GroupDetails> {
           (update.event != 'group.updated' ||
               update.data['group_id'] != widget.id))
         return;
+      if (update.event == 'group.updated' && update.data['visible'] == false) {
+        _accessEpoch++;
+        setState(() => _accessLost = true);
+        return;
+      }
       if (_busy) {
         _refreshPending = true;
       } else {
@@ -141,9 +155,8 @@ class _GroupDetailsState extends State<_GroupDetails> {
     bool leaving = false,
     String? notice,
   }) async {
-    if (_busy) return;
+    if (_busy || _accessLost) return;
     setState(() => _busy = true);
-    var refreshed = false;
     try {
       await action();
       if (!mounted) return;
@@ -151,8 +164,8 @@ class _GroupDetailsState extends State<_GroupDetails> {
         Navigator.of(context).pop();
         return;
       }
-      await _reload();
-      refreshed = true;
+      _refreshPending = false;
+      if (!_accessLost) await _reload();
       if (mounted && notice != null) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(notice)));
@@ -164,7 +177,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
     } finally {
       if (mounted) {
         setState(() => _busy = false);
-        if (_refreshPending && !leaving && !refreshed) unawaited(_reload());
+        if (_refreshPending && !leaving) unawaited(_reload());
         _refreshPending = false;
       }
     }
@@ -192,8 +205,30 @@ class _GroupDetailsState extends State<_GroupDetails> {
     String user,
     String operation, {
     bool leaving = false,
+    bool channel = false,
   }) async {
-    if (!await _confirmOperation(context, operation) || !mounted) return;
+    final label = leaving && channel ? '取消订阅' : operation;
+    final detail = switch (operation) {
+      '移除成员' => '移除后，此成员将无法继续查看会话或发送消息。',
+      '退出群聊' => channel ? '取消订阅后，你将失去频道访问权限。' : '退出后，你将失去群聊访问权限。',
+      '转让群主' => '转让后，对方将成为群主，当前账号将成为普通成员。',
+      _ => null,
+    };
+    final action = switch (operation) {
+      '退出群聊' => channel ? '取消订阅' : '退出',
+      '移除成员' => '移除',
+      '转让群主' => '转让',
+      _ => '确认',
+    };
+    if (!await _confirmOperation(
+          context,
+          label,
+          action: action,
+          detail: detail,
+          destructive: leaving || operation == '转让群主' || operation == '移除成员',
+        ) ||
+        !mounted)
+      return;
     await _run(() async {
       switch (operation) {
         case '移除成员':
@@ -213,10 +248,11 @@ class _GroupDetailsState extends State<_GroupDetails> {
     }, leaving: leaving);
   }
 
-  String _role(Object? value) => switch (value) {
+  String _role(Object? value, {bool channel = false}) => switch (value) {
     'OWNER' => '群主',
     'ADMIN' => '管理员',
-    _ => '成员',
+    'MEMBER' => channel ? '订阅者' : '成员',
+    _ => '身份未确认',
   };
 
   Future<void> _topics(JsonObject group) async {
@@ -356,56 +392,60 @@ class _GroupDetailsState extends State<_GroupDetails> {
     body: FutureBuilder<List<JsonObject>>(
       future: _group,
       builder: (_, snapshot) {
-        if (snapshot.hasError)
-          return Padding(
-            padding: const EdgeInsets.all(20),
-            child: _Status(
-              snapshot.error is ImApiError
-                  ? (snapshot.error! as ImApiError).message
-                  : '无法加载群资料。',
-              error: true,
-            ),
+        if (_accessLost || snapshot.hasError) {
+          final error = snapshot.error;
+          final message = _accessLost
+              ? (widget.channel ? '你已无法访问此频道。' : '你已无法访问此群聊。')
+              : error is ImApiError
+              ? error.message
+              : '无法加载资料。';
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              _Status(message, error: true),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton(
+                  onPressed: _busy ? null : _reload,
+                  child: const Text('重试'),
+                ),
+              ),
+            ],
           );
+        }
         final result = snapshot.data;
-        if (result == null) return const LinearProgressIndicator();
+        if (result == null) {
+          return const Align(
+            alignment: Alignment.topCenter,
+            child: LinearProgressIndicator(semanticsLabel: '正在加载资料'),
+          );
+        }
         final group = result[0];
         final members = resultItems(result[1]);
+        final count = group['member_count'] ?? members.length;
         final role = group['role'];
         final owner = role == 'OWNER';
         final manager = owner || role == 'ADMIN';
         final self = group['self_user_id'];
         final channel = group['type'] == 'CHANNEL';
         final cloud = group['encryption_mode'] == 'CLOUD';
+        final enabled =
+            !_busy && snapshot.connectionState == ConnectionState.done;
         return ListView(
-          padding: const EdgeInsets.all(20),
+          key: PageStorageKey('group-details-${widget.id}'),
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
           children: [
-            if (group['avatar_png'] case final String avatar)
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: ClipOval(
-                  child: Image.memory(
-                    base64Decode(avatar),
-                    width: 52,
-                    height: 52,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => const Icon(Icons.group_outlined),
-                  ),
-                ),
-              ),
-            Text(
-              '${group['name'] ?? widget.id}',
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
+            _identity(group, count, channel: channel, cloud: cloud),
             if (group['description'] case final String description
                 when description.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.only(top: 12),
                 child: Text(description),
               ),
-            const SizedBox(height: 12),
-            if (cloud)
-              Text(
-                '${channel ? '频道' : '云群聊'} · ${group['member_count'] ?? members.length} ${channel ? '位订阅者' : '位成员'}',
+            if (!enabled)
+              const Padding(
+                padding: EdgeInsets.only(top: 12),
+                child: LinearProgressIndicator(semanticsLabel: '正在更新资料'),
               ),
             if (!cloud)
               _Status(
@@ -415,18 +455,21 @@ class _GroupDetailsState extends State<_GroupDetails> {
               ),
             if (cloud && widget.showOpen && widget.openConversation != null)
               FilledButton(
-                onPressed: () => widget.openConversation!(group),
+                onPressed: enabled
+                    ? () => widget.openConversation!(group)
+                    : null,
                 child: Text(channel ? '打开频道' : '打开聊天'),
               ),
             if (cloud && manager) ...[
+              _sectionTitle('邀请与审批'),
               ListTile(
                 title: const Text('加入审批'),
-                onTap: _busy ? null : _requests,
+                onTap: !enabled ? null : _requests,
               ),
               if (!channel)
                 ListTile(
                   title: const Text('新建话题'),
-                  onTap: _busy
+                  onTap: !enabled
                       ? null
                       : () async {
                           final value = await _roomText(context, '话题名称');
@@ -444,7 +487,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 ),
               ListTile(
                 title: const Text('复制邀请链接'),
-                onTap: _busy
+                onTap: !enabled
                     ? null
                     : () => _run(() async {
                         final link = await widget.api.createRoomLink(
@@ -461,7 +504,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
               ),
               ListTile(
                 title: const Text('撤销邀请链接'),
-                onTap: _busy
+                onTap: !enabled
                     ? null
                     : () async {
                         if (await _confirmOperation(context, '撤销所有邀请链接') &&
@@ -478,9 +521,10 @@ class _GroupDetailsState extends State<_GroupDetails> {
               ),
             ],
             if (cloud && owner) ...[
+              _sectionTitle(channel ? '频道设置' : '群设置'),
               ListTile(
                 title: const Text('更换头像'),
-                onTap: _busy
+                onTap: !enabled
                     ? null
                     : () async {
                         final pic = await FilePicker.pickFile(
@@ -510,7 +554,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
               SwitchListTile(
                 title: const Text('加入需审批'),
                 value: group['join_approval'] == true,
-                onChanged: _busy
+                onChanged: !enabled
                     ? null
                     : (value) => _run(
                         () => widget.api.configureRoom(
@@ -523,7 +567,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
               if (channel)
                 ListTile(
                   title: const Text('绑定讨论群'),
-                  onTap: _busy ? null : _bindDiscussion,
+                  onTap: !enabled ? null : _bindDiscussion,
                 ),
               ListTile(
                 title: const Text('公开名称'),
@@ -532,7 +576,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                       ? '私有'
                       : '@${group['public_name']}',
                 ),
-                onTap: _busy
+                onTap: !enabled
                     ? null
                     : () async {
                         final name = await _roomText(
@@ -554,7 +598,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 SwitchListTile(
                   title: const Text('新成员可查看历史'),
                   value: group['full_history'] == true,
-                  onChanged: _busy
+                  onChanged: !enabled
                       ? null
                       : (value) => _run(
                           () => widget.api.configureRoom(
@@ -567,7 +611,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 SwitchListTile(
                   title: const Text('允许成员发言'),
                   value: group['members_can_send'] == true,
-                  onChanged: _busy
+                  onChanged: !enabled
                       ? null
                       : (value) => _run(
                           () => widget.api.configureRoom(
@@ -580,7 +624,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 ListTile(
                   title: const Text('慢速模式'),
                   subtitle: Text('${group['slow_seconds'] ?? 0} 秒'),
-                  onTap: _busy
+                  onTap: !enabled
                       ? null
                       : () async {
                           final value = await _roomText(
@@ -604,30 +648,40 @@ class _GroupDetailsState extends State<_GroupDetails> {
             if (cloud && !channel && widget.openConversation != null)
               ListTile(
                 title: const Text('群话题'),
-                onTap: _busy ? null : () => _topics(group),
+                onTap: !enabled ? null : () => _topics(group),
               ),
-            const SizedBox(height: 16),
-            if (!channel || manager)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  '${channel ? '订阅者' : '群成员'} · ${group['member_count'] ?? members.length}',
+            if (!channel || manager) ...[
+              _sectionTitle('${channel ? '订阅者' : '群成员'} · $count'),
+              if (manager)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    onPressed: enabled ? () => _invite(members) : null,
+                    icon: const Icon(Icons.person_add_outlined, size: 20),
+                    label: const Text('邀请好友'),
+                  ),
                 ),
-                trailing: manager
-                    ? TextButton.icon(
-                        onPressed: _busy ? null : () => _invite(members),
-                        icon: const Icon(Icons.person_add_outlined),
-                        label: const Text('邀请好友'),
-                      )
-                    : null,
-              ),
-            for (final member in members)
-              _memberTile(member, owner: owner, manager: manager, self: self),
+              if (members.isEmpty) Text(channel ? '暂无订阅者' : '暂无群成员'),
+              for (final member in members)
+                _memberTile(
+                  member,
+                  owner: owner,
+                  manager: manager,
+                  channel: channel,
+                  enabled: enabled,
+                  self: self,
+                ),
+            ],
             if (!owner && self is String)
               OutlinedButton(
-                onPressed: _busy
+                onPressed: !enabled
                     ? null
-                    : () => _memberAction(self, '退出群聊', leaving: true),
+                    : () => _memberAction(
+                        self,
+                        '退出群聊',
+                        leaving: true,
+                        channel: channel,
+                      ),
                 child: Text(channel ? '取消订阅' : '退出群聊'),
               ),
           ],
@@ -636,10 +690,76 @@ class _GroupDetailsState extends State<_GroupDetails> {
     ),
   );
 
+  Widget _identity(
+    JsonObject group,
+    Object count, {
+    required bool channel,
+    required bool cloud,
+  }) {
+    final theme = Theme.of(context);
+    final name = '${group['name'] ?? widget.id}';
+    final metadata = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    return Row(
+      children: [
+        _ChatAvatar(
+          name,
+          radius: 32,
+          group: !channel,
+          channel: channel,
+          bytes: decodeProfileAvatar(group['avatar_png']),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Semantics(
+                header: true,
+                child: Text(name, style: theme.textTheme.titleLarge),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${channel
+                    ? '频道'
+                    : cloud
+                    ? '云群聊'
+                    : '群聊'} · $count ${channel ? '位订阅者' : '位成员'}',
+                style: metadata,
+              ),
+              Text(
+                '你的身份：${_role(group['role'], channel: channel)}',
+                style: metadata,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _sectionTitle(String title) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 4),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(),
+        const SizedBox(height: 8),
+        Semantics(
+          header: true,
+          child: Text(title, style: Theme.of(context).textTheme.titleSmall),
+        ),
+      ],
+    ),
+  );
+
   Widget _memberTile(
     JsonObject member, {
     required bool owner,
     required bool manager,
+    required bool channel,
+    required bool enabled,
     Object? self,
   }) {
     final user = stringField(member, 'user_id');
@@ -652,19 +772,23 @@ class _GroupDetailsState extends State<_GroupDetails> {
       ],
     ];
     return ListTile(
+      key: ValueKey(user),
       contentPadding: EdgeInsets.zero,
+      leading: _ChatAvatar(_usernameLabel(member['username'])),
       title: Text(
         _usernameLabel(
           member['username'],
           fallback: user == self ? '我' : '用户名暂不可用',
         ),
       ),
-      subtitle: Text('${_role(role)}${user == self ? ' · 我' : ''}'),
+      subtitle: Text(
+        '${_role(role, channel: channel)}${user == self ? ' · 我' : ''}',
+      ),
       trailing: operations.isEmpty
           ? null
           : PopupMenuButton<String>(
               tooltip: '群成员操作',
-              enabled: !_busy,
+              enabled: enabled,
               onSelected: (operation) => _memberAction(user, operation),
               itemBuilder: (_) => [
                 for (final operation in operations)
@@ -725,6 +849,28 @@ class _GroupContactPicker extends StatefulWidget {
 
 class _GroupContactPickerState extends State<_GroupContactPicker> {
   late Future<JsonObject> _page = widget.api.contacts(widget.session);
+  bool _loadingMore = false;
+  String? _moreError;
+
+  Future<void> _loadMore(JsonObject current, String token) async {
+    if (_loadingMore) return;
+    setState(() {
+      _loadingMore = true;
+      _moreError = null;
+    });
+    try {
+      final page = await widget.api.contacts(widget.session, page: token);
+      if (mounted) {
+        setState(() {
+          _page = Future.value(_mergeGroupPages(current, page, 'user_id'));
+        });
+      }
+    } on ImApiError catch (error) {
+      if (mounted) _moreError = error.message;
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -735,24 +881,39 @@ class _GroupContactPickerState extends State<_GroupContactPicker> {
       child: _Rows(
         rows: _page,
         empty: '暂无联系人。',
+        onRetry: () => setState(() {
+          _page = widget.api.contacts(widget.session);
+        }),
         builder: (row) {
           final id = stringField(row, 'user_id');
+          final excluded = widget.excluded.contains(id);
           return ListTile(
-            title: Text(_usernameLabel(row['username'])),
-            enabled: !widget.excluded.contains(id),
-            onTap: widget.excluded.contains(id)
-                ? null
-                : () => Navigator.pop(context, id),
+            key: ValueKey(id),
+            title: Text(
+              _usernameLabel(
+                row['display_name'],
+                fallback: _usernameLabel(row['username']),
+              ),
+            ),
+            subtitle: excluded ? const Text('已是成员') : null,
+            enabled: !excluded,
+            onTap: excluded ? null : () => Navigator.pop(context, id),
           );
         },
         footer: (page) {
           final token = page['next_page_token'];
           return token is String && token.isNotEmpty
-              ? TextButton(
-                  onPressed: () => setState(() {
-                    _page = widget.api.contacts(widget.session, page: token);
-                  }),
-                  child: const Text('下一页'),
+              ? Column(
+                  children: [
+                    if (_moreError case final error?)
+                      _Status(error, error: true),
+                    TextButton(
+                      onPressed: _loadingMore
+                          ? null
+                          : () => _loadMore(page, token),
+                      child: Text(_loadingMore ? '正在加载…' : '加载更多'),
+                    ),
+                  ],
                 )
               : const SizedBox.shrink();
         },
@@ -765,6 +926,14 @@ class _GroupContactPickerState extends State<_GroupContactPicker> {
       ),
     ],
   );
+}
+
+JsonObject _mergeGroupPages(JsonObject current, JsonObject next, String key) {
+  final items = {
+    for (final row in [...resultItems(current), ...resultItems(next)])
+      row[key]: row,
+  };
+  return {...next, 'items': items.values.toList()};
 }
 
 class _GroupInvites extends StatefulWidget {
@@ -785,6 +954,8 @@ class _GroupInvitesState extends State<_GroupInvites> {
   late Future<JsonObject> _page = widget.api.groupInvites(widget.session);
   StreamSubscription<RealtimeUpdate>? _updates;
   bool _busy = false;
+  Future<JsonObject>? _pagingSource;
+  String? _moreError;
 
   @override
   void initState() {
@@ -801,9 +972,33 @@ class _GroupInvitesState extends State<_GroupInvites> {
     super.dispose();
   }
 
-  void _load([String? token]) => setState(() {
-    _page = widget.api.groupInvites(widget.session, page: token);
+  void _load() => setState(() {
+    _page = widget.api.groupInvites(widget.session);
+    _moreError = null;
   });
+
+  Future<void> _loadMore(JsonObject current, String token) async {
+    final source = _page;
+    if (identical(_pagingSource, source)) return;
+    setState(() {
+      _pagingSource = source;
+      _moreError = null;
+    });
+    try {
+      final next = await widget.api.groupInvites(widget.session, page: token);
+      if (mounted && identical(_page, source)) {
+        setState(() {
+          _page = Future.value(_mergeGroupPages(current, next, 'invite_id'));
+        });
+      }
+    } on ImApiError catch (error) {
+      if (mounted && identical(_page, source)) _moreError = error.message;
+    } finally {
+      if (mounted && identical(_pagingSource, source)) {
+        setState(() => _pagingSource = null);
+      }
+    }
+  }
 
   Future<void> _decide(String id, bool accept) async {
     if (_busy) return;
@@ -838,23 +1033,32 @@ class _GroupInvitesState extends State<_GroupInvites> {
         _Rows(
           rows: _page,
           empty: '暂无群邀请。',
+          onRetry: _load,
           builder: (invite) {
             final id = stringField(invite, 'invite_id');
             final state = invite['state'];
-            return ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text('${invite['group_name'] ?? invite['group_id']}'),
-              subtitle: Text(switch (state) {
-                'PENDING' => '等待回复',
-                'ACCEPTED' => '已接受。群密钥就绪后可进入会话。',
-                'REJECTED' => '已拒绝',
-                'CANCELED' => '已取消',
-                'EXPIRED' => '已过期',
-                _ => '状态未知',
-              }),
-              trailing: state != 'PENDING'
-                  ? null
-                  : Wrap(
+            final name = '${invite['group_name'] ?? invite['group_id']}';
+            return Column(
+              key: ValueKey(id),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: _ChatAvatar(name, group: true),
+                  title: Text(name),
+                  subtitle: Text(switch (state) {
+                    'PENDING' => '等待回复',
+                    'ACCEPTED' => '已接受。群密钥就绪后可进入会话。',
+                    'REJECTED' => '已拒绝',
+                    'CANCELED' => '已取消',
+                    'EXPIRED' => '已过期',
+                    _ => '状态未知',
+                  }),
+                ),
+                if (state == 'PENDING')
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: Wrap(
                       spacing: 4,
                       children: [
                         TextButton(
@@ -867,14 +1071,25 @@ class _GroupInvitesState extends State<_GroupInvites> {
                         ),
                       ],
                     ),
+                  ),
+              ],
             );
           },
           footer: (page) {
             final token = page['next_page_token'];
+            final loading = identical(_pagingSource, _page);
             return token is String && token.isNotEmpty
-                ? TextButton(
-                    onPressed: () => _load(token),
-                    child: const Text('下一页'),
+                ? Column(
+                    children: [
+                      if (_moreError case final error?)
+                        _Status(error, error: true),
+                      TextButton(
+                        onPressed: _busy || loading
+                            ? null
+                            : () => _loadMore(page, token),
+                        child: Text(loading ? '正在加载…' : '加载更多'),
+                      ),
+                    ],
                   )
                 : const SizedBox.shrink();
           },

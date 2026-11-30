@@ -1,9 +1,26 @@
 import 'dart:async';
 
 import 'package:black_hole_im/api/im_api.dart';
+import 'package:black_hole_im/appearance_preferences.dart';
 import 'package:black_hole_im/main.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+class _MemoryAppearancePreferences extends AppearancePreferences {
+  ThemeMode mode = ThemeMode.system;
+  final initialLoad = Completer<ThemeMode>();
+  final savedModes = <ThemeMode>[];
+
+  @override
+  Future<ThemeMode> load() =>
+      initialLoad.isCompleted ? Future.value(mode) : initialLoad.future;
+
+  @override
+  Future<void> save(ThemeMode mode) async {
+    this.mode = mode;
+    savedModes.add(mode);
+  }
+}
 
 class _PhoneApi extends ImApi {
   _PhoneApi({this.profile, this.includeHistory = false, bool realtime = false})
@@ -96,6 +113,7 @@ class _PhoneApi extends ImApi {
           'message_id': 'message_$seq',
           'sender_user_id': 'usr_fixture_peer',
           'seq': '$seq',
+          'committed_at': '2026-11-30T08:00:00Z',
           'cloud_content': '消息 $seq',
         };
       }),
@@ -124,6 +142,99 @@ class _PhoneApi extends ImApi {
       {'device_id': 'device', 'device_name': '联调设备', 'status': 'ACTIVE'},
     ],
   };
+}
+
+class _OwnProfileApi extends _PhoneApi {
+  _OwnProfileApi() : super(profile: 'development');
+
+  final _profile = <String, Object?>{
+    'user_id': 'user_self',
+    'username': 'self',
+    'display_name': '初始名称',
+    'bio': '',
+  };
+
+  @override
+  Future<JsonObject> userProfile(Session session, {String? user}) async => {
+    ..._profile,
+  };
+
+  @override
+  Future<JsonObject> updateProfile(Session session, JsonObject patch) async {
+    _profile.addAll(patch);
+    return {..._profile};
+  }
+}
+
+class _ContactSearchApi extends _PhoneApi {
+  _ContactSearchApi() : super(profile: 'development');
+
+  final searches = <String, Completer<JsonObject>>{};
+  final contactPages = <String?>[];
+  final openedChats = <String>[];
+  final accepted = <String>[];
+  final acceptPending = Completer<void>();
+
+  @override
+  Future<JsonObject> contacts(Session session, {String? page}) async {
+    contactPages.add(page);
+    return {
+      'items': [
+        {'user_id': 'user_contact1', 'display_name': '已有联系人甲'},
+        if (page != null)
+          {'user_id': 'user_contact2', 'display_name': '分页联系人乙'},
+      ],
+      if (page == null) 'next_page_token': 'page_2',
+    };
+  }
+
+  @override
+  Future<String> openDirect(
+    Session session,
+    String peer, {
+    String encryptionMode = 'CLOUD',
+  }) async {
+    openedChats.add(peer);
+    return 'fixture_chat';
+  }
+
+  @override
+  Future<JsonObject> searchUser(Session session, String account) =>
+      (searches[account] = Completer<JsonObject>()).future;
+
+  @override
+  Future<JsonObject> requests(
+    Session session, {
+    String? page,
+    bool outgoing = false,
+  }) async => {
+    'items': [
+      if (!outgoing && page == null)
+        {'request_id': 'first_request', 'sender_username': 'Alice'}
+      else if (!outgoing && !accepted.contains('second_request'))
+        {'request_id': 'second_request', 'sender_username': 'Bob'},
+    ],
+    if (!outgoing && page == null && !accepted.contains('second_request'))
+      'next_page_token': 'older',
+  };
+
+  @override
+  Future<void> decideRequest(Session session, String id, bool accept) {
+    if (accept) accepted.add(id);
+    return acceptPending.future;
+  }
+
+  void completeSearch(String account) {
+    searches[account]!.complete({
+      'items': [
+        {
+          'user_id': 'user_$account',
+          'username': account,
+          'display_name': '搜索结果 $account',
+        },
+      ],
+    });
+  }
 }
 
 class _IncomingCallApi extends _PhoneApi {
@@ -231,6 +342,30 @@ class _CloudGroupCallApi extends _IncomingCallApi {
   };
 }
 
+class _GroupReplyApi extends _CloudGroupCallApi {
+  static const committedAt = '2026-11-30T08:00:00Z';
+
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+    String? topicId,
+    String? replyTo,
+  }) async => {
+    'items': [
+      {
+        'message_id': 'message_reply_target',
+        'sender_user_id': 'usr_fixture_peer',
+        'sender_username': 'Alice',
+        'seq': '1',
+        'committed_at': committedAt,
+        'cloud_content': '确认会议安排',
+      },
+    ],
+  };
+}
+
 class _GroupApi extends _PhoneApi {
   _GroupApi() : super(profile: 'development');
 
@@ -310,6 +445,48 @@ class _GroupApi extends _PhoneApi {
   }
 }
 
+class _GroupManagementApi extends _GroupApi {
+  _GroupManagementApi({this.role = 'OWNER'}) {
+    groupName = longGroupName;
+  }
+
+  static const longGroupName = '跨端体验设计与群组权限验收讨论小组';
+  final String role;
+  final inviteContactCursors = <String?>[];
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async => {
+    ...await super.groupDetail(session, group),
+    'role': role,
+    'member_count': role == 'OWNER' ? 2 : 4,
+  };
+
+  @override
+  Future<JsonObject> groupMembers(Session session, String group) async => {
+    'items': [
+      {'user_id': 'self_user', 'username': 'CurrentUser', 'role': role},
+      if (role != 'OWNER') ...[
+        {'user_id': 'usr_owner', 'username': 'GroupOwner', 'role': 'OWNER'},
+        {'user_id': 'usr_admin', 'username': 'OtherAdmin', 'role': 'ADMIN'},
+      ],
+      {'user_id': 'usr_member', 'username': 'GroupMember', 'role': 'MEMBER'},
+    ],
+  };
+
+  @override
+  Future<JsonObject> contacts(Session session, {String? page}) async {
+    inviteContactCursors.add(page);
+    return {
+      'items': [
+        if (page == null) {'user_id': 'usr_member', 'username': 'GroupMember'},
+        {'user_id': 'usr_first', 'username': 'FirstContact'},
+        if (page != null) {'user_id': 'usr_later', 'username': 'LaterContact'},
+      ],
+      if (page == null) 'next_page_token': 'invite_contacts_tail',
+    };
+  }
+}
+
 class _ChannelApi extends _GroupApi {
   @override
   Future<JsonObject> conversations(Session session, {String? page}) async => {
@@ -332,6 +509,7 @@ class _ChannelApi extends _GroupApi {
     'type': 'CHANNEL',
     'encryption_mode': 'CLOUD',
     'role': 'MEMBER',
+    'members_can_send': true,
     'self_user_id': 'self_user',
     'member_count': 2,
     'crypto_state': 'CLOUD',
@@ -371,6 +549,7 @@ void main() {
     String? profile,
     bool includeHistory = false,
     _PhoneApi? source,
+    AppearancePreferences? appearancePreferences,
   }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -378,9 +557,50 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     final api =
         source ?? _PhoneApi(profile: profile, includeHistory: includeHistory);
-    await tester.pumpWidget(BlackHoleApp(api: api));
+    await tester.pumpWidget(
+      BlackHoleApp(api: api, appearancePreferences: appearancePreferences),
+    );
     await tester.pumpAndSettle();
     return api;
+  }
+
+  Future<void> openContacts(WidgetTester tester, _ContactSearchApi api) async {
+    await openAuth(tester, source: api);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('联系人'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openGroupDetails(
+    WidgetTester tester,
+    _GroupManagementApi api, {
+    bool narrowDark = false,
+  }) async {
+    await openAuth(tester, source: api);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    if (narrowDark) {
+      tester.view.physicalSize = const Size(320, 760);
+      final dispatcher = tester.platformDispatcher;
+      dispatcher.platformBrightnessTestValue = Brightness.dark;
+      dispatcher.textScaleFactorTestValue = 1.6;
+      addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+      addTearDown(dispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text(_GroupManagementApi.longGroupName));
+    await tester.pumpAndSettle();
   }
 
   Future<void> selectPrefix(WidgetTester tester, String prefix) async {
@@ -475,6 +695,137 @@ void main() {
     expect(find.text('没有匹配的成员'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+  });
+
+  testWidgets('contact search ignores stale responses and clears old actions', (
+    tester,
+  ) async {
+    final api = _ContactSearchApi();
+    await openContacts(tester, api);
+    final field = find.widgetWithText(TextField, '搜索用户名或用户 ID');
+
+    Future<void> search(String query) async {
+      await tester.enterText(field, query);
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+    }
+
+    await search('first');
+    api.completeSearch('first');
+    await tester.pumpAndSettle();
+    expect(find.text('搜索结果 first'), findsOneWidget);
+
+    await search('older');
+    expect(find.text('搜索结果 first'), findsNothing);
+    await search('newest');
+    api.completeSearch('newest');
+    await tester.pumpAndSettle();
+    api.completeSearch('older');
+    await tester.pumpAndSettle();
+    expect(find.text('搜索结果 newest'), findsOneWidget);
+    expect(find.text('搜索结果 older'), findsNothing);
+  });
+
+  testWidgets('incoming requests append and accept runs only once', (
+    tester,
+  ) async {
+    final api = _ContactSearchApi();
+    await openContacts(tester, api);
+    await tester.tap(find.text('好友申请'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alice'), findsOneWidget);
+    await tester.tap(find.text('加载更多'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alice'), findsOneWidget);
+    expect(find.text('Bob'), findsOneWidget);
+
+    final acceptBob = find.text('接受').last;
+    await tester.tap(acceptBob);
+    await tester.tap(acceptBob);
+    expect(api.accepted, ['second_request']);
+    api.acceptPending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Bob'), findsNothing);
+  });
+
+  testWidgets('contact pagination deduplicates rows and survives chat return', (
+    tester,
+  ) async {
+    final api = _ContactSearchApi();
+    await openContacts(tester, api);
+    await tester.tap(find.text('加载更多'));
+    await tester.pumpAndSettle();
+    expect(api.contactPages, [null, 'page_2']);
+    expect(find.text('已有联系人甲'), findsOneWidget);
+    await tester.tap(find.text('分页联系人乙'));
+    await tester.pumpAndSettle();
+    expect(api.openedChats, ['user_contact2']);
+    expect(find.byTooltip('用户资料'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(api.contactPages, [null, 'page_2']);
+    expect(find.text('分页联系人乙'), findsOneWidget);
+  });
+
+  testWidgets('settings shows the saved profile on return', (tester) async {
+    await openAuth(tester, source: _OwnProfileApi());
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('初始名称'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑资料'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '显示名称'),
+      '更新后的名称',
+    );
+    await tester.ensureVisible(find.text('保存资料'));
+    await tester.tap(find.text('保存资料'));
+    await tester.pumpAndSettle();
+    expect(find.text('资料已保存。'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('更新后的名称'), findsOneWidget);
+    expect(find.text('初始名称'), findsNothing);
+  });
+
+  testWidgets('visible message actions quote a dated group message', (
+    tester,
+  ) async {
+    await openAuth(tester, source: _GroupReplyApi());
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('联调群'));
+    await tester.pumpAndSettle();
+
+    final original = find.text('确认会议安排');
+    final date = DateTime.parse(_GroupReplyApi.committedAt).toLocal();
+    final localizedDate = MaterialLocalizations.of(tester.element(original))
+        .formatFullDate(date);
+    expect(find.text(localizedDate), findsOneWidget);
+    final composer = find.widgetWithText(TextField, '输入消息');
+    await tester.enterText(composer, '已有草稿');
+    await tester.tap(find.byTooltip('消息操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回复'));
+    await tester.pumpAndSettle();
+    expect(original, findsNWidgets(2));
+    await tester.tap(find.byTooltip('取消回复'));
+    await tester.pumpAndSettle();
+    expect(original, findsOneWidget);
+    expect(tester.widget<TextField>(composer).controller!.text, '已有草稿');
   });
 
   testWidgets(
@@ -799,6 +1150,114 @@ void main() {
     },
   );
 
+  testWidgets('appearance choices follow the system and survive a restart', (
+    tester,
+  ) async {
+    final preferences = _MemoryAppearancePreferences();
+    final dispatcher = tester.platformDispatcher;
+    dispatcher.platformBrightnessTestValue = Brightness.light;
+    addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+    await openAuth(
+      tester,
+      profile: 'development',
+      appearancePreferences: preferences,
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+
+    final settings = find.text('主题');
+    Brightness brightness() => Theme.of(tester.element(settings)).brightness;
+
+    Future<void> selectTheme(String label) async {
+      await tester.ensureVisible(settings);
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+
+    expect(brightness(), Brightness.light);
+    await selectTheme('深色');
+    expect(brightness(), Brightness.dark);
+    preferences.initialLoad.complete(ThemeMode.light);
+    await tester.pumpAndSettle();
+    expect(brightness(), Brightness.dark);
+    await selectTheme('跟随系统');
+    expect(brightness(), Brightness.light);
+    dispatcher.platformBrightnessTestValue = Brightness.dark;
+    await tester.pumpAndSettle();
+    expect(brightness(), Brightness.dark);
+    await selectTheme('浅色');
+    expect(brightness(), Brightness.light);
+    expect(preferences.savedModes, [
+      ThemeMode.dark,
+      ThemeMode.system,
+      ThemeMode.light,
+    ]);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(
+      BlackHoleApp(
+        api: _PhoneApi(profile: 'development'),
+        appearancePreferences: preferences,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final login = find.widgetWithText(FilledButton, '登录');
+    expect(Theme.of(tester.element(login)).brightness, Brightness.light);
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.light,
+    );
+  });
+
+  testWidgets('system appearance changes keep the active chat at phone width', (
+    tester,
+  ) async {
+    final dispatcher = tester.platformDispatcher;
+    dispatcher.platformBrightnessTestValue = Brightness.light;
+    addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+    addTearDown(dispatcher.clearTextScaleFactorTestValue);
+    final api = await openAuth(
+      tester,
+      profile: 'development',
+      includeHistory: true,
+    );
+    tester.view.physicalSize = const Size(320, 760);
+    dispatcher.textScaleFactorTestValue = 1.3;
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    final peer = find.text('测试好友');
+    expect(Theme.of(tester.element(peer)).brightness, Brightness.light);
+    await tester.tap(peer);
+    await tester.pumpAndSettle();
+    final latest = find.text('消息 100');
+    final composer = find.widgetWithText(TextField, '输入消息');
+    await tester.enterText(composer, '待发送的草稿');
+
+    dispatcher.platformBrightnessTestValue = Brightness.dark;
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(latest)).brightness, Brightness.dark);
+    expect(tester.widget<TextField>(composer).controller!.text, '待发送的草稿');
+    expect(api.historyCursors, [null]);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(peer)).brightness, Brightness.dark);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('channel subscriber reads history without a composer', (
     tester,
   ) async {
@@ -819,6 +1278,68 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('频道 · 2 位订阅者'), findsOneWidget);
     expect(find.text('生成邀请链接'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('消息 100'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
+  });
+
+  testWidgets(
+    'group owner can invite from a later contacts page in a narrow dark window',
+    (tester) async {
+      final api = _GroupManagementApi();
+      await openGroupDetails(tester, api, narrowDark: true);
+      final identity = find.text('你的身份：群主');
+      expect(identity, findsOneWidget);
+      expect(Theme.of(tester.element(identity)).brightness, Brightness.dark);
+      expect(find.text(_GroupManagementApi.longGroupName), findsOneWidget);
+      final menu = find.byTooltip('群成员操作');
+      await tester.scrollUntilVisible(menu, 160);
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      expect(find.text('任命管理员'), findsOneWidget);
+      expect(find.text('转让群主'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      final invite = find.text('邀请好友');
+      await tester.ensureVisible(invite);
+      await tester.tap(invite);
+      await tester.pumpAndSettle();
+      final dialog = find.byType(AlertDialog);
+      Finder inDialog(Finder matching) =>
+          find.descendant(of: dialog, matching: matching);
+      final current = inDialog(find.widgetWithText(ListTile, 'GroupMember'));
+      expect(tester.widget<ListTile>(current).enabled, isFalse);
+      final more = inDialog(find.text('加载更多'));
+      await tester.ensureVisible(more);
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      expect(api.inviteContactCursors, [null, 'invite_contacts_tail']);
+      expect(inDialog(find.text('FirstContact')), findsOneWidget);
+      final later = inDialog(find.text('LaterContact'));
+      await tester.ensureVisible(later);
+      await tester.tap(later);
+      await tester.pumpAndSettle();
+      expect(api.invitedUser, 'usr_later');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('group admin can remove a member without owner-only controls', (
+    tester,
+  ) async {
+    await openGroupDetails(tester, _GroupManagementApi(role: 'ADMIN'));
+    expect(find.text('你的身份：管理员'), findsOneWidget);
+    final menu = find.byTooltip('群成员操作');
+    await tester.scrollUntilVisible(menu, 160);
+    expect(menu, findsOneWidget);
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text('移除成员'), findsOneWidget);
+    expect(find.text('任命管理员'), findsNothing);
+    expect(find.text('取消管理员'), findsNothing);
+    expect(find.text('转让群主'), findsNothing);
   });
 
   testWidgets(

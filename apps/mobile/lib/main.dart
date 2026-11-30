@@ -12,6 +12,8 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import 'api/im_api.dart';
 import 'api/fixture_attachment.dart';
 import 'api/realtime.dart';
+import 'app_theme.dart';
+import 'appearance_preferences.dart';
 import 'attachment_message.dart';
 import 'user_profile.dart';
 import 'voice_message.dart';
@@ -22,13 +24,6 @@ part 'recovery_dialog.dart';
 part 'navigation_pages.dart';
 part 'calls.dart';
 
-const _ground = Color(0xfffbf7f8);
-const _ink = Color(0xff111827);
-const _muted = Color(0xff5f6672);
-const _border = Color(0xffe5e7eb);
-const _accent = Color(0xffb8336a);
-const _accentSoft = Color(0xfffdf2f7);
-const _accentInk = Color(0xff6b1d3e);
 const _videoPosterChannel = MethodChannel('blackhole/video-poster');
 const _localStateChannel = MethodChannel('blackhole/local-state');
 
@@ -56,6 +51,7 @@ void main() {
   try {
     runApp(
       BlackHoleApp(
+        appearancePreferences: const AppearancePreferences(),
         api: ImApi(
           baseUri: Uri.parse(address),
           allowFixture: fixture,
@@ -75,15 +71,16 @@ void main() {
       ),
     );
   } on ImApiError {
-    runApp(const BlackHoleApp());
+    runApp(const BlackHoleApp(appearancePreferences: AppearancePreferences()));
   } on FormatException {
-    runApp(const BlackHoleApp());
+    runApp(const BlackHoleApp(appearancePreferences: AppearancePreferences()));
   }
 }
 
 class BlackHoleApp extends StatefulWidget {
-  const BlackHoleApp({super.key, this.api});
+  const BlackHoleApp({super.key, this.api, this.appearancePreferences});
   final ImApi? api;
+  final AppearancePreferences? appearancePreferences;
 
   @override
   State<BlackHoleApp> createState() => _BlackHoleAppState();
@@ -92,11 +89,49 @@ class BlackHoleApp extends StatefulWidget {
 class _BlackHoleAppState extends State<BlackHoleApp> {
   Session? _session;
   late bool _restoringSession = widget.api?.supportsOfflineCache == true;
+  ThemeMode _themeMode = ThemeMode.system;
+  int _appearanceRevision = 0;
+  Future<void> _appearanceWrites = Future.value();
 
   @override
   void initState() {
     super.initState();
     if (_restoringSession) unawaited(_restoreSession());
+    if (widget.appearancePreferences case final preferences?) {
+      unawaited(_restoreAppearance(preferences));
+    }
+  }
+
+  Future<void> _restoreAppearance(AppearancePreferences preferences) async {
+    final revision = _appearanceRevision;
+    try {
+      final mode = await preferences.load();
+      if (mounted && revision == _appearanceRevision && _themeMode != mode) {
+        setState(() => _themeMode = mode);
+      }
+    } catch (_) {
+      // The current appearance remains available if local storage is unavailable.
+    }
+  }
+
+  Future<bool> _changeAppearance(ThemeMode mode) async {
+    final revision = ++_appearanceRevision;
+    if (_themeMode != mode) setState(() => _themeMode = mode);
+    final preferences = widget.appearancePreferences;
+    if (preferences == null) return true;
+
+    // Write in selection order even when the platform store is slow.
+    final write = _appearanceWrites.then((_) async {
+      try {
+        await preferences.save(mode);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    });
+    _appearanceWrites = write.then<void>((_) {});
+    final saved = await write;
+    return saved || revision != _appearanceRevision;
   }
 
   Future<void> _restoreSession() async {
@@ -142,52 +177,9 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      theme: ThemeData(
-        colorScheme: const ColorScheme.light(
-          primary: _accent,
-          secondary: _accentInk,
-          surface: Colors.white,
-          onSurface: _ink,
-          outline: _border,
-        ),
-        scaffoldBackgroundColor: _ground,
-        appBarTheme: const AppBarTheme(
-          backgroundColor: Colors.white,
-          foregroundColor: _ink,
-          scrolledUnderElevation: 0,
-        ),
-        dividerColor: _border,
-        dividerTheme: const DividerThemeData(color: _border, thickness: 1),
-        navigationBarTheme: const NavigationBarThemeData(
-          height: 62,
-          backgroundColor: Colors.white,
-          indicatorColor: _accentSoft,
-        ),
-        dialogTheme: DialogThemeData(
-          backgroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-        ),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(
-            backgroundColor: _ink,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
-            minimumSize: const Size(48, 48),
-          ),
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: Colors.white,
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: const BorderSide(color: _border),
-          ),
-        ),
-      ),
+      theme: lightAppTheme,
+      darkTheme: darkAppTheme,
+      themeMode: _themeMode,
       home: api == null
           ? const Scaffold(
               body: SafeArea(
@@ -207,7 +199,13 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
               onSession: (value) => unawaited(_useSession(value)),
             )
           : session.status == DeviceStatus.active
-          ? _Inbox(api: api, session: session, onLogout: _logout)
+          ? _Inbox(
+              api: api,
+              session: session,
+              themeMode: _themeMode,
+              onAppearanceChanged: _changeAppearance,
+              onLogout: _logout,
+            )
           : _DeviceGate(
               api: api,
               session: session,
@@ -230,7 +228,11 @@ class _Brand extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [
-      const Icon(Icons.trip_origin, color: _accent, size: 25),
+      Icon(
+        Icons.trip_origin,
+        color: Theme.of(context).colorScheme.primary,
+        size: 25,
+      ),
       const SizedBox(width: 10),
       Flexible(
         child: Text(
@@ -750,7 +752,12 @@ class _DeviceGateState extends State<_DeviceGate> {
               ?.copyWith(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 12),
-        const Text('此设备需要完成验证才能访问会话。', style: TextStyle(color: _muted)),
+        Text(
+          '此设备需要完成验证才能访问会话。',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
         if (_message != null) _Status(_message!, error: _failed),
         const SizedBox(height: 20),
         FilledButton(
@@ -799,12 +806,18 @@ class _Status extends StatelessWidget {
       margin: const EdgeInsets.only(top: 8),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: error ? const Color(0xffffedea) : _accentSoft,
+        color: error
+            ? Theme.of(context).colorScheme.errorContainer
+            : Theme.of(context).colorScheme.primaryContainer,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(
         message,
-        style: TextStyle(color: error ? const Color(0xff831c1e) : _accentInk),
+        style: TextStyle(
+          color: error
+              ? Theme.of(context).colorScheme.onErrorContainer
+              : Theme.of(context).colorScheme.onPrimaryContainer,
+        ),
       ),
     ),
   );
@@ -814,10 +827,14 @@ class _Inbox extends StatefulWidget {
   const _Inbox({
     required this.api,
     required this.session,
+    required this.themeMode,
+    required this.onAppearanceChanged,
     required this.onLogout,
   });
   final ImApi api;
   final Session session;
+  final ThemeMode themeMode;
+  final Future<bool> Function(ThemeMode) onAppearanceChanged;
   final VoidCallback onLogout;
 
   @override
@@ -835,6 +852,12 @@ enum _ChatFilter {
   final String label;
 }
 
+String _themeModeLabel(ThemeMode mode) => switch (mode) {
+  ThemeMode.system => '跟随系统',
+  ThemeMode.light => '浅色',
+  ThemeMode.dark => '深色',
+};
+
 class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   int _tab = 0;
   late Future<JsonObject> _rows = _load();
@@ -842,8 +865,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   final _chatSearch = TextEditingController();
   _ChatFilter _chatFilter = _ChatFilter.all;
   Future<JsonObject>? _results;
+  final _invitingContacts = <String>{};
   Future<JsonObject>? _settingsProfile;
-  bool _loadingMoreRows = false;
+  Future<JsonObject>? _pagingSource;
+  bool _openingContactChat = false;
   bool _creatingGroup = false;
   int _listGeneration = 0;
   RealtimeSession? _realtime;
@@ -940,7 +965,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     unawaited(
       api.conversations(session).then((online) {
         if (mounted && _tab == 0 && generation == _listGeneration) {
-          setState(() => _rows = Future.value(online));
+          setState(() {
+            _rows = Future.value(online);
+          });
         }
       }, onError: (Object _) {}),
     );
@@ -1024,7 +1051,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         ),
       ),
     );
-    if (mounted) await _reload();
+    if (mounted && _tab == 0) await _reload();
   }
 
   String _profileLabel(JsonObject row) => _usernameLabel(
@@ -1032,14 +1059,23 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     fallback: _usernameLabel(row['username']),
   );
 
-  Future<void> _openContactChat(JsonObject row, String mode) =>
-      _action(() async {
-        final user = stringField(row, 'user_id');
-        final id = await api.openDirect(session, user, encryptionMode: mode);
-        if (mounted) {
-          await _chat(id, _profileLabel(row), peer: user, encryptionMode: mode);
-        }
-      }, '会话已更新');
+  Future<void> _openContactChat(JsonObject row, String mode) async {
+    if (_openingContactChat) return;
+    _openingContactChat = true;
+    try {
+      final user = stringField(row, 'user_id');
+      final id = await api.openDirect(session, user, encryptionMode: mode);
+      if (mounted && _tab == 1 && ModalRoute.of(context)?.isCurrent == true) {
+        await _chat(id, _profileLabel(row), peer: user, encryptionMode: mode);
+      }
+    } on ImApiError catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+    } finally {
+      _openingContactChat = false;
+    }
+  }
 
   Future<void> _openProfile([String? user, JsonObject? contact]) async {
     final message = await Navigator.of(context).push<bool>(
@@ -1056,7 +1092,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     if (message == true && contact != null) {
       await _openContactChat(contact, 'CLOUD');
     } else if (user == null && _tab == 2) {
-      setState(() => _settingsProfile = api.userProfile(session));
+      setState(() {
+        _settingsProfile = api.userProfile(session);
+      });
     }
   }
 
@@ -1072,19 +1110,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           updates: _realtime?.updates,
           openConversation: (room) {
             Navigator.of(context).pop();
-            final channel = room['type'] == 'CHANNEL';
             unawaited(
               _chat(
                 stringField(room, 'conversation_id'),
                 '${room['topic_title'] ?? room['name']}',
                 group: true,
                 encryptionMode: 'CLOUD',
-                room: {
-                  ...room,
-                  'can_send':
-                      room['role'] != 'MEMBER' ||
-                      !channel && room['members_can_send'] == true,
-                },
+                room: {...room, 'can_send': _canSendInRoom(room)},
               ),
             );
           },
@@ -1238,10 +1270,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   Future<void> _contactAction(String user, String operation) async {
-    final confirmed = await _confirmOperation(context, operation);
+    final remove = operation == '移除好友';
+    final confirmed = await _confirmOperation(
+      context,
+      operation,
+      action: remove ? '移除' : '拉黑',
+      detail: remove ? '移除后，重新建立好友关系需要再次发送好友申请。' : '拉黑后，你们无法互发好友申请或私聊消息。',
+      destructive: true,
+    );
     if (!confirmed || !mounted) return;
     await _action(() async {
-      if (operation == '移除好友') {
+      if (remove) {
         await api.removeContact(session, user);
       } else {
         await api.setBlocked(session, user, true);
@@ -1250,28 +1289,35 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     }, '已${operation}');
   }
 
-  Future<void> _loadMoreRows(JsonObject current) async {
-    final token = current['next_page_token'];
-    if (_loadingMoreRows || token is! String || token.isEmpty) return;
+  Future<void> _loadMoreRows(JsonObject current, String token) async {
+    final tab = _tab;
     final source = _rows;
-    setState(() => _loadingMoreRows = true);
+    if (identical(_pagingSource, source)) return;
+    setState(() {
+      _pagingSource = source;
+    });
     try {
-      final tail = await api.conversations(session, page: token);
-      if (!mounted || _tab != 0 || !identical(source, _rows)) return;
+      final tail = tab == 0
+          ? await api.conversations(session, page: token)
+          : await api.contacts(session, page: token);
+      if (!mounted || _tab != tab || !identical(source, _rows)) return;
+      final key = tab == 0 ? 'conversation_id' : 'user_id';
       final rows = {
         for (final row in [...resultItems(current), ...resultItems(tail)])
-          row['conversation_id']: row,
+          row[key]: row,
       };
       setState(() {
         _rows = Future.value({...tail, 'items': rows.values.toList()});
       });
     } on ImApiError catch (error) {
-      if (mounted && _tab == 0 && identical(source, _rows)) {
+      if (mounted && _tab == tab && identical(source, _rows)) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(error.message)));
       }
     } finally {
-      if (mounted) setState(() => _loadingMoreRows = false);
+      if (mounted && identical(_pagingSource, source)) {
+        setState(() => _pagingSource = null);
+      }
     }
   }
 
@@ -1298,15 +1344,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.white,
+    backgroundColor: Theme.of(context).colorScheme.surface,
     appBar: AppBar(
       centerTitle: false,
-      title: Row(
-        children: [
-          const Icon(Icons.trip_origin, color: _accent, size: 22),
-          const SizedBox(width: 8),
-          Text(['会话', '联系人', '设置'][_tab]),
-        ],
+      title: Text(
+        ['会话', '联系人', '设置'][_tab],
+        style: Theme.of(context).textTheme.titleLarge
+            ?.copyWith(fontWeight: FontWeight.w600),
       ),
       actions: [
         if (_tab == 0)
@@ -1341,10 +1385,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         onPressed: () => setState(_chatSearch.clear),
                         icon: const Icon(Icons.close),
                       ),
-                fillColor: _ground,
+                fillColor: Theme.of(context).colorScheme.surfaceContainerLow,
               ),
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             DefaultTabController(
               length: _ChatFilter.values.length,
               initialIndex: _chatFilter.index,
@@ -1352,8 +1396,11 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 isScrollable: true,
                 tabAlignment: TabAlignment.start,
                 indicatorSize: TabBarIndicatorSize.label,
-                labelColor: _accentInk,
-                unselectedLabelColor: _muted,
+                labelColor: Theme.of(context).colorScheme.primary,
+                dividerColor: Theme.of(context).colorScheme.outlineVariant,
+                unselectedLabelColor: Theme.of(context)
+                    .colorScheme
+                    .onSurfaceVariant,
                 onTap: (index) =>
                     setState(() => _chatFilter = _ChatFilter.values[index]),
                 tabs: [
@@ -1362,37 +1409,47 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 ],
               ),
             ),
+            const SizedBox(height: 4),
           ],
           if (_tab == 1) ...[
             TextField(
               controller: _query,
               textInputAction: TextInputAction.search,
-              onSubmitted: (_) => _search(),
+              onChanged: (_) => setState(() => _results = null),
+              onSubmitted: (_) => unawaited(_search()),
               decoration: InputDecoration(
                 labelText: '搜索用户名或用户 ID',
-                suffixIcon: IconButton(
-                  tooltip: '搜索',
-                  onPressed: _search,
-                  icon: const Icon(Icons.search),
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_query.text.isNotEmpty)
+                      IconButton(
+                        tooltip: '清空用户搜索',
+                        onPressed: () => setState(() {
+                          _query.clear();
+                          _results = null;
+                        }),
+                        icon: const Icon(Icons.close),
+                      ),
+                    IconButton(
+                      tooltip: '搜索',
+                      onPressed: _query.text.trim().isEmpty ? null : _search,
+                      icon: const Icon(Icons.search),
+                    ),
+                  ],
                 ),
               ),
             ),
-            if (_results != null)
+            if (_results case final results?) ...[
+              _sectionTitle('搜索结果'),
               _Rows(
-                rows: _results!,
+                key: ObjectKey(results),
+                rows: results,
                 empty: '未找到用户',
-                builder: (row) => ListTile(
-                  title: Text(_profileLabel(row)),
-                  onTap: () => _openProfile(stringField(row, 'user_id')),
-                  trailing: TextButton(
-                    onPressed: () => _action(
-                      () => api.invite(session, stringField(row, 'user_id')),
-                      '申请已提交',
-                    ),
-                    child: const Text('添加'),
-                  ),
-                ),
+                onRetry: _search,
+                builder: (row) => _contactTile(row, search: results),
               ),
+            ],
             const SizedBox(height: 6),
             _settingsTile(Icons.mail_outline, '好友申请', () {
               unawaited(
@@ -1401,23 +1458,26 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 ),
               );
             }),
+            if (_results != null) _sectionTitle('已有联系人'),
           ],
           if (_tab == 2) ..._settings(),
           if (_tab != 2)
             _Rows(
               key: ValueKey(_tab),
               rows: _rows,
+              onRetry: _reload,
               transform: _tab == 0 ? _filterChats : null,
-              footer: _tab == 0
-                  ? (page) => page['next_page_token'] is String
-                        ? TextButton(
-                            onPressed: _loadingMoreRows
-                                ? null
-                                : () => _loadMoreRows(page),
-                            child: Text(_loadingMoreRows ? '正在加载…' : '加载更多'),
-                          )
-                        : const SizedBox.shrink()
-                  : null,
+              footer: (page) {
+                final token = page['next_page_token'];
+                if (token is! String || token.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                final loading = identical(_pagingSource, _rows);
+                return TextButton(
+                  onPressed: loading ? null : () => _loadMoreRows(page, token),
+                  child: Text(loading ? '正在加载…' : '加载更多'),
+                );
+              },
               empty: [
                 _chatFilter != _ChatFilter.all ||
                         _chatSearch.text.trim().isNotEmpty
@@ -1434,6 +1494,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                     final title = _conversationTitle(row);
                     final unread = (row['unread_count'] as num? ?? 0).toInt();
                     return ListTile(
+                      key: ValueKey(id),
+                      minTileHeight: 68,
                       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                       leading: _ChatAvatar(
                         title,
@@ -1482,8 +1544,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                                 ),
                                 decoration: BoxDecoration(
                                   color: row['muted'] == true
-                                      ? _ground
-                                      : _accent,
+                                      ? Theme.of(context)
+                                            .colorScheme
+                                            .surfaceContainerLow
+                                      : Theme.of(context).colorScheme.primary,
                                   borderRadius: BorderRadius.circular(16),
                                 ),
                                 child: Text(
@@ -1492,8 +1556,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                                   style: TextStyle(
                                     fontSize: 12,
                                     color: row['muted'] == true
-                                        ? _muted
-                                        : Colors.white,
+                                        ? Theme.of(context)
+                                              .colorScheme
+                                              .onSurfaceVariant
+                                        : Theme.of(context)
+                                              .colorScheme
+                                              .onPrimary,
                                   ),
                                 ),
                               ),
@@ -1520,20 +1588,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                             ),
                     );
                   case 1:
-                    return ListTile(
-                      leading: _ChatAvatar(
-                        _profileLabel(row),
-                        photo: _peerPhoto(api, session, row['user_id']),
-                      ),
-                      title: Text(_profileLabel(row)),
-                      trailing: IconButton(
-                        tooltip: '联系人操作',
-                        icon: const Icon(Icons.more_horiz, size: 18),
-                        onPressed: () => _showContactOptions(row),
-                      ),
-                      onLongPress: () => _showContactOptions(row),
-                      onTap: () => _openContactChat(row, 'CLOUD'),
-                    );
+                    return _contactTile(row);
                   default:
                     return const SizedBox.shrink();
                 }
@@ -1543,8 +1598,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       ),
     ),
     bottomNavigationBar: DecoratedBox(
-      decoration: const BoxDecoration(
-        border: Border(top: BorderSide(color: _border)),
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+        ),
       ),
       child: NavigationBar(
         selectedIndex: _tab,
@@ -1552,17 +1609,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.chat_bubble_outline),
-            selectedIcon: Icon(Icons.chat_bubble, color: _accentInk),
+            selectedIcon: Icon(Icons.chat_bubble),
             label: '会话',
           ),
           NavigationDestination(
             icon: Icon(Icons.people_outline),
-            selectedIcon: Icon(Icons.people, color: _accentInk),
+            selectedIcon: Icon(Icons.people),
             label: '联系人',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings, color: _accentInk),
+            selectedIcon: Icon(Icons.settings),
             label: '设置',
           ),
         ],
@@ -1570,20 +1627,80 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _settingsTile(IconData icon, String title, VoidCallback onTap) =>
-      ListTile(
-        leading: Icon(icon),
-        title: Text(title),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: onTap,
-      );
+  Widget _settingsTile(
+    IconData icon,
+    String title,
+    VoidCallback onTap, {
+    String? detail,
+  }) => ListTile(
+    leading: Icon(icon),
+    title: Text(title),
+    subtitle: detail == null ? null : Text(detail),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: onTap,
+  );
 
-  void _search() {
+  Widget _sectionTitle(String label) => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+    child: Semantics(
+      header: true,
+      child: Text(label, style: Theme.of(context).textTheme.titleSmall),
+    ),
+  );
+
+  Widget _contactTile(JsonObject row, {Future<JsonObject>? search}) {
+    final user = stringField(row, 'user_id');
+    final title = _profileLabel(row);
+    final username = row['username'];
+    final inviting = _invitingContacts.contains(user);
+    return ListTile(
+      key: ValueKey(user),
+      leading: _ChatAvatar(title, photo: _peerPhoto(api, session, user)),
+      title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: username is String && username.isNotEmpty && username != title
+          ? Text('@$username', maxLines: 1, overflow: TextOverflow.ellipsis)
+          : null,
+      trailing: search == null
+          ? IconButton(
+              tooltip: '联系人操作',
+              icon: const Icon(Icons.more_horiz, size: 18),
+              onPressed: () => _showContactOptions(row),
+            )
+          : TextButton(
+              onPressed: inviting ? null : () => _inviteContact(user, search),
+              child: Text(inviting ? '提交中…' : '添加'),
+            ),
+      onLongPress: search == null ? () => _showContactOptions(row) : null,
+      onTap: search == null
+          ? () => _openContactChat(row, 'CLOUD')
+          : () {
+              if (identical(search, _results)) unawaited(_openProfile(user));
+            },
+    );
+  }
+
+  Future<void> _search() async {
     final query = _query.text.trim();
-    if (query.isNotEmpty) {
-      setState(() {
-        _results = api.searchUser(session, query);
-      });
+    if (query.isEmpty) return;
+    final search = api.searchUser(session, query);
+    setState(() {
+      _results = search;
+    });
+    try {
+      await search;
+    } on Exception {
+      // The search results show the error inline.
+    }
+  }
+
+  Future<void> _inviteContact(String user, Future<JsonObject> search) async {
+    if (!identical(search, _results) || _invitingContacts.contains(user))
+      return;
+    setState(() => _invitingContacts.add(user));
+    try {
+      await _action(() => api.invite(session, user), '申请已提交');
+    } finally {
+      if (mounted) setState(() => _invitingContacts.remove(user));
     }
   }
 
@@ -1639,11 +1756,97 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     if (mounted) await _reload();
   }
 
+  Future<void> _chooseAppearance() async {
+    final selected = await showModalBottomSheet<ThemeMode>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      builder: (sheet) {
+        final theme = Theme.of(sheet);
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text('外观设置', style: theme.textTheme.titleMedium),
+                ),
+                for (final mode in ThemeMode.values)
+                  ListTile(
+                    leading: Icon(switch (mode) {
+                      ThemeMode.system => Icons.brightness_auto_outlined,
+                      ThemeMode.light => Icons.light_mode_outlined,
+                      ThemeMode.dark => Icons.dark_mode_outlined,
+                    }),
+                    title: Text(_themeModeLabel(mode)),
+                    selected: mode == widget.themeMode,
+                    selectedTileColor: theme.colorScheme.primaryContainer,
+                    selectedColor: theme.colorScheme.onPrimaryContainer,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    trailing: mode == widget.themeMode
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () => Navigator.pop(sheet, mode),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (selected == null || !mounted) return;
+    final saved = await widget.onAppearanceChanged(selected);
+    if (!saved && mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已切换主题，未能保存本设备的主题偏好。')));
+    }
+  }
+
+  Widget _usageSettings(_Calls? calls) {
+    final showCalls = calls?.enabled == true;
+    if (!showCalls && !api.supportsOfflineCache) {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionTitle('通话与存储'),
+        if (calls != null && showCalls)
+          _settingsTile(Icons.call_outlined, '通话记录', () {
+            Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) => _CallHistory(
+                  calls,
+                  (record) => _chat(
+                    stringField(record, 'conversation_id'),
+                    stringField(record, 'title'),
+                    group: record['kind'] == 'GROUP',
+                    peer: record['peer_user_id'] as String?,
+                    encryptionMode: 'CLOUD',
+                  ),
+                ),
+              ),
+            );
+          }),
+        if (api.supportsOfflineCache)
+          _settingsTile(Icons.storage_outlined, '清理媒体缓存', () {
+            unawaited(_action(() => api.clearMediaCache(session), '已清理媒体缓存'));
+          }),
+      ],
+    );
+  }
+
   List<Widget> _settings() => [
     Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Material(
-        color: _accentSoft,
+        color: Theme.of(context).colorScheme.primaryContainer,
         borderRadius: BorderRadius.circular(14),
         child: FutureBuilder<JsonObject>(
           future: _settingsProfile,
@@ -1659,9 +1862,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
               ),
               title: Text(
                 profile == null ? '个人资料' : _profileLabel(profile),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
-              subtitle: username is String ? Text('@$username') : null,
+              subtitle: username is String
+                  ? Text(
+                      '@$username',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    )
+                  : null,
               trailing: const Icon(Icons.chevron_right),
               onTap: () => _openProfile(),
             );
@@ -1669,28 +1880,14 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         ),
       ),
     ),
-    if (_calls case final calls?)
-      ListenableBuilder(
-        listenable: calls,
-        builder: (context, _) => calls.enabled
-            ? _settingsTile(Icons.call_outlined, '通话记录', () {
-                Navigator.of(context).push<void>(
-                  MaterialPageRoute(
-                    builder: (_) => _CallHistory(
-                      calls,
-                      (record) => _chat(
-                        stringField(record, 'conversation_id'),
-                        stringField(record, 'title'),
-                        group: record['kind'] == 'GROUP',
-                        peer: record['peer_user_id'] as String?,
-                        encryptionMode: 'CLOUD',
-                      ),
-                    ),
-                  ),
-                );
-              })
-            : const SizedBox.shrink(),
-      ),
+    _sectionTitle('外观'),
+    _settingsTile(
+      Icons.palette_outlined,
+      '主题',
+      _chooseAppearance,
+      detail: _themeModeLabel(widget.themeMode),
+    ),
+    _sectionTitle('账号与安全'),
     _settingsTile(Icons.devices_outlined, '登录设备', () {
       unawaited(
         _openDirectoryPage(_DevicesPage(api, session, _realtime?.updates)),
@@ -1724,10 +1921,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         () => _openRecoveryCode(context, api, session),
       ),
     ],
-    if (api.supportsOfflineCache)
-      _settingsTile(Icons.storage_outlined, '清理媒体缓存', () {
-        unawaited(_action(() => api.clearMediaCache(session), '已清理媒体缓存'));
-      }),
+    if (_calls case final calls?)
+      ListenableBuilder(
+        listenable: calls,
+        builder: (context, _) => _usageSettings(calls),
+      )
+    else
+      _usageSettings(null),
     const Divider(height: 24),
     ListTile(
       leading: const Icon(Icons.logout),
@@ -1786,7 +1986,9 @@ class _BlockedUsersState extends State<_BlockedUsers> {
 
   Future<void> _refresh() async {
     final future = _load();
-    setState(() => _rows = future);
+    setState(() {
+      _rows = future;
+    });
     try {
       await future;
     } on ImApiError {
@@ -1834,7 +2036,7 @@ class _BlockedUsersState extends State<_BlockedUsers> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('黑名单')),
-    backgroundColor: Colors.white,
+    backgroundColor: Theme.of(context).colorScheme.surface,
     body: RefreshIndicator(
       onRefresh: _refresh,
       child: ListView(
@@ -1870,7 +2072,10 @@ class _BlockedUsersState extends State<_BlockedUsers> {
 }
 
 class _ApprovalDialog extends StatefulWidget {
-  const _ApprovalDialog();
+  const _ApprovalDialog({this.deviceName, this.fingerprint});
+  final String? deviceName;
+  final String? fingerprint;
+
   @override
   State<_ApprovalDialog> createState() => _ApprovalDialogState();
 }
@@ -1881,10 +2086,23 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: const Text('联调批准设备'),
-    content: TextField(
-      autofocus: true,
-      decoration: const InputDecoration(labelText: '待验证设备显示的验证 ID'),
-      onChanged: (value) => setState(() => _verification = value.trim()),
+    scrollable: true,
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (widget.deviceName case final name?)
+          Text('批准设备 $name', style: Theme.of(context).textTheme.titleSmall),
+        const Text('请在待验证设备上核对授权资料，再输入验证 ID。'),
+        if (widget.fingerprint case final fingerprint?)
+          SelectableText('指纹 · $fingerprint'),
+        const SizedBox(height: 12),
+        TextField(
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '待验证设备显示的验证 ID'),
+          onChanged: (value) => setState(() => _verification = value.trim()),
+        ),
+      ],
     ),
     actions: [
       TextButton(
@@ -1903,6 +2121,12 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
 
 String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}) =>
     value is String && value.isNotEmpty ? value : fallback;
+
+bool _canSendInRoom(JsonObject room) => switch (room['role']) {
+  'OWNER' || 'ADMIN' => true,
+  'MEMBER' => room['type'] == 'GROUP' && room['members_can_send'] == true,
+  _ => false,
+};
 
 String _conversationTitle(JsonObject row) =>
     row['type'] == 'GROUP' || row['type'] == 'CHANNEL'
@@ -1934,27 +2158,31 @@ class _ChatAvatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     final pending = photo;
     if (pending != null) {
       return FutureBuilder<Uint8List?>(
         future: pending,
         builder: (context, snapshot) => _avatar(
+          colors,
           snapshot.connectionState == ConnectionState.done
               ? snapshot.data
               : null,
         ),
       );
     }
-    return _avatar(bytes);
+    return _avatar(colors, bytes);
   }
 
-  Widget _avatar(Uint8List? image) {
+  Widget _avatar(ColorScheme colors, Uint8List? image) {
     final label = title.trim();
     return ExcludeSemantics(
       child: CircleAvatar(
         radius: radius,
-        backgroundColor: group ? const Color(0xfff1e8ed) : _accentSoft,
-        foregroundColor: _accentInk,
+        backgroundColor: group
+            ? colors.surfaceContainerLow
+            : colors.primaryContainer,
+        foregroundColor: group ? colors.onSurface : colors.onPrimaryContainer,
         foregroundImage: image == null ? null : MemoryImage(image),
         onForegroundImageError: image == null ? null : (_, _) {},
         child: channel
@@ -1987,12 +2215,14 @@ class _Rows extends StatelessWidget {
     required this.builder,
     this.footer,
     this.transform,
+    this.onRetry,
   });
   final Future<JsonObject> rows;
   final String empty;
   final Widget Function(JsonObject) builder;
   final Widget Function(JsonObject)? footer;
   final Iterable<JsonObject> Function(Iterable<JsonObject>)? transform;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) => FutureBuilder<JsonObject>(
@@ -2003,9 +2233,16 @@ class _Rows extends StatelessWidget {
       }
       if (state.hasError) {
         final error = state.error;
-        return _Status(
-          error is ImApiError ? error.message : '无法加载，请刷新重试。',
-          error: true,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _Status(
+              error is ImApiError ? error.message : '无法加载，请刷新重试。',
+              error: true,
+            ),
+            if (onRetry != null)
+              TextButton(onPressed: onRetry, child: const Text('重试')),
+          ],
         );
       }
       final data = state.data;
@@ -2023,14 +2260,17 @@ class _Rows extends StatelessWidget {
               child: Text(
                 empty,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: _muted),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
           for (final row in visible) ...[
             builder(row),
             const Divider(height: 1),
           ],
-          if (footer != null) footer!(data),
+          if (footer != null && state.connectionState == ConnectionState.done)
+            footer!(data),
         ],
       );
     },
@@ -2106,6 +2346,7 @@ class _ConversationState extends State<_Conversation>
   Future<JsonObject?>? _mentionMembers;
   bool _composerHasText = false;
   late JsonObject? _room = widget.room;
+  int _roomRefreshGeneration = 0;
   JsonObject? _reply;
   bool get _channel => _room?['type'] == 'CHANNEL';
   bool get _manager => const {'OWNER', 'ADMIN'}.contains(_room?['role']);
@@ -2385,6 +2626,7 @@ class _ConversationState extends State<_Conversation>
         data['group_id'] == _groupId) {
       if (data['visible'] == false) {
         setState(() {
+          _roomRefreshGeneration++;
           _room = {...?_room, 'can_send': false, 'pinned_message_id': null};
           _messageIndex.clear();
           _messageChanges.clear();
@@ -2478,22 +2720,20 @@ class _ConversationState extends State<_Conversation>
   Future<void> _refreshRoom() async {
     final id = _groupId;
     if (id == null) return;
+    final generation = ++_roomRefreshGeneration;
     try {
       final room = await widget.api.groupDetail(widget.session, id);
-      if (mounted)
-        setState(() {
-          _mentionMembers = _mentionToken() == null
-              ? null
-              : _loadMentionMembers(id);
-          _room = {
-            ...room,
-            'can_send':
-                room['role'] != 'MEMBER' ||
-                room['type'] == 'GROUP' && room['members_can_send'] == true,
-          };
-        });
+      if (!mounted || generation != _roomRefreshGeneration) return;
+      setState(() {
+        _mentionMembers = _mentionToken() == null
+            ? null
+            : _loadMentionMembers(id);
+        _room = {...room, 'can_send': _canSendInRoom(room)};
+      });
     } on ImApiError catch (error) {
-      if (mounted && error.status == 404)
+      if (mounted &&
+          generation == _roomRefreshGeneration &&
+          error.status == 404)
         setState(() {
           _room = {...?_room, 'can_send': false, 'pinned_message_id': null};
           _messageIndex.clear();
@@ -2724,7 +2964,7 @@ class _ConversationState extends State<_Conversation>
 
   Future<void> _showMessageActions(JsonObject row) async {
     final available = row['content_state'] != 'RECALLED';
-    final timestamp = DateTime.tryParse(row['committed_at'] as String? ?? '');
+    final timestamp = _messageTimestamp(row);
     final recall =
         (_isOwnMessage(row) || _manager) &&
         available &&
@@ -2735,7 +2975,10 @@ class _ConversationState extends State<_Conversation>
       if (!_channel &&
           _discussionPost == null &&
           _groupId != null &&
+          _fixture &&
           _canSend &&
+          _pending == null &&
+          !_sending &&
           available)
         _choice('reply', '回复', Icons.reply),
       if (_manager && available) ...[
@@ -2757,6 +3000,7 @@ class _ConversationState extends State<_Conversation>
     switch (choice) {
       case 'reply':
         setState(() => _reply = row);
+        _composerFocus.requestFocus();
       case 'pin':
       case 'edit':
         await _manageRoomMessage(row, choice);
@@ -2896,7 +3140,7 @@ class _ConversationState extends State<_Conversation>
   }
 
   Widget _mentionOptions(String query) => Material(
-    color: Colors.white,
+    color: Theme.of(context).colorScheme.surface,
     child: ConstrainedBox(
       constraints: const BoxConstraints(maxHeight: 156),
       child: FutureBuilder<JsonObject?>(
@@ -2938,29 +3182,46 @@ class _ConversationState extends State<_Conversation>
     ),
   );
 
-  Widget _messageTile(JsonObject row) {
+  DateTime? _messageTimestamp(JsonObject row) {
+    final value = row['committed_at'];
+    return value is String ? DateTime.tryParse(value)?.toLocal() : null;
+  }
+
+  String _messageAuthor(JsonObject row, {required bool own}) {
+    final sender = row['sender_user_id'];
+    return _usernameLabel(
+      row['sender_username'],
+      fallback: own
+          ? '我'
+          : !widget.group && sender != null && sender == widget.peer
+          ? widget.title
+          : '用户名暂不可用',
+    );
+  }
+
+  Widget _messageTile(JsonObject row, DateTime? timestamp) {
     final content = _message(row);
     final own = !_channel && _isOwnMessage(row);
+    final sender = row['sender_user_id'];
+    final author = _messageAuthor(row, own: own);
+    final groupAuthor = widget.group && !_channel && !own && sender is String;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final width = MediaQuery.sizeOf(context).width;
+    final bubbleWidth = min(
+      max(0.0, width - 28) * (width < 760 ? 0.82 : 0.72),
+      560.0,
+    );
     String? receipt;
-    if (row['content_state'] != 'RECALLED') {
+    if (own && row['content_state'] != 'RECALLED') {
+      final seq = _sequence(row);
       if (row['read_by_peer'] == true ||
-          (own && _sequence(row) <= _peerReadThrough)) {
+          (seq > BigInt.zero && seq <= _peerReadThrough)) {
         receipt = '已读';
       } else if (row['delivered_at'] != null) {
         receipt = '已送达';
       }
     }
-    final sender = row['sender_user_id'];
-    final caption =
-        receipt ??
-        _usernameLabel(
-          row['sender_username'],
-          fallback: own
-              ? '我'
-              : !widget.group && sender != null && sender == widget.peer
-              ? widget.title
-              : '用户名暂不可用',
-        );
     final attachment = _fixture
         ? FixtureAttachment.fromPayload(
             content,
@@ -2970,104 +3231,146 @@ class _ConversationState extends State<_Conversation>
                 : null,
           )
         : null;
-    final timestamp = DateTime.tryParse('${row['committed_at']}')?.toLocal();
     final time = timestamp == null
         ? null
         : MaterialLocalizations.of(context).formatTimeOfDay(
             TimeOfDay.fromDateTime(timestamp),
             alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
           );
+    final actions = IconButton(
+      tooltip: '消息操作',
+      onPressed: () => _showMessageActions(row),
+      icon: const Icon(Icons.more_horiz, size: 20),
+      color: colors.onSurfaceVariant,
+    );
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Row(
         mainAxisAlignment: own
             ? MainAxisAlignment.end
             : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (widget.group && !_channel && !own && sender is String) ...[
+          if (own) actions,
+          if (groupAuthor) ...[
             _ChatAvatar(
-              caption,
+              author,
               radius: 14,
               photo: _peerPhoto(widget.api, widget.session, sender),
             ),
             const SizedBox(width: 6),
           ],
           Flexible(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: own ? const Color(0xfff8e6ee) : Colors.white,
-                border: Border.all(color: const Color(0xffeee6ea)),
-                borderRadius: BorderRadius.only(
-                  topLeft: Radius.circular(own ? 14 : 4),
-                  topRight: Radius.circular(own ? 4 : 14),
-                  bottomLeft: const Radius.circular(14),
-                  bottomRight: const Radius.circular(14),
-                ),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (row['reply_message_id'] case final String reply)
-                      TextButton(
-                        onPressed: () => _showRoomMessage(reply),
-                        child: const Text('查看原消息'),
-                      ),
-                    if (attachment?.voiceDurationMs case final duration?)
-                      VoiceMessagePlayer(
-                        key: ValueKey(attachment!.id),
-                        durationMs: duration,
-                        waveform: attachment.waveform,
-                        playback: _voicePlayback,
-                        load: () => widget.api.downloadFixtureAttachment(
-                          widget.session,
-                          attachment,
-                        ),
-                      )
-                    else if (attachment != null)
-                      AttachmentMessage(
-                        key: ValueKey(attachment.id),
-                        attachment: attachment,
-                        api: widget.api,
-                        session: widget.session,
-                        inlinePlayback: _inlinePlayback,
-                      )
-                    else
-                      Text(
-                        content.startsWith(attachmentMarker)
-                            ? '附件详情不可用'
-                            : content,
-                      ),
-                    const SizedBox(height: 4),
-                    DefaultTextStyle(
-                      style: Theme.of(context).textTheme.labelSmall!
-                          .copyWith(color: _muted),
-                      child: Wrap(
-                        spacing: 6,
-                        children: [
-                          Text(caption),
-                          if (time != null) Text(time),
-                          if (row['edited_at'] != null) const Text('已编辑'),
-                        ],
-                      ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: bubbleWidth),
+              child: GestureDetector(
+                onLongPress: () => _showMessageActions(row),
+                excludeFromSemantics: true,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: own ? colors.primaryContainer : colors.surface,
+                    border: Border.all(color: colors.outlineVariant),
+                    borderRadius: BorderRadius.only(
+                      topLeft: Radius.circular(own ? 12 : 4),
+                      topRight: Radius.circular(own ? 4 : 12),
+                      bottomLeft: const Radius.circular(12),
+                      bottomRight: const Radius.circular(12),
                     ),
-                    if (_channel &&
-                        _room?['discussion_group_id'] != null &&
-                        row['content_state'] != 'RECALLED')
-                      TextButton.icon(
-                        onPressed: () =>
-                            _openDiscussion(stringField(row, 'message_id')),
-                        icon: const Icon(Icons.chat_bubble_outline, size: 16),
-                        label: const Text('评论'),
-                      ),
-                  ],
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (groupAuthor)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              author,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: colors.primary,
+                              ),
+                            ),
+                          ),
+                        if (row['reply_message_id'] case final String reply)
+                          TextButton(
+                            onPressed: () => _showRoomMessage(reply),
+                            child: const Text('查看原消息'),
+                          ),
+                        if (attachment?.voiceDurationMs case final duration?)
+                          VoiceMessagePlayer(
+                            key: ValueKey(attachment!.id),
+                            durationMs: duration,
+                            waveform: attachment.waveform,
+                            playback: _voicePlayback,
+                            load: () => widget.api.downloadFixtureAttachment(
+                              widget.session,
+                              attachment,
+                            ),
+                          )
+                        else if (attachment != null)
+                          AttachmentMessage(
+                            key: ValueKey(attachment.id),
+                            attachment: attachment,
+                            api: widget.api,
+                            session: widget.session,
+                            inlinePlayback: _inlinePlayback,
+                          )
+                        else
+                          Text(
+                            content.startsWith(attachmentMarker)
+                                ? '附件详情不可用'
+                                : content,
+                            style: theme.textTheme.bodyLarge?.copyWith(
+                              height: 1.5,
+                            ),
+                          ),
+                        if (!groupAuthor ||
+                            time != null ||
+                            receipt != null ||
+                            row['edited_at'] != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: DefaultTextStyle(
+                              style: theme.textTheme.bodySmall!.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                              child: Wrap(
+                                spacing: 8,
+                                children: [
+                                  if (!groupAuthor && receipt == null)
+                                    Text(author),
+                                  if (time != null) Text(time),
+                                  if (receipt != null) Text(receipt),
+                                  if (row['edited_at'] != null)
+                                    const Text('已编辑'),
+                                ],
+                              ),
+                            ),
+                          ),
+                        if (_channel &&
+                            _room?['discussion_group_id'] != null &&
+                            row['content_state'] != 'RECALLED')
+                          TextButton.icon(
+                            onPressed: () =>
+                                _openDiscussion(stringField(row, 'message_id')),
+                            icon: const Icon(
+                              Icons.chat_bubble_outline,
+                              size: 16,
+                            ),
+                            label: const Text('评论'),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
+          if (!own) actions,
         ],
       ),
     );
@@ -3077,8 +3380,13 @@ class _ConversationState extends State<_Conversation>
     if (!_historyLoaded) {
       return SliverToBoxAdapter(
         child: _historyError == null
-            ? const LinearProgressIndicator()
-            : _Status(_historyError!, error: true),
+            ? const LinearProgressIndicator(semanticsLabel: '正在加载消息')
+            : Column(
+                children: [
+                  _Status(_historyError!, error: true),
+                  TextButton(onPressed: _refresh, child: const Text('重试加载消息')),
+                ],
+              ),
       );
     }
     if (_messages.isEmpty) {
@@ -3104,14 +3412,107 @@ class _ConversationState extends State<_Conversation>
           );
         }
         final row = _messages[index];
+        final timestamp = _messageTimestamp(row);
+        final previous = index + 1 < _messages.length
+            ? _messageTimestamp(_messages[index + 1])
+            : null;
         return KeyedSubtree(
           key: ValueKey(row['message_id'] as String),
-          child: GestureDetector(
-            onLongPress: () => _showMessageActions(row),
-            child: _messageTile(row),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (timestamp != null &&
+                  !DateUtils.isSameDay(timestamp, previous))
+                _messageDateSeparator(context, timestamp),
+              _messageTile(row, timestamp),
+            ],
           ),
         );
       },
+    );
+  }
+
+  Widget _messageDateSeparator(BuildContext context, DateTime date) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.only(top: 4, bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          MaterialLocalizations.of(context).formatFullDate(date),
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _replyPreview(JsonObject selection) {
+    final row = _messageIndex[selection['message_id']];
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final content = row == null ? '原消息不可用' : _message(row);
+    final summary = content.startsWith(attachmentMarker) ? '附件消息' : content;
+    final author = row == null
+        ? null
+        : _messageAuthor(row, own: _isOwnMessage(row));
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: 12),
+          child: Row(
+            children: [
+              Icon(Icons.reply, size: 20, color: colors.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        author == null ? '回复消息' : '回复 $author',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelLarge,
+                      ),
+                      Text(
+                        summary,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '取消回复',
+                onPressed: _sending || _pending != null
+                    ? null
+                    : () {
+                        setState(() => _reply = null);
+                        _composerFocus.requestFocus();
+                      },
+                icon: const Icon(Icons.close),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -3162,8 +3563,7 @@ class _ConversationState extends State<_Conversation>
       if (scoped case final room?) {
         await _openScopedRoom({
           ...room,
-          'can_send':
-              room['role'] != 'MEMBER' || room['members_can_send'] == true,
+          'can_send': _canSendInRoom(room),
         }, stringField(room, 'topic_title'));
       } else {
         await _refreshRoom();
@@ -3242,8 +3642,9 @@ class _ConversationState extends State<_Conversation>
                             : '秘密聊天（联调）',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelSmall
-                            ?.copyWith(color: _muted),
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
                       ),
                     ],
                   ),
@@ -3345,8 +3746,12 @@ class _ConversationState extends State<_Conversation>
                   end: 16,
                   bottom: 12,
                   child: Material(
-                    shape: const CircleBorder(side: BorderSide(color: _border)),
-                    color: Colors.white,
+                    shape: CircleBorder(
+                      side: BorderSide(
+                        color: Theme.of(context).colorScheme.outlineVariant,
+                      ),
+                    ),
+                    color: Theme.of(context).colorScheme.surface,
                     child: IconButton(
                       tooltip: '回到最新消息',
                       onPressed: () => _historyScroll.jumpTo(0),
@@ -3376,24 +3781,32 @@ class _ConversationState extends State<_Conversation>
                   value: _uploadPercent == null ? null : _uploadPercent! / 100,
                   color: kind == '文件'
                       ? Theme.of(context).colorScheme.onSurfaceVariant
-                      : _accent,
+                      : Theme.of(context).colorScheme.primary,
                 ),
               ],
             ),
           ),
-        if (_reply case final reply?)
-          TextButton(
-            onPressed: () => setState(() => _reply = null),
-            child: Text('回复 ${reply['sender_username'] ?? '消息'} · 取消'),
+        if (_reply case final reply? when _canSend) _replyPreview(reply),
+        if (_pending != null && !_sending && _canSend)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+            child: Semantics(
+              liveRegion: true,
+              child: const Text('消息待确认，可使用原请求重试。'),
+            ),
           ),
         if (_mentionQuery case final query?
             when _fixture && _canSend && _mentionToken() != null)
           _mentionOptions(query),
         if (_fixture && _canSend)
           DecoratedBox(
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              border: Border(top: BorderSide(color: _border)),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              border: Border(
+                top: BorderSide(
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                ),
+              ),
             ),
             child: SafeArea(
               top: false,
@@ -3425,9 +3838,11 @@ class _ConversationState extends State<_Conversation>
                         minLines: 1,
                         maxLines: 5,
                         maxLength: 2000,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           hintText: '输入消息',
-                          fillColor: _ground,
+                          fillColor: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerLow,
                           counterText: '',
                         ),
                       ),
@@ -3436,7 +3851,6 @@ class _ConversationState extends State<_Conversation>
                       const SizedBox(width: 6),
                       FilledButton(
                         onPressed: _sending ? null : () => _send(),
-                        style: FilledButton.styleFrom(backgroundColor: _accent),
                         child: Text(
                           _sending
                               ? '发送中…'
@@ -3450,6 +3864,17 @@ class _ConversationState extends State<_Conversation>
                     ],
                   ],
                 ),
+              ),
+            ),
+          )
+        else if (!_canSend)
+          SafeArea(
+            top: false,
+            minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+            child: Text(
+              _channel ? '你可以阅读此频道的消息' : '当前无法在此群聊发送消息',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
             ),
           ),

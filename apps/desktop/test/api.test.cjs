@@ -115,6 +115,81 @@ test('desktop moderation actions use the authenticated REST contract', async t =
   ]);
 });
 
+test('desktop contacts, requests and devices accept opaque cursors and requests support cancellation', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    if (request.url === '/healthz') return data({ fixture_mode: true });
+    if (request.url === '/v1/auth/login') return data(active);
+    requests.push([request.method, request.url, body, request.headers.authorization]);
+    return data({});
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  await api.list({ kind: 'contacts', pageToken: 'a+/=' });
+  await api.list({ kind: 'inbox', pageToken: 'b+/=' });
+  await api.list({ kind: 'outgoing', pageToken: 'c+/=' });
+  await api.list({ kind: 'devices', pageToken: 'd+/=' });
+  await api.decide({ requestId: 'request_1', decision: 'CANCEL' });
+  assert.deepEqual(requests, [
+    ['GET', '/v1/contacts?page_token=a%2B%2F%3D', undefined, 'Bearer secret-access'],
+    ['GET', '/v1/friend-requests?direction=INBOUND&page_token=b%2B%2F%3D', undefined, 'Bearer secret-access'],
+    ['GET', '/v1/friend-requests?direction=OUTBOUND&state=PENDING&page_token=c%2B%2F%3D', undefined, 'Bearer secret-access'],
+    ['GET', '/v1/devices?page_token=d%2B%2F%3D', undefined, 'Bearer secret-access'],
+    ['POST', '/v1/friend-requests/request_1/decision', { decision: 'CANCEL' }, 'Bearer secret-access'],
+  ]);
+});
+
+test('desktop approves another device with the verification ID shown on that device', async t => {
+  const requests = [];
+  const api = await start(t, (request, body, data) => {
+    if (request.url === '/healthz') return data({ fixture_mode: true });
+    if (request.url === '/v1/auth/login') return data(active);
+    requests.push([request.method, request.url, body, request.headers.authorization]);
+    if (request.url === '/v1/auth/device-challenges') return data({ challenge_id: 'challenge_1', nonce: 'bm9uY2U=' }, 201);
+    return data({ device_id: 'dev_2', status: 'ACTIVE' });
+  });
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  await assert.rejects(api.approve({ deviceId: 'dev_2' }), { code: 'REQUEST_INVALID' });
+  assert.deepEqual(await api.approve({ deviceId: 'dev_2', verificationId: 'verification_2' }),
+    { device_id: 'dev_2', status: 'ACTIVE' });
+  assert.deepEqual(requests, [
+    ['POST', '/v1/auth/device-challenges', { purpose: 'APPROVE_DEVICE', device_id: 'dev_2' }, undefined],
+    ['POST', '/v1/devices/dev_2/verify', {
+      verification_id: 'verification_2', approval_proof: { challenge_id: 'challenge_1', payload: 'bm9uY2U=' },
+    }, 'Bearer secret-access'],
+  ]);
+});
+
+test('device activation cannot update a desktop session after logout', async t => {
+  let beginActivation;
+  let finishActivation;
+  const started = new Promise(resolve => { beginActivation = resolve; });
+  const released = new Promise(resolve => { finishActivation = resolve; });
+  const saved = [];
+  const api = await start(t, async (request, _body, data) => {
+    if (request.url === '/healthz') return data({ fixture_mode: true });
+    if (request.url === '/v1/auth/login') return data({ ...active, device_status: 'PENDING_VERIFICATION' });
+    if (request.url === '/v1/auth/device-challenges') return data({ challenge_id: 'challenge_1', nonce: 'bm9uY2U=' }, 201);
+    if (request.url === '/v1/devices/dev_1/verification') {
+      beginActivation();
+      await released;
+      return data({ status: 'ACTIVE', verification_id: 'verification_1' });
+    }
+    return data(null, 204);
+  }, undefined, options => new DesktopApi({ ...options, deviceStore: {
+    ...options.deviceStore, set: async (_key, device) => { saved.push(device); },
+  } }));
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  const canceled = assert.rejects(api.activate(), { code: 'AUTH_REQUIRED' });
+  await started;
+  try {
+    await api.logout();
+  } finally {
+    finishActivation();
+  }
+  await canceled;
+  assert.deepEqual(saved, []);
+});
+
 test('development traces report HTTP metadata without credentials, queries or resource IDs', async t => {
   const traces = [];
   const api = await start(t, (request, _body, data) => {

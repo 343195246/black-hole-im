@@ -282,33 +282,44 @@ class DesktopApi {
   async activate() {
     if (!this.#session) throw new DesktopError('AUTH_REQUIRED', 401);
     if (this.#session.device_status === 'ACTIVE') return this.#sessionView();
-    await this.#fixtureEndpoint();
+    const generation = this.#sessionGeneration;
     const deviceId = id(this.#session.device_id);
+    const phone = this.#loginPhone;
+    await this.#fixtureEndpoint();
+    const proof = await this.#proof('REGISTER_DEVICE', deviceId);
+    if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     const verification = await this.#request('/v1/devices/' + deviceId + '/verification', { method: 'PUT', auth: true, body: {
       public_identity: randomBytes(32).toString('base64'),
-      device_proof: await this.#proof('REGISTER_DEVICE', deviceId),
+      device_proof: proof,
     } });
+    if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
+    await this.#deviceStore.set(this.#deviceKey(phone), deviceId);
+    if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     this.#session.device_status = verification.status;
-    await this.#deviceStore.set(this.#deviceKey(this.#loginPhone), deviceId);
     this.#saveSession();
-    return { ...this.#sessionView(), verification_id: verification.verification_id };
+    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at };
   }
 
   async verification() {
+    const generation = this.#sessionGeneration;
     const deviceId = id(this.#session?.device_id);
     const verification = await this.#request('/v1/devices/' + deviceId + '/verification', { auth: true });
+    if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     this.#session.device_status = verification.status;
     this.#saveSession();
-    return { ...this.#sessionView(), verification_id: verification.verification_id };
+    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at };
   }
 
-  async approve(deviceId) {
+  async approve({ deviceId, verificationId }) {
+    const target = id(deviceId);
+    const verification = id(verificationId);
+    const generation = this.#sessionGeneration;
     await this.#fixtureEndpoint();
-    const path = '/v1/devices/' + id(deviceId);
-    const request = await this.#request(path + '/verification', { auth: true });
-    return this.#request(path + '/verify', { method: 'POST', auth: true, body: {
-      verification_id: id(request.verification_id),
-      approval_proof: await this.#proof('APPROVE_DEVICE', deviceId),
+    const proof = await this.#proof('APPROVE_DEVICE', target);
+    if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
+    return this.#request('/v1/devices/' + target + '/verify', { method: 'POST', auth: true, body: {
+      verification_id: verification,
+      approval_proof: proof,
     } });
   }
 
@@ -408,7 +419,7 @@ class DesktopApi {
       devices: '/v1/devices',
       blocks: '/v1/blocks',
     };
-    if (typeof section === 'object' && ['conversations', 'blocks', 'outgoing'].includes(section?.kind) &&
+    if (typeof section === 'object' && ['conversations', 'contacts', 'blocks', 'inbox', 'outgoing', 'devices'].includes(section?.kind) &&
         typeof section.pageToken === 'string' && section.pageToken.length <= 4096) {
       const path = paths[section.kind];
       return this.#request(path + (path.includes('?') ? '&' : '?') +
@@ -605,7 +616,7 @@ class DesktopApi {
   }
 
   decide({ requestId, decision }) {
-    if (!['ACCEPT', 'REJECT'].includes(decision)) throw new DesktopError('REQUEST_INVALID');
+    if (!['ACCEPT', 'REJECT', 'CANCEL'].includes(decision)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/friend-requests/' + id(requestId) + '/decision', {
       method: 'POST', auth: true, body: { decision },
     });

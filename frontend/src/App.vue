@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref } from 'vue';
 import Icon from './Icon.vue';
 import ServiceConfiguration from './ServiceConfiguration.vue';
 import { describeError, liveApi } from './api.js';
+import './review-workspace.css';
 
 const statuses = [
   ['PENDING', '待处理'],
@@ -19,6 +20,7 @@ let api = liveApi;
 let appLabels = {};
 let queueRequest;
 let detailRequest;
+let evidenceRequest;
 let listScroll = 0;
 let reportsStarted = false;
 const session = ref(null);
@@ -40,16 +42,24 @@ const modeHref = computed(() => '?' + new URLSearchParams({
 }));
 const smallDetail = ref(false);
 const menu = ref(false);
+const menuButton = ref(null);
+const menuNav = ref(null);
+const pageHeading = ref(null);
+const queueRegion = ref(null);
+const evidenceButton = ref(null);
 const connecting = ref(true);
 const queueBusy = ref(false);
 const detailBusy = ref(false);
 const evidenceBusy = ref(false);
 const saving = ref(false);
+const signingOut = ref(false);
 const notice = ref('');
 const connectionError = ref('');
 const queueError = ref('');
 const detailError = ref('');
+const evidenceError = ref('');
 const actionError = ref('');
+const accountError = ref('');
 const needsLogin = ref(false);
 const detailHeading = ref(null);
 const permissions = computed(() => session.value?.grants.find(grant => grant.app_id === appId.value)?.permissions ?? []);
@@ -63,6 +73,7 @@ const filtered = computed(() => {
   return rows.value.filter(row => (status.value === 'ALL' || row.status === status.value)
     && (!query || row.report_id.toLowerCase().includes(query) || row.reason?.toLowerCase().includes(query)));
 });
+const isFiltered = computed(() => status.value !== 'ALL' || Boolean(search.value.trim()));
 const decisions = computed(() => {
   if (!canResolve.value) return [];
   if (detail.value?.status === 'PENDING') return [['IN_REVIEW', '开始审核']];
@@ -74,11 +85,17 @@ const date = new Intl.DateTimeFormat('zh-CN', {
 });
 const stamp = (value) => value ? date.format(new Date(value)) : '—';
 
+function clearEvidence() {
+  evidenceRequest?.abort();
+  evidence.value = null;
+  evidenceBusy.value = false;
+  evidenceError.value = '';
+}
+
 function clearDetail() {
   detailRequest?.abort();
   detail.value = null;
-  evidence.value = null;
-  evidenceBusy.value = false;
+  clearEvidence();
   detailBusy.value = false;
   detailError.value = '';
   actionError.value = '';
@@ -87,16 +104,24 @@ function clearDetail() {
   decision.value = '';
 }
 
+function clearSession() {
+  queueRequest?.abort();
+  queueBusy.value = false;
+  session.value = null;
+  appId.value = '';
+  selected.value = '';
+  rows.value = [];
+  cursor.value = null;
+  smallDetail.value = false;
+  clearDetail();
+}
+
 function fail(error, target) {
   if (error.status !== 401) {
     target.value = describeError(error);
     return;
   }
-  session.value = null;
-  selected.value = '';
-  rows.value = [];
-  cursor.value = null;
-  clearDetail();
+  clearSession();
   needsLogin.value = true;
   connectionError.value = '请登录运营后台以查看举报。';
 }
@@ -122,6 +147,7 @@ async function loadQueue(append = false) {
   queueRequest = controller;
   queueError.value = '';
   if (!append) {
+    listScroll = 0;
     selected.value = '';
     rows.value = [];
     cursor.value = null;
@@ -143,25 +169,39 @@ async function loadQueue(append = false) {
   }
 }
 
-async function openReport(id, focus = true) {
-  const phone = focus && window.matchMedia('(max-width: 760px)').matches;
-  if (phone && !smallDetail.value) listScroll = window.scrollY;
+function resetFilters() {
+  status.value = 'ALL';
+  search.value = '';
+}
+
+function changeApp() {
+  resetFilters();
+  void loadQueue();
+}
+
+const isNarrow = () => window.matchMedia('(max-width: 760px)').matches;
+
+async function openReport(id, focus = true, keyboard = false) {
+  const narrow = focus && isNarrow();
+  if (narrow && !smallDetail.value) listScroll = window.scrollY;
   clearDetail();
   selected.value = id;
   if (focus) smallDetail.value = true;
   const controller = new AbortController();
   detailRequest = controller;
   detailBusy.value = true;
+  if (narrow || keyboard) {
+    await nextTick();
+    if (controller.signal.aborted) return;
+    if (narrow) window.scrollTo(0, 0);
+    detailHeading.value?.focus({ preventScroll: true });
+  }
   try {
     const result = await api.detail(appId.value, id, controller.signal);
     if (controller.signal.aborted) return;
     detail.value = result;
     note.value = result.status === 'IN_REVIEW' ? (result.resolution_note || '') : '';
     decision.value = decisions.value[0]?.[0] || '';
-    if (phone) {
-      await nextTick();
-      detailHeading.value?.focus();
-    }
   } catch (error) {
     if (!controller.signal.aborted) fail(error, detailError);
   } finally {
@@ -170,37 +210,55 @@ async function openReport(id, focus = true) {
 }
 
 async function backToQueue() {
+  clearEvidence();
   smallDetail.value = false;
   await nextTick();
-  document.querySelector('.report-row[aria-current="true"]')?.focus({ preventScroll: true });
+  const trigger = queueRegion.value?.querySelector('[aria-current="true"]');
+  (trigger || queueRegion.value)?.focus({ preventScroll: true });
   window.scrollTo(0, listScroll);
 }
 
+function escapeDetail() {
+  if (smallDetail.value && !menu.value && isNarrow()) void backToQueue();
+}
+
 async function readEvidence() {
+  if (evidenceBusy.value || !canEvidence.value || !detail.value?.has_evidence) return;
+  const controller = new AbortController();
+  evidenceRequest = controller;
   evidenceBusy.value = true;
-  actionError.value = '';
-  const controller = detailRequest;
+  evidenceError.value = '';
   try {
     const result = await api.evidence(appId.value, selected.value, controller.signal);
     if (!controller.signal.aborted) evidence.value = result.evidence_text;
   } catch (error) {
-    if (!controller.signal.aborted) fail(error, actionError);
+    if (!controller.signal.aborted) fail(error, evidenceError);
   } finally {
     if (!controller.signal.aborted) evidenceBusy.value = false;
   }
 }
 
+async function hideEvidence() {
+  clearEvidence();
+  await nextTick();
+  evidenceButton.value?.focus();
+}
+
 async function save() {
-  if (!decisions.value.some(([key]) => key === decision.value) || !note.value.trim()) return;
+  if (saving.value || signingOut.value || !decisions.value.some(([key]) => key === decision.value) || !note.value.trim()) return;
+  const reviewSession = session.value;
   saving.value = true;
   actionError.value = '';
   try {
     const result = await api.review(appId.value, selected.value, {
       status: decision.value, resolution_note: note.value.trim(),
-    }, session.value.csrf_token);
+    }, reviewSession.csrf_token);
+    if (session.value !== reviewSession) return;
     rows.value = rows.value.map(row => row.report_id === result.report_id ? { ...row, ...result } : row);
-    await openReport(result.report_id, smallDetail.value);
+    await openReport(result.report_id, false);
+    if (session.value !== reviewSession || detail.value?.report_id !== result.report_id) return;
     notice.value = demo ? '演示处理结果已保存。' : '处理结果已保存。';
+    detailHeading.value?.focus();
   } catch (error) {
     fail(error, actionError);
   } finally {
@@ -209,16 +267,24 @@ async function save() {
 }
 
 async function signOut() {
-  actionError.value = '';
+  if (!session.value || signingOut.value || saving.value) return;
+  accountError.value = '';
+  signingOut.value = true;
   try {
     await api.signOut(session.value.csrf_token);
+    clearSession();
     window.location.reload();
   } catch (error) {
-    fail(error, actionError);
+    fail(error, accountError);
+  } finally {
+    signingOut.value = false;
   }
 }
 
-function show(page) {
+async function show(page) {
+  const changed = page !== screen.value;
+  if (changed && screen.value === 'queue') clearEvidence();
+  if (changed && page === 'queue') smallDetail.value = false;
   screen.value = page;
   menu.value = false;
   const target = new URL(location.href);
@@ -226,6 +292,23 @@ function show(page) {
   else target.searchParams.delete('section');
   history.replaceState(history.state, '', target);
   if (page !== 'services') void initializeReports();
+  await nextTick();
+  if (changed) window.scrollTo(0, 0);
+  pageHeading.value?.focus({ preventScroll: true });
+}
+
+function closeMenu(event) {
+  if (!menu.value) return;
+  event.stopPropagation();
+  menu.value = false;
+  menuButton.value?.focus();
+}
+
+async function toggleMenu() {
+  menu.value = !menu.value;
+  if (!menu.value) return;
+  await nextTick();
+  menuNav.value?.querySelector('[aria-current="page"]')?.focus();
 }
 
 async function initializeReports() {
@@ -245,129 +328,180 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="shell">
-    <a class="brand" href="/" aria-label="Black Hole IM 管理后台">
-      <span class="brand-mark" aria-hidden="true"><span></span></span>
-      <span><strong>Black Hole IM</strong><small>管理后台</small></span>
-    </a>
-
-    <header class="topbar">
-      <button class="icon-button menu-button" aria-label="导航菜单" :aria-expanded="menu" @click="menu = !menu"><Icon name="menu" /></button>
-      <span class="crumb">工作台 <Icon name="chevron" /> <strong>{{ pageTitle }}</strong></span>
-      <div class="top-actions">
-        <span v-if="demo" class="mode"><span></span>演示数据</span>
-        <a v-if="dev" class="quiet-link mode-link" :href="modeHref">{{ demo ? '查看接口模式' : '打开演示' }}<Icon name="arrow" /></a>
-        <button v-if="screen !== 'services' && session && !demo" class="button" :disabled="saving" @click="signOut">退出</button>
-      </div>
-    </header>
-
-    <aside class="sidebar" :class="{ open: menu }">
-      <nav aria-label="管理菜单">
-        <span class="nav-label">审核工作</span>
-        <button :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" />举报审核</button>
-        <button :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" />权限与会话</button>
-        <button :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" />服务配置</button>
-        <span class="nav-label tools-label">开发工具</span>
-        <a href="/docs" target="_blank" rel="noopener"><Icon name="book" />接口文档<Icon class="external" name="arrow" /></a>
+  <div class="admin-shell" @keydown.esc="closeMenu">
+    <aside class="admin-sidebar" :class="{ 'is-open': menu }">
+      <a class="admin-brand" href="/" aria-label="Black Hole IM 管理后台" title="Black Hole IM 管理后台">
+        <span class="admin-brand-mark" aria-hidden="true"><span></span></span>
+        <strong>Black Hole IM</strong>
+      </a>
+      <nav id="admin-menu" ref="menuNav" class="admin-nav" aria-label="管理菜单">
+        <button type="button" title="举报审核" :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" /><span>举报审核</span></button>
+        <button type="button" title="权限与会话" :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" /><span>权限与会话</span></button>
+        <button type="button" title="服务配置" :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" /><span>服务配置</span></button>
+        <a href="/docs" title="接口文档" target="_blank" rel="noopener"><Icon name="book" /><span>接口文档</span><Icon class="admin-external" name="arrow" /></a>
       </nav>
-      <div v-if="session && screen !== 'services'" class="identity">
-        <span class="avatar" aria-hidden="true">{{ demo ? '审' : session.subject_id.slice(0, 1).toUpperCase() }}</span>
-        <span><strong>{{ demo ? '演示审核员' : session.subject_id }}</strong><small>{{ activeApp }}</small></span>
+      <div v-if="session && screen !== 'services'" class="admin-identity">
+        <span class="admin-avatar" aria-hidden="true">{{ demo ? '审' : session.subject_id.slice(0, 1).toUpperCase() }}</span>
+        <span class="admin-identity-text"><strong>{{ demo ? '演示审核员' : session.subject_id }}</strong><small>{{ activeApp }}</small></span>
       </div>
     </aside>
 
-    <main class="sheet">
-      <header class="page-heading">
+    <header class="admin-topbar">
+      <div class="admin-topbar-title">
+        <button ref="menuButton" class="icon-button admin-menu-button" type="button" aria-label="导航菜单" aria-controls="admin-menu" :aria-expanded="menu" @click="toggleMenu"><Icon name="menu" /></button>
+        <span>运营后台</span>
+      </div>
+      <div class="admin-top-actions">
+        <span v-if="demo" class="admin-mode">演示数据</span>
+        <a v-if="dev" class="admin-mode-link" :href="modeHref">{{ demo ? '接口模式' : '打开演示' }}<Icon name="arrow" /></a>
+        <button v-if="screen !== 'services' && session && !demo" class="button" type="button" :disabled="saving || signingOut" @click="signOut">{{ signingOut ? '正在退出…' : '退出' }}</button>
+      </div>
+    </header>
+
+    <main class="admin-main" :data-review-detail="screen === 'queue' && smallDetail">
+      <header class="admin-page-heading">
         <div>
-          <h1>{{ pageTitle }}</h1>
-          <p v-if="screen === 'queue' && session && appId">当前应用已加载 <strong>{{ counts.PENDING }}</strong> 条待处理举报。</p>
-          <p v-else-if="screen === 'permissions' && session">查看运营身份和各应用的审核权限。</p>
+          <h1 ref="pageHeading" tabindex="-1">{{ pageTitle }}</h1>
+          <p v-if="screen === 'queue' && session && appId">
+            已加载 <strong>{{ rows.length }}</strong> 条举报，<strong>{{ counts.PENDING }}</strong> 条待处理
+          </p>
         </div>
-        <div v-if="screen !== 'services' && session && readable.length" class="page-actions">
-          <label class="app-select"><span>应用空间</span><select v-model="appId" aria-label="应用空间" :disabled="saving" @change="status = 'ALL'; search = ''; loadQueue()">
-            <option v-for="grant in readable" :key="grant.app_id" :value="grant.app_id">{{ appLabels[grant.app_id] || grant.app_id }}</option>
-          </select></label>
-          <button v-if="screen === 'queue'" class="icon-button refresh-button" aria-label="刷新队列" title="刷新队列" :disabled="queueBusy || saving" @click="loadQueue()"><Icon name="refresh" /></button>
+        <div v-if="screen === 'queue' && session && readable.length" class="admin-page-actions">
+          <label class="admin-app-select">
+            <span>应用空间</span>
+            <select v-model="appId" :disabled="saving || signingOut" @change="changeApp">
+              <option v-for="grant in readable" :key="grant.app_id" :value="grant.app_id">{{ appLabels[grant.app_id] || grant.app_id }}</option>
+            </select>
+          </label>
+          <button class="icon-button admin-refresh" type="button" aria-label="刷新队列" title="刷新队列" :disabled="queueBusy || saving || signingOut" @click="loadQueue()"><Icon name="refresh" /></button>
         </div>
       </header>
 
+      <p v-if="accountError && screen !== 'services'" class="inline-error admin-account-error" role="alert">{{ accountError }}</p>
       <ServiceConfiguration v-if="screen === 'services'" :demo="demo" />
-      <section v-else-if="!session" class="panel empty" aria-labelledby="connection-heading">
+      <section v-else-if="!session" class="panel admin-empty" aria-labelledby="connection-heading">
         <h2 id="connection-heading">运营会话</h2>
         <p v-if="connecting" role="status">正在连接审核服务…</p>
         <p v-else role="status">{{ connectionError }}</p>
         <a v-if="needsLogin" class="button primary" href="/admin/auth/login">使用运营账号登录</a>
-        <button v-else class="button" :disabled="connecting" @click="connect">重新连接</button>
+        <button v-else class="button" type="button" :disabled="connecting" @click="connect">重新连接</button>
       </section>
-      <section v-else-if="screen === 'permissions'" class="panel permission-panel" aria-labelledby="permission-heading">
-        <h2 id="permission-heading">应用权限</h2>
-        <dl class="metadata"><div><dt>运营身份</dt><dd class="identifier">{{ session.subject_id }}</dd></div><div><dt>会话有效期</dt><dd>{{ session.expires_at ? stamp(session.expires_at) + '（北京时间）' : '演示会话' }}</dd></div></dl>
-        <div v-if="!session.grants.length" class="empty">当前身份暂无应用授权。</div>
-        <div v-for="grant in session.grants" :key="grant.app_id" class="grant">
-          <strong>{{ appLabels[grant.app_id] || grant.app_id }}</strong>
-          <span>{{ grant.permissions.map(permission => permissionLabel[permission] || permission).join('、') || '暂无权限' }}</span>
-        </div>
+      <div v-else-if="screen === 'permissions'" class="admin-permissions">
+        <section class="panel admin-session" aria-labelledby="session-heading">
+          <h2 id="session-heading">当前会话</h2>
+          <dl class="review-metadata">
+            <div><dt>运营身份</dt><dd class="identifier">{{ session.subject_id }}</dd></div>
+            <div><dt>会话有效期</dt><dd>{{ session.expires_at ? stamp(session.expires_at) + '（北京时间）' : '演示会话' }}</dd></div>
+          </dl>
+        </section>
+        <section class="panel admin-grants" aria-labelledby="permission-heading">
+          <h2 id="permission-heading">应用权限</h2>
+          <p v-if="!session.grants.length" class="review-placeholder">当前身份暂无应用授权。</p>
+          <dl v-else class="admin-grant-list">
+            <div v-for="grant in session.grants" :key="grant.app_id">
+              <dt>{{ appLabels[grant.app_id] || grant.app_id }}</dt>
+              <dd>
+                <ul v-if="grant.permissions.length" class="admin-permission-list">
+                  <li v-for="permission in grant.permissions" :key="permission">{{ permissionLabel[permission] || permission }}</li>
+                </ul>
+                <span v-else>暂无权限</span>
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+      <section v-else-if="!appId" class="panel admin-empty" aria-labelledby="queue-empty-heading">
+        <h2 id="queue-empty-heading">审核队列</h2>
+        <p>当前账号没有可读取举报的应用授权。</p>
       </section>
-      <section v-else-if="!appId" class="panel empty" aria-labelledby="queue-empty-heading">
-        <h2 id="queue-empty-heading">审核队列</h2><p>当前账号没有可读取举报的应用授权。</p>
-      </section>
-      <div v-else class="workspace" :class="{ 'show-detail': smallDetail }">
-        <section class="queue panel" aria-labelledby="queue-heading">
-          <div class="queue-heading"><h2 id="queue-heading">审核队列</h2><span>已加载 {{ rows.length }} 条</span></div>
-          <div class="queue-tools">
-            <label class="search"><Icon name="search" /><input v-model="search" aria-label="搜索已加载的举报" placeholder="搜索举报编号"></label>
-            <div class="tabs" aria-label="筛选状态">
-              <button :aria-pressed="status === 'ALL'" @click="status = 'ALL'">全部</button>
-              <button v-for="[key, label] in statuses" :key="key" :aria-pressed="status === key" @click="status = key">{{ label }} <span>{{ counts[key] }}</span></button>
+      <div v-else class="review-workspace" :class="{ 'is-detail': smallDetail }">
+        <section ref="queueRegion" class="review-queue panel" aria-labelledby="queue-heading" :aria-busy="queueBusy" tabindex="-1">
+          <div class="review-queue-tools">
+            <div class="review-queue-heading">
+              <h2 id="queue-heading">审核队列</h2>
+              <span v-if="isFiltered" class="review-count">{{ filtered.length }} 条匹配</span>
+            </div>
+            <label class="review-search">
+              <Icon name="search" />
+              <input v-model="search" type="search" aria-label="搜索已加载的举报" placeholder="搜索已加载的举报编号或原因">
+            </label>
+            <div class="review-filters" role="group" aria-label="筛选状态">
+              <button type="button" :aria-pressed="status === 'ALL'" @click="status = 'ALL'">全部</button>
+              <button v-for="[key, label] in statuses" :key="key" type="button" :aria-pressed="status === key" @click="status = key">{{ label }}<span>{{ counts[key] }}</span></button>
             </div>
           </div>
-          <p v-if="queueError" class="inline-error" role="alert">{{ queueError }} <button class="text-button" @click="loadQueue()">重试</button></p>
-          <p v-if="queueBusy && !rows.length" class="list-empty" role="status">正在读取举报…</p>
-          <p v-else-if="!filtered.length && !queueError" class="list-empty">没有符合条件的已加载举报。</p>
-          <ul v-else class="reports">
+          <div v-if="queueError" class="review-list-state">
+            <p class="inline-error" role="alert">{{ queueError }}</p>
+            <button class="button" type="button" @click="loadQueue(rows.length > 0)">重试</button>
+          </div>
+          <p v-if="queueBusy && !rows.length" class="review-list-state" role="status">正在读取举报…</p>
+          <div v-else-if="!filtered.length && !queueError" class="review-list-state">
+            <p>{{ isFiltered ? '没有符合条件的已加载举报。' : '当前应用暂无举报。' }}</p>
+            <button v-if="isFiltered" class="button" type="button" @click="resetFilters">清除筛选</button>
+          </div>
+          <ul v-else-if="filtered.length" class="review-report-list">
             <li v-for="row in filtered" :key="row.report_id">
-              <button class="report-row" :class="{ selected: selected === row.report_id }" :aria-current="selected === row.report_id ? 'true' : undefined" :disabled="saving" @click="openReport(row.report_id)">
-                <span class="row-top"><span class="identifier">{{ row.report_id }}</span><time :datetime="row.updated_at">{{ stamp(row.updated_at) }}</time></span>
-                <span class="row-bottom"><span class="row-reason">{{ row.reason || '查看举报详情' }}</span><span class="status-label" :data-status="row.status">{{ statusLabel[row.status] || row.status }}</span></span>
+              <button class="review-report-row" type="button" :aria-current="selected === row.report_id ? 'true' : undefined" :disabled="saving || signingOut" @click="openReport(row.report_id, true, $event.detail === 0)">
+                <span class="review-row-summary">
+                  <span class="identifier">{{ row.report_id }}</span>
+                  <span class="status-label" :data-status="row.status">{{ statusLabel[row.status] || row.status }}</span>
+                </span>
+                <span class="review-row-reason">{{ row.reason || '查看举报详情' }}</span>
+                <time :datetime="row.updated_at">{{ stamp(row.updated_at) }}</time>
               </button>
             </li>
           </ul>
-          <footer v-if="cursor" class="queue-footer"><button class="text-button" :disabled="queueBusy" @click="loadQueue(true)">{{ queueBusy ? '加载中…' : '加载更多举报' }}</button></footer>
+          <footer v-if="cursor" class="review-queue-footer"><button class="button" type="button" :disabled="queueBusy || saving || signingOut" @click="loadQueue(true)">{{ queueBusy ? '加载中…' : '加载更多举报' }}</button></footer>
         </section>
 
-        <section class="detail panel" aria-labelledby="detail-heading">
-          <button class="text-button back-button" @click="backToQueue"><Icon name="left" />返回队列</button>
-          <div class="detail-heading">
-            <div><h2 id="detail-heading" ref="detailHeading" tabindex="-1">{{ detail ? (typeLabel[detail.target_type] || '举报') + '举报' : '举报详情' }}</h2><span v-if="selected" class="identifier detail-id">{{ selected }}</span></div>
-            <span v-if="detail" class="status-label" :data-status="detail.status">{{ statusLabel[detail.status] }}</span>
+        <section class="review-detail panel" aria-labelledby="detail-heading" @keydown.esc="escapeDetail">
+          <button class="button review-back" type="button" @click="backToQueue"><Icon name="left" />返回队列</button>
+          <header class="review-detail-heading">
+            <div>
+              <h2 id="detail-heading" ref="detailHeading" tabindex="-1">{{ detail ? (typeLabel[detail.target_type] || '内容') + '举报' : '举报详情' }}</h2>
+              <span v-if="selected" class="identifier">{{ selected }}</span>
+            </div>
+            <span v-if="detail" class="status-label" :data-status="detail.status">{{ statusLabel[detail.status] || detail.status }}</span>
+          </header>
+          <div v-if="detailBusy" class="review-placeholder" role="status">正在读取举报详情…</div>
+          <div v-else-if="detailError" class="review-placeholder">
+            <p class="inline-error" role="alert">{{ detailError }}</p>
+            <button class="button" type="button" @click="openReport(selected, false)">重试</button>
           </div>
-          <p v-if="detailBusy" class="inline-text" role="status">正在读取举报详情…</p>
-          <p v-else-if="detailError" class="inline-error" role="alert">{{ detailError }} <button class="text-button" @click="openReport(selected, false)">重试</button></p>
-          <p v-else-if="!detail" class="inline-text">选择队列中的举报查看详情。</p>
+          <p v-else-if="!detail" class="review-placeholder">请选择一条举报查看详情。</p>
           <template v-else>
-            <dl class="metadata">
+            <dl class="review-metadata">
               <div><dt>举报对象</dt><dd class="identifier">{{ detail.target_id }}</dd></div>
               <div><dt>举报人</dt><dd class="identifier">{{ detail.reporter_id }}</dd></div>
               <div><dt>更新时间（北京）</dt><dd>{{ stamp(detail.updated_at) }}</dd></div>
             </dl>
-            <section class="detail-section" aria-label="举报原因"><h3>举报原因</h3><p class="report-reason">{{ detail.reason }}</p></section>
-            <section class="detail-section evidence" aria-label="提交证据">
-              <div class="evidence-heading"><Icon name="lock" /><h3>提交证据</h3></div>
-              <pre v-if="evidence !== null" class="evidence-text">{{ evidence }}</pre>
-              <template v-else>
-                <p>{{ detail.has_evidence ? (canEvidence ? '举报人已主动共享证据。' : '当前账号没有证据查看权限。') : '举报人未提交附加证据。' }}</p>
-                <button v-if="detail.has_evidence && canEvidence" class="button" :disabled="evidenceBusy" @click="readEvidence">{{ evidenceBusy ? '读取中…' : '查看证据' }}</button>
-              </template>
+            <section class="review-section" aria-labelledby="reason-heading">
+              <h3 id="reason-heading">举报原因</h3>
+              <p class="review-text">{{ detail.reason }}</p>
             </section>
-            <form v-if="decisions.length" class="detail-section resolution" @submit.prevent="save">
-              <h3>审核处理</h3>
-              <div class="decision-grid">
-                <label>处理动作<select v-model="decision" :disabled="saving"><option v-for="[value, text] in decisions" :key="value" :value="value">{{ text }}</option></select></label>
-                <label>处理说明<textarea v-model="note" maxlength="1000" rows="2" :disabled="saving" placeholder="记录本次审核的依据"></textarea></label>
+            <section class="review-section review-evidence" aria-labelledby="evidence-heading">
+              <div class="review-evidence-header">
+                <h3 id="evidence-heading"><Icon name="lock" />提交证据</h3>
+                <button v-if="detail.has_evidence && canEvidence" ref="evidenceButton" class="button" type="button" :aria-expanded="evidence !== null" aria-controls="evidence-body" :disabled="evidenceBusy || saving || signingOut" @click="evidence === null ? readEvidence() : hideEvidence()">{{ evidenceBusy ? '读取中…' : evidence === null ? '查看证据' : '隐藏证据' }}</button>
               </div>
-              <footer><span class="note-count">{{ note.length }} / 1000</span><button class="button primary" type="submit" :disabled="saving || !note.trim()">{{ saving ? '正在保存…' : '保存处理结果' }}</button></footer>
+              <div id="evidence-body">
+                <pre v-if="evidence !== null" class="review-text">{{ evidence }}</pre>
+                <p v-else>{{ detail.has_evidence ? (canEvidence ? '举报人已主动共享证据。' : '当前账号没有证据查看权限。') : '举报人未提交附加证据。' }}</p>
+              </div>
+              <p v-if="evidenceError" class="inline-error" role="alert">{{ evidenceError }}</p>
+            </section>
+            <form v-if="decisions.length" class="review-section review-resolution" aria-labelledby="resolution-heading" @submit.prevent="save">
+              <h3 id="resolution-heading">审核处理</h3>
+              <div class="review-form">
+                <label>处理动作<select v-model="decision" :disabled="saving || signingOut"><option v-for="[value, text] in decisions" :key="value" :value="value">{{ text }}</option></select></label>
+                <label>处理说明<textarea v-model="note" required maxlength="1000" rows="3" :disabled="saving || signingOut" placeholder="记录本次审核的依据"></textarea></label>
+              </div>
+              <footer><span class="review-count">{{ note.length }} / 1000</span><button class="button primary" type="submit" :disabled="saving || signingOut || !note.trim()">{{ saving ? '正在保存…' : '保存处理结果' }}</button></footer>
             </form>
-            <section v-else class="detail-section" aria-label="处理记录"><h3>处理记录</h3><p class="report-reason">{{ detail.resolution_note || (canResolve ? '暂无处理说明。' : '当前账号没有审核处置权限。') }}</p></section>
+            <section v-else class="review-section review-resolution" aria-labelledby="record-heading">
+              <h3 id="record-heading">处理记录</h3>
+              <p class="review-text">{{ detail.resolution_note || (canResolve ? '暂无处理说明。' : '当前账号没有审核处置权限。') }}</p>
+            </section>
             <p v-if="notice" class="notice" role="status">{{ notice }}</p>
           </template>
           <p v-if="actionError" class="inline-error" role="alert">{{ actionError }}</p>

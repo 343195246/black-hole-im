@@ -5,6 +5,61 @@ const buttons = Array.from(document.querySelectorAll('.rail [data-section]'));
 const titles = { conversations: '会话', groups: '群组和频道', contacts: '联系人', blocks: '黑名单', inbox: '好友申请', devices: '登录设备', settings: '设置' };
 const sectionParents = { groups: 'conversations', inbox: 'contacts', blocks: 'settings', devices: 'settings' };
 const directoryScroll = new Map();
+const socialSections = {
+  contacts: ['contacts'],
+  inbox: ['inbox', 'outgoing'],
+  blocks: ['blocks'],
+};
+const socialPages = new Map();
+const socialActions = new Map();
+const pendingFriendRequests = new Map();
+const resolvedFriendRequests = new Set();
+const blockedUsers = new Set();
+let contactThreadReturn;
+let requestDirection = 'inbox';
+let directoryNavigation = 0;
+let contactOpenVersion = 0;
+let contactRevision = 0;
+let settingsProfileRevision = 0;
+const appearanceKey = 'blackhole.appearance.theme';
+const themeMode = element('theme-mode');
+let appearanceUnsaved = false;
+
+function applyTheme(mode) {
+  if (mode === 'light' || mode === 'dark') {
+    document.documentElement.dataset.theme = mode;
+    themeMode.value = mode;
+  } else {
+    delete document.documentElement.dataset.theme;
+    themeMode.value = 'system';
+  }
+}
+
+try {
+  applyTheme(localStorage.getItem(appearanceKey));
+} catch {
+  applyTheme('system');
+}
+themeMode.addEventListener('change', () => {
+  applyTheme(themeMode.value);
+  try {
+    localStorage.setItem(appearanceKey, themeMode.value);
+    appearanceUnsaved = false;
+    feedback('appearance-feedback');
+  } catch {
+    appearanceUnsaved = true;
+    feedback('appearance-feedback', '已切换主题，未能保存本设备的主题偏好。', true);
+  }
+});
+window.addEventListener('storage', event => {
+  if (appearanceUnsaved || event.key !== appearanceKey && event.key !== null) return;
+  try {
+    applyTheme(localStorage.getItem(appearanceKey));
+  } catch {
+    applyTheme(event.newValue);
+  }
+});
+
 const errors = {
   AUTH_REQUIRED: '请重新登录。',
   TOKEN_EXPIRED: '会话已过期，请重新登录。',
@@ -33,12 +88,13 @@ const errors = {
 };
 const state = {
   account: null, mode: { fixtures: false }, section: 'conversations', selected: null,
-  contacts: new Map(), messages: new Map(), view: 0, historyView: 0, before: null,
+  contacts: new Map(), messages: new Map(), view: 0, historyView: 0, before: undefined,
   latestRead: null, verification: null, searchQuery: '', retryDraft: null,
   conversationPage: null, conversationFilter: 'all', drafts: new Map(),
 };
 let sendingAllowed = false;
 let realtimeReady = false;
+let pagingConversationSource;
 const historyRequests = new Map();
 let viewer;
 let viewerVersion = 0;
@@ -168,6 +224,7 @@ function setAuth(view) {
   element('register-form').hidden = view !== 'register';
   updateSmsButton();
   element('verify-panel').hidden = view !== 'verify';
+  if (view !== 'verify') paintPendingDevice();
   element('toggle-auth').hidden = view === 'verify';
   element('auth-title').textContent = { login: '登录', register: '手机号注册', verify: '验证登录设备' }[view];
   element('toggle-auth').textContent = view === 'register' ? '返回登录' : '使用手机号注册';
@@ -189,8 +246,10 @@ function showAccount(result) {
     element('verification-label').textContent = !state.mode.fixtures ? '此构建尚未接入正式设备证明。' :
       result.verification_id && state.mode.fixtureProfile !== 'development'
         ? '请在另一台已授权设备上审核，然后查看状态。' : '验证此设备后，即可查看会话。';
+    paintPendingDevice(result);
     return;
   }
+  paintPendingDevice();
   element('auth').hidden = true;
   element('verify-panel').hidden = true;
   element('workspace').hidden = false;
@@ -266,6 +325,422 @@ function contactLabel(id) {
   return contact?.display_name || contact?.username || id;
 }
 
+function rememberContacts(page) {
+  if (!page.next_page_token) state.contacts.clear();
+  for (const item of page.items ?? []) state.contacts.set(item.user_id, item);
+}
+
+function rememberFriendRequest(request, direction) {
+  if (!request?.request_id) return;
+  const { request_id: id, sender_id: sender, target_user_id: target, state: status } = request;
+  if (status !== 'PENDING') {
+    resolvedFriendRequests.add(id);
+    if (resolvedFriendRequests.size > 128) resolvedFriendRequests.delete(resolvedFriendRequests.values().next().value);
+    for (const peer of [sender, target]) {
+      if (pendingFriendRequests.get(peer)?.id === id) pendingFriendRequests.delete(peer);
+    }
+    return;
+  }
+  if (!direction || resolvedFriendRequests.has(id)) return;
+  const peer = direction === 'inbox' ? sender : target;
+  if (peer) pendingFriendRequests.set(peer, { id, direction, expires: Date.parse(request.expires_at) });
+}
+
+function visibleSocialKinds() {
+  if (state.section === 'inbox') return [requestDirection];
+  return state.section === 'contacts' && state.searchQuery
+    ? ['search', 'contacts'] : socialSections[state.section] ?? [];
+}
+
+function freshSocialPage(kind) {
+  const page = {
+    account: state.account, items: new Map(), changes: new Map(),
+    next: null, loaded: false, pending: false, error: '',
+  };
+  if (kind === 'search') page.query = state.searchQuery;
+  socialPages.set(kind, page);
+  return page;
+}
+
+function reviseSocialItem(kind, id, value, existingOnly = false) {
+  const page = socialPages.get(kind);
+  if (!page) return;
+  const existing = page.items.get(id);
+  if (!value) page.items.delete(id);
+  else if (existing || !existingOnly) page.items.set(id, { ...existing, ...value });
+  if (page.pending) page.changes.set(id, { value, existingOnly });
+}
+
+async function refreshSocialDirectory(reuse) {
+  const kinds = state.section === 'inbox' ? socialSections.inbox : visibleSocialKinds();
+  const requests = kinds
+    .filter(kind => !reuse || !socialPages.has(kind))
+    .map(kind => [kind, freshSocialPage(kind)]);
+  if (state.section === 'contacts' && !socialPages.has('blocks')) {
+    requests.push(['blocks', freshSocialPage('blocks')]);
+  }
+  renderSocialDirectory();
+  await Promise.all(requests.map(([kind, page]) => loadSocialPage(kind, page)));
+}
+
+async function loadSocialPage(kind, page, more = false, recheck = false) {
+  if (page.pending || (more && !page.next)) return;
+  const current = () => page.account === state.account && socialPages.get(kind) === page;
+  page.pending = true;
+  page.error = '';
+  renderSocialDirectory();
+  try {
+    const result = kind === 'search'
+      ? await call('search', page.query)
+      : await call('list', more ? { kind, pageToken: page.next } : kind);
+    if (!current()) return;
+    const requests = kind === 'inbox' || kind === 'outgoing';
+    const incoming = new Map((result.items ?? []).map(item => [requests ? item.request_id : item.user_id, item]));
+    for (const [id, { value, existingOnly }] of page.changes) {
+      if (!value) incoming.delete(id);
+      else if (!existingOnly || incoming.has(id)) incoming.set(id, { ...incoming.get(id), ...value });
+    }
+    for (const [id, item] of incoming) page.items.set(id, item);
+    if (!recheck || !page.loaded) page.next = kind === 'search' ? null : result.next_page_token;
+    page.loaded = true;
+    if (kind === 'contacts') {
+      if (!more) rememberContacts({ items: page.items.values(), next_page_token: page.next });
+      else for (const item of incoming.values()) state.contacts.set(item.user_id, item);
+    } else if (kind === 'blocks') {
+      if (!more && !page.next) blockedUsers.clear();
+      for (const item of incoming.values()) blockedUsers.add(item.user_id);
+    } else if (requests) {
+      for (const item of incoming.values()) rememberFriendRequest(item, kind);
+      if (!page.next) {
+        for (const [peer, request] of pendingFriendRequests) {
+          if (request.direction === kind && !page.items.has(request.id)) pendingFriendRequests.delete(peer);
+        }
+      }
+    }
+  } catch (error) {
+    if (current()) {
+      page.error = errors[error.message] ?? '加载未完成，请重试。';
+      page.retry = { more, recheck };
+    }
+  } finally {
+    if (current()) {
+      page.pending = false;
+      page.changes.clear();
+      renderSocialDirectory();
+    }
+  }
+}
+
+const socialLabels = {
+  contacts: ['联系人', '暂无联系人。输入完整用户名或用户 ID 搜索。', '加载更多联系人'],
+  search: ['搜索结果', '没有匹配的用户。'],
+  inbox: ['收到的申请', '暂无收到的申请。', '加载更多收到的申请'],
+  outgoing: ['发出的待处理申请', '暂无发出的待处理申请。', '加载更多发出的申请'],
+  blocks: ['黑名单', '暂无拉黑用户。', '加载更多拉黑用户'],
+};
+
+function renderSocialDirectory() {
+  const kinds = visibleSocialKinds();
+  if (!kinds.length) return;
+  const list = element('directory-list');
+  const active = document.activeElement;
+  const focusKey = active?.dataset.socialFocus;
+  const top = list.scrollTop;
+  const panels = [];
+  if (state.section === 'inbox') {
+    const directions = node('div', 'conversation-filters social-request-filters');
+    directions.setAttribute('role', 'group');
+    directions.setAttribute('aria-label', '好友申请方向');
+    for (const [kind, label] of [['inbox', '收到的申请'], ['outgoing', '发出的申请']]) {
+      const control = node('button', '', label);
+      control.type = 'button';
+      control.dataset.socialFocus = 'direction:' + kind;
+      control.setAttribute('aria-pressed', String(kind === requestDirection));
+      control.addEventListener('click', () => {
+        if (kind === requestDirection) return;
+        directoryScroll.set('requests:' + requestDirection, list.scrollTop);
+        requestDirection = kind;
+        feedback('directory-feedback');
+        renderSocialDirectory();
+        list.scrollTop = directoryScroll.get('requests:' + kind) ?? 0;
+      });
+      directions.append(control);
+    }
+    panels.push(directions);
+  }
+  for (const kind of kinds) {
+    const page = socialPages.get(kind);
+    if (!page) continue;
+    const [label, empty, more] = socialLabels[kind];
+    const panel = node('section', 'social-panel');
+    panel.dataset.kind = kind;
+    panel.setAttribute('aria-label', label);
+    if (kind !== 'blocks' && (kind !== 'contacts' || state.searchQuery)) {
+      panel.append(node('h2', 'social-panel-title', label));
+    }
+    const content = node('div', 'social-content');
+    for (const item of page.items.values()) paintSocialItem(kind, item, content);
+    if (page.pending || page.error || (!page.items.size && page.loaded)) {
+      const status = node('p', 'social-state', page.error || (page.pending ? '加载中…' : empty));
+      status.dataset.error = String(Boolean(page.error));
+      status.setAttribute('role', 'status');
+      content.append(status);
+    }
+    if (page.next || page.error) {
+      const pager = node('button', 'social-pager', page.error ? '重试加载' : more);
+      pager.type = 'button';
+      pager.dataset.socialFocus = 'pager:' + kind;
+      pager.setAttribute('aria-disabled', String(page.pending));
+      pager.addEventListener('click', () => void loadSocialPage(
+        kind, page, page.error ? page.retry.more : true, page.error ? page.retry.recheck : false,
+      ));
+      content.append(pager);
+    }
+    panel.append(content);
+    panels.push(panel);
+  }
+  list.replaceChildren(...panels);
+  list.scrollTop = top;
+  if (focusKey) restoreDirectoryFocus(focusKey);
+}
+
+function restoreDirectoryFocus(key) {
+  const restored = key && element('directory-list').querySelector(`[data-social-focus="${CSS.escape(key)}"]:not(:disabled)`);
+  if (restored?.getClientRects().length) {
+    restored.focus({ preventScroll: true });
+    return;
+  }
+  if (key?.startsWith('pager:')) {
+    const kind = key.slice('pager:'.length);
+    const controls = element('directory-list').querySelectorAll(`.social-panel[data-kind="${CSS.escape(kind)}"] .social-row [data-social-focus]:not(:disabled)`);
+    const lastVisible = Array.from(controls).findLast(control => control.getClientRects().length);
+    if (lastVisible) {
+      lastVisible.focus();
+      return;
+    }
+  }
+  const fallback = state.section === 'contacts' ? element('search') : element('directory-title');
+  fallback.focus({ preventScroll: true });
+}
+
+function socialButton(label, key, operation, current, primary = false) {
+  const button = node('button', primary ? 'social-main-action primary' : '', label);
+  button.type = 'button';
+  button.dataset.socialFocus = key + ':' + label;
+  button.dataset.socialLock = key;
+  button.disabled = socialActions.has(key);
+  button.addEventListener('click', async () => {
+    if (!current() || socialActions.has(key)) return;
+    const focused = document.activeElement === button;
+    const lock = {};
+    socialActions.set(key, lock);
+    for (const control of document.querySelectorAll(`[data-social-lock="${CSS.escape(key)}"]`)) control.disabled = true;
+    feedback('directory-feedback');
+    try {
+      await operation(current);
+    } catch (error) {
+      if (current()) feedback('directory-feedback', errors[error.message] ?? '操作未完成，请重试。', true);
+    } finally {
+      if (socialActions.get(key) === lock) {
+        socialActions.delete(key);
+        renderSocialDirectory();
+        if (focused && current() && document.activeElement === document.body) {
+          restoreDirectoryFocus(button.dataset.socialFocus);
+        }
+      }
+    }
+  });
+  return button;
+}
+
+function paintSocialItem(kind, item, list) {
+  const account = state.account;
+  const section = state.section;
+  const navigation = directoryNavigation;
+  const source = socialPages.get(kind);
+  const current = () => account === state.account && section === state.section && navigation === directoryNavigation &&
+    (kind !== 'search' || source === socialPages.get('search')) &&
+    (section !== 'inbox' || kind === requestDirection);
+  const request = kind === 'inbox' || kind === 'outgoing';
+  const user = request ? (kind === 'inbox' ? item.sender_id : item.target_user_id) : item.user_id;
+  const key = request ? 'request:' + item.request_id : 'user:' + user;
+  const button = (label, operation, primary) => socialButton(label, key, operation, current, primary);
+  const name = item.display_name || (request ? (kind === 'inbox' ? item.sender_username : item.target_username) : item.username)
+    || contactLabel(user) || '用户名暂不可用';
+  const profile = node('div', 'row-primary');
+  profile.append(node('p', 'row-title', name));
+  const blocked = kind === 'blocks' || blockedUsers.has(user);
+  const stateLabel = request ? ({
+    PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', CANCELED: '已取消', EXPIRED: '已过期',
+  })[item.state] : blocked ? '已拉黑' : item.display_name && item.username ? '@' + item.username : '';
+  if (stateLabel) profile.append(node('p', 'meta', stateLabel));
+  const avatar = node('span', 'avatar');
+  setAvatar(avatar, name, false, blocked ? null : user);
+  const identity = node('div', 'social-identity');
+  identity.append(avatar, profile);
+  const entry = node('article', 'row social-row');
+  if (request) entry.dataset.requestId = item.request_id;
+  else entry.dataset.userId = user;
+  entry.append(identity);
+  const actions = node('div', 'social-actions');
+  const unblock = async stillCurrent => {
+    if (!await confirmAction('解除对 ' + name + ' 的拉黑？', {
+      label: '解除拉黑', detail: '解除后，能否私聊取决于当前好友关系。',
+    }) || !stillCurrent()) return;
+    await call('unblockContact', user);
+    if (state.account !== account) return;
+    blockedUsers.delete(user);
+    invalidatePeerAvatar(user);
+    reviseSocialItem('blocks', user, null);
+    if (stillCurrent()) feedback('directory-feedback', '已解除拉黑。');
+  };
+  if (request && item.state === 'PENDING') {
+    const decide = decision => async stillCurrent => {
+      if (decision === 'CANCEL' && !await confirmAction('取消好友申请？', {
+        label: '取消申请', detail: '取消后，对方无法接受这条申请。', destructive: true,
+      })) return;
+      if (!stillCurrent()) return;
+      const updated = await call('decide', { requestId: item.request_id, decision });
+      if (state.account !== account) return;
+      const status = { ACCEPT: 'ACCEPTED', REJECT: 'REJECTED', CANCEL: 'CANCELED' }[decision];
+      rememberFriendRequest(updated || { ...item, state: status }, kind);
+      reviseSocialItem(kind, item.request_id, kind === 'outgoing' ? null : { ...item, ...updated, state: status });
+      if (decision === 'ACCEPT') {
+        contactRevision++;
+        state.contacts.set(user, { user_id: user, username: name });
+        socialPages.delete('contacts');
+      }
+      if (stillCurrent()) feedback('directory-feedback', {
+        ACCEPT: '已接受好友申请。', REJECT: '已拒绝好友申请。', CANCEL: '已取消好友申请。',
+      }[decision]);
+    };
+    if (kind === 'outgoing') actions.append(button('取消申请', decide('CANCEL')));
+    else actions.append(button('接受', decide('ACCEPT'), true), button('拒绝', decide('REJECT')));
+  } else if (kind === 'blocks') {
+    actions.append(button('解除拉黑', unblock));
+  } else if (!request) {
+    const known = kind === 'contacts' || state.contacts.has(user);
+    const openContact = mode => async stillCurrent => {
+      const version = ++contactOpenVersion;
+      const conversation = await call('open', { userId: user, encryptionMode: mode });
+      if (!stillCurrent() || version !== contactOpenVersion) return;
+      contactThreadReturn = {
+        top: element('directory-list').scrollTop,
+        focus: key + (mode === 'CLOUD' ? ':云聊天' : ':更多操作'),
+      };
+      await openThread({ ...conversation, peer_user_id: user }, name);
+    };
+    if (blocked) actions.append(button('解除拉黑', unblock));
+    else if (known) actions.append(button('云聊天', openContact('CLOUD'), true));
+    else {
+      const pending = pendingFriendRequests.get(user);
+      if (pending && !(pending.expires <= Date.now())) {
+        actions.append(button(pending.direction === 'inbox' ? '查看收到的申请' : '查看发出的申请', async () => {
+          requestDirection = pending.direction;
+          await selectSection('inbox');
+          element('directory-title').focus({ preventScroll: true });
+        }));
+      } else {
+        actions.append(button('申请好友', async stillCurrent => {
+          const result = await call('requestFriend', user);
+          if (state.account !== account) return;
+          const direction = result.sender_id === user ? 'inbox' : 'outgoing';
+          rememberFriendRequest(result, direction);
+          socialPages.delete(direction);
+          if (stillCurrent()) feedback('directory-feedback', direction === 'inbox'
+            ? '已收到对方的申请，请在好友申请中处理。' : '好友申请已发送。');
+        }, true));
+      }
+    }
+    const menu = node('details', 'action-menu social-menu');
+    const summary = node('summary', '', '⋯');
+    summary.title = '更多操作';
+    summary.setAttribute('aria-label', '更多操作');
+    summary.dataset.socialFocus = key + ':更多操作';
+    const secondary = node('div', 'menu-items');
+    if (!blocked) secondary.append(button('资料', () => openProfile(user, summary)));
+    if (known && !blocked) secondary.append(button('秘密聊天（联调）', openContact('E2EE')));
+    if (known) secondary.append(button('移除好友', async stillCurrent => {
+      if (!await confirmAction('移除 ' + name + '？', {
+        label: '移除', destructive: true, detail: '移除后将停止后续私聊发送。重新建立好友关系需要再次发送好友申请。',
+      }) || !stillCurrent()) return;
+      await call('removeContact', user);
+      if (state.account !== account) return;
+      contactRevision++;
+      state.contacts.delete(user);
+      reviseSocialItem('contacts', user, null);
+      if (stillCurrent()) feedback('directory-feedback', '已移除好友。');
+    }));
+    if (!blocked) secondary.append(button('拉黑', async stillCurrent => {
+      if (!await confirmAction('拉黑 ' + name + '？', {
+        label: '拉黑', destructive: true, detail: '拉黑后，你们无法互发好友申请或私聊消息。',
+      }) || !stillCurrent()) return;
+      await call('blockContact', user);
+      if (state.account !== account) return;
+      blockedUsers.add(user);
+      pendingFriendRequests.delete(user);
+      invalidatePeerAvatar(user);
+      for (const changed of ['blocks', 'inbox', 'outgoing']) socialPages.delete(changed);
+      reviseSocialItem('search', user, null);
+      if (stillCurrent()) feedback('directory-feedback', '已拉黑。');
+    }));
+    secondary.append(button('举报', async () => openReport('USER', user, name)));
+    menu.append(summary, secondary);
+    actions.append(menu);
+  }
+  if (actions.childElementCount) entry.append(actions);
+  list.append(entry);
+}
+
+function updateSocialRelationship(event, data) {
+  if (event === 'contact.updated' && data.user_id) {
+    contactRevision++;
+    if (data.active && data.profile) {
+      state.contacts.set(data.user_id, data.profile);
+      reviseSocialItem('contacts', data.user_id, data.profile);
+      pendingFriendRequests.delete(data.user_id);
+    } else if (data.active === false) {
+      state.contacts.delete(data.user_id);
+      reviseSocialItem('contacts', data.user_id, null);
+    }
+    updateProfileActions();
+  } else if (event === 'block.updated' && data.user_id) {
+    if (data.blocked) {
+      blockedUsers.add(data.user_id);
+      reviseSocialItem('blocks', data.user_id, { user_id: data.user_id });
+      pendingFriendRequests.delete(data.user_id);
+      reviseSocialItem('search', data.user_id, null);
+    } else {
+      blockedUsers.delete(data.user_id);
+      reviseSocialItem('blocks', data.user_id, null);
+    }
+    invalidatePeerAvatar(data.user_id);
+    updateProfileActions();
+  } else if (event === 'friend_request.updated' && data.request) {
+    const request = data.request;
+    let known = false;
+    for (const kind of socialSections.inbox) {
+      const page = socialPages.get(kind);
+      const existing = page?.items.get(request.request_id);
+      if (existing || request.state !== 'PENDING') {
+        reviseSocialItem(kind, request.request_id, kind === 'outgoing' && request.state !== 'PENDING' ? null : request, true);
+      }
+      if (existing) {
+        known = true;
+        rememberFriendRequest(request, kind);
+      }
+    }
+    if (request.state !== 'PENDING') rememberFriendRequest(request);
+    if (!known && request.state === 'PENDING') {
+      for (const kind of socialSections.inbox) {
+        const page = socialPages.get(kind);
+        if (state.section === 'inbox' && page?.loaded) void loadSocialPage(kind, page, false, true);
+        else if (state.section !== 'inbox') socialPages.delete(kind);
+      }
+    }
+  }
+}
+
 const hiddenMessages = new Set();
 const conversationSettings = new Map();
 
@@ -283,12 +758,15 @@ function updateThreadSettings() {
 async function selectSection(section) {
   if (!Object.hasOwn(titles, section)) return;
   const list = element('directory-list');
-  if (section !== state.section) {
-    directoryScroll.set(state.section, list.scrollTop);
+  const changed = section !== state.section;
+  if (changed) {
+    directoryNavigation++;
+    const previousPanel = state.section === 'settings' ? element('settings-home') : list;
+    directoryScroll.set(state.section, previousPanel.scrollTop);
     list.replaceChildren();
+    contactThreadReturn = undefined;
   }
   state.section = section;
-  state.searchQuery = '';
   element('conversation-tools').hidden = section !== 'conversations';
   element('search-form').hidden = section !== 'contacts';
   element('friend-requests').hidden = section !== 'contacts';
@@ -298,15 +776,27 @@ async function selectSection(section) {
   element('compose-menu').hidden = !['conversations', 'groups'].includes(section);
   element('directory-title').textContent = titles[section];
   element('workspace').dataset.thread = 'false';
+  const panel = section === 'settings' ? element('settings-home') : list;
+  if (changed && section === 'settings') panel.scrollTop = directoryScroll.get(section) ?? 0;
   buttons.forEach(button => {
     if (button.dataset.section === (sectionParents[section] ?? section)) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   });
-  await refreshSection();
-  if (state.section === section) list.scrollTop = directoryScroll.get(section) ?? 0;
+  const refresh = refreshSection({ reuseSocial: changed });
+  const view = state.view;
+  await refresh;
+  if (changed && state.view === view && section !== 'settings') panel.scrollTop = directoryScroll.get(section) ?? 0;
 }
 
-async function refreshSection() {
+function paintSettingsProfile(profile) {
+  const name = profile?.display_name || profile?.username;
+  element('settings-name').textContent = name || '个人资料';
+  element('settings-handle').hidden = !profile?.username;
+  element('settings-handle').textContent = profile?.username ? '@' + profile.username : '';
+  setAvatar(element('settings-avatar'), name || '', false, null, profile?.avatar_png);
+}
+
+async function refreshSection({ reuseSocial = false } = {}) {
   const current = ++state.view;
   const section = state.section;
   const list = element('directory-list');
@@ -315,79 +805,55 @@ async function refreshSection() {
     list.hidden = true;
     feedback('directory-feedback');
     const account = state.account;
+    const revision = settingsProfileRevision;
     const profile = await call('profile').catch(() => null);
-    if (current !== state.view || account !== state.account) return;
-    const name = profile?.display_name || profile?.username;
-    element('settings-name').textContent = name || '个人资料';
-    element('settings-handle').hidden = !profile?.username;
-    element('settings-handle').textContent = profile?.username ? '@' + profile.username : '';
-    setAvatar(element('settings-avatar'), name || '', false, null, profile?.avatar_png);
+    if (profile && current === state.view && account === state.account && revision === settingsProfileRevision) paintSettingsProfile(profile);
     return;
   }
   list.hidden = false;
+  if (section === 'devices') {
+    feedback('directory-feedback');
+    await refreshDevices();
+    return;
+  }
+  if (Object.hasOwn(socialSections, section)) {
+    feedback('directory-feedback');
+    await refreshSocialDirectory(reuseSocial);
+    return;
+  }
+  if (section === 'groups') {
+    feedback('directory-feedback');
+    const revision = contactRevision;
+    void call('list', 'contacts').then(contacts => {
+      if (current === state.view && revision === contactRevision) rememberContacts(contacts);
+    }).catch(() => {});
+    await refreshGroupDirectory(current);
+    return;
+  }
   feedback('directory-feedback', '加载中…');
   try {
-    if (section === 'conversations' && !state.conversationPage) {
-      const cached = await call('cachedConversations').catch(() => null);
-      if (current !== state.view) return;
-      if (cached?.items.length) {
-        state.conversationPage = cached;
-        renderConversations();
-      }
-    }
-    if (['conversations', 'contacts', 'groups'].includes(section)) {
-      const { items } = await call('list', 'contacts');
-      state.contacts = new Map(items.map(item => [item.user_id, item]));
-    }
-    if (section === 'groups') {
-      const [groups, invites] = await Promise.all([call('listGroups'), call('groupInvites')]);
-      if (current !== state.view) return;
-      feedback('directory-feedback');
-      const groupList = node('section');
-      const inviteList = node('section');
-      groupList.append(node('h2', 'group-list-title', '我的群聊'));
-      inviteList.append(node('h2', 'group-list-title', '群邀请'));
-      list.replaceChildren(groupList, inviteList);
-      renderGroupPage(groupList, '群聊', groups, current, true);
-      renderGroupPage(inviteList, '群邀请', invites, current, false);
-      return;
-    }
-    if (section === 'inbox') {
-      const [incoming, outgoing] = await Promise.all([call('list', 'inbox'), call('list', 'outgoing')]);
-      if (current !== state.view) return;
-      feedback('directory-feedback');
-      const incomingList = node('section');
-      const outgoingList = node('section');
-      incomingList.append(node('h2', 'group-list-title', '收到的申请'));
-      outgoingList.append(node('h2', 'group-list-title', '发出的待处理申请'));
-      list.replaceChildren(incomingList, outgoingList);
-      for (const [kind, target, page] of [['inbox', incomingList, incoming], ['outgoing', outgoingList, outgoing]]) {
-        if (!page.items.length) target.append(node('p', 'empty', '暂无申请。'));
-        for (const item of page.items) paintDirectoryItem(kind, item, target);
-        if (kind === 'outgoing') appendDirectoryPager(target, kind, page.next_page_token, current);
-      }
-      return;
-    }
-    const result = section === 'contacts' && state.searchQuery ?
-      await call('search', state.searchQuery) : await call('list', section);
-    if (current !== state.view) return;
-    feedback('directory-feedback');
     if (section === 'conversations') {
+      if (!state.conversationPage) {
+        const cached = await call('cachedConversations').catch(() => null);
+        if (current !== state.view) return;
+        if (cached?.items?.length) state.conversationPage = cached;
+      }
+      if (state.conversationPage && !list.firstElementChild) {
+        renderConversations();
+        list.scrollTop = directoryScroll.get(section) ?? 0;
+      }
+      const revision = contactRevision;
+      const [result, contacts] = await Promise.all([
+        call('list', 'conversations'),
+        call('list', 'contacts').catch(() => null),
+      ]);
+      if (current !== state.view) return;
+      if (contacts && revision === contactRevision) rememberContacts(contacts);
       state.conversationPage = result;
+      feedback('directory-feedback');
       renderConversations();
       return;
     }
-    list.replaceChildren();
-    if (!result.items?.length) {
-      const empty = {
-        contacts: state.searchQuery ? '没有匹配的用户。' : '暂无联系人。输入完整用户名或用户 ID 搜索。',
-        blocks: '暂无拉黑用户。',
-        devices: '没有找到登录设备。',
-      };
-      list.append(node('p', 'empty', empty[section]));
-    }
-    for (const item of result.items ?? []) paintDirectoryItem(section, item, list);
-    if (section === 'blocks') appendDirectoryPager(list, section, result.next_page_token, current);
   } catch (error) {
     if (current === state.view) feedback('directory-feedback', errors[error.message] ?? '加载未完成，请刷新后重试。', true);
   }
@@ -402,12 +868,18 @@ function conversationLabel(item) {
 const peerAvatars = new Map();
 const avatarRequests = new WeakMap();
 
-function invalidatePeerAvatar(userId) {
+function invalidatePeerAvatar(userId, photo) {
   peerAvatars.delete(userId);
+  if (photo !== undefined) rememberPeerAvatar(userId, Promise.resolve(photo));
   for (const avatar of document.querySelectorAll('.avatar[data-user-id]')) {
     if (avatar.dataset.userId !== userId) continue;
     setAvatar(avatar, avatar.textContent, false, userId);
   }
+}
+
+function rememberPeerAvatar(userId, photo) {
+  peerAvatars.set(userId, { photo, until: Date.now() + 60000 });
+  if (peerAvatars.size > 128) peerAvatars.delete(peerAvatars.keys().next().value);
 }
 
 function peerAvatar(userId) {
@@ -415,8 +887,7 @@ function peerAvatar(userId) {
   if (cached?.until > Date.now()) return cached.photo;
   const photo = call('profile', userId).then(profile => profile.avatar_png, () => null);
   peerAvatars.delete(userId);
-  peerAvatars.set(userId, { photo, until: Date.now() + 60000 });
-  if (peerAvatars.size > 128) peerAvatars.delete(peerAvatars.keys().next().value);
+  rememberPeerAvatar(userId, photo);
   return photo;
 }
 
@@ -453,7 +924,8 @@ function renderConversations({ resetScroll = false } = {}) {
   const search = element('conversation-search');
   const focused = document.activeElement?.dataset.conversationId;
   const query = search.value.trim().toLowerCase().replace(/^@/, '');
-  const { items = [], next_page_token: next } = state.conversationPage;
+  const source = state.conversationPage;
+  const { items = [], next_page_token: next } = source;
   const filtered = items.filter(item => {
     if (query && !conversationLabel(item).toLowerCase().includes(query)) return false;
     switch (state.conversationFilter) {
@@ -467,19 +939,64 @@ function renderConversations({ resetScroll = false } = {}) {
   const scrollTop = list.scrollTop;
   list.replaceChildren();
   if (!filtered.length) {
-    list.append(node('p', 'empty', query || state.conversationFilter !== 'all'
+    const noMatch = Boolean(query || state.conversationFilter !== 'all');
+    const empty = node('div', 'directory-empty');
+    empty.append(node('p', 'empty', noMatch
       ? '当前列表没有匹配的会话。' : '暂无会话。可从联系人发起聊天。'));
+    const nextAction = makeButton(noMatch ? '清除筛选' : '查看联系人', async () => {
+      if (noMatch) {
+        search.value = '';
+        setConversationFilter('all');
+        renderConversations({ resetScroll: true });
+        search.focus();
+      } else {
+        await selectSection('contacts');
+        if (state.section === 'contacts') element('search').focus();
+      }
+    });
+    nextAction.className = 'quiet';
+    empty.append(nextAction);
+    list.append(empty);
   }
-  for (const item of filtered) paintDirectoryItem('conversations', item, list);
+  for (const item of filtered) paintConversationRow(item, list);
   if (next) {
     const version = state.view;
-    list.append(makeButton('加载更多会话', async () => {
-      const page = await call('list', { kind: 'conversations', pageToken: next });
-      if (version !== state.view) return;
-      const merged = new Map([...items, ...page.items].map(item => [item.conversation_id, item]));
-      state.conversationPage = { ...page, items: [...merged.values()] };
-      renderConversations();
-    }));
+    const paging = source === pagingConversationSource;
+    const more = node('button', 'conversation-more', paging ? '正在加载…' : '加载更多会话');
+    more.type = 'button';
+    more.disabled = paging;
+    more.addEventListener('click', () => {
+      if (source !== state.conversationPage || source === pagingConversationSource) return;
+      const focusedMore = document.activeElement === more;
+      void action(more, 'directory-feedback', async () => {
+        pagingConversationSource = source;
+        more.textContent = '正在加载…';
+        try {
+          const page = await call('list', { kind: 'conversations', pageToken: next });
+          if (version !== state.view || source !== state.conversationPage) return;
+          const restoreFocus = focusedMore && [more, document.body].includes(document.activeElement);
+          const merged = new Map([...items, ...page.items].map(item => [item.conversation_id, item]));
+          state.conversationPage = { ...page, items: [...merged.values()] };
+          renderConversations();
+          if (restoreFocus) {
+            const previousIds = new Set(items.map(item => item.conversation_id));
+            const firstNew = Array.from(list.querySelectorAll('[data-conversation-id]'))
+              .find(row => !previousIds.has(row.dataset.conversationId));
+            (firstNew || list.querySelector('.conversation-more') || search).focus();
+          }
+        } finally {
+          if (pagingConversationSource === source) {
+            pagingConversationSource = undefined;
+            const visiblePager = source === state.conversationPage && list.querySelector('.conversation-more');
+            if (visiblePager) {
+              visiblePager.disabled = false;
+              visiblePager.textContent = '加载更多会话';
+            }
+          }
+        }
+      });
+    });
+    list.append(more);
   }
   list.scrollTop = resetScroll ? 0 : scrollTop;
   if (focused) {
@@ -494,297 +1011,880 @@ function updateSelectedConversation() {
   }
 }
 
-function appendDirectoryPager(list, kind, token, version) {
-  if (!token) return;
-  const more = makeButton('加载更多', async () => {
-    const page = await call('list', { kind, pageToken: token });
-    if (version !== state.view) return;
-    more.remove();
-    for (const item of page.items ?? []) paintDirectoryItem(kind, item, list);
-    appendDirectoryPager(list, kind, page.next_page_token, version);
-  });
-  list.append(more);
+function paintConversationRow(item, list) {
+  conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
+  const label = conversationLabel(item);
+  const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD'
+    ? openGroup(item.group_id, control) : openThread(item, label));
+  control.className = 'row conversation-row';
+  control.dataset.conversationId = item.conversation_id;
+  control.dataset.unread = String(item.unread_count > 0);
+  if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
+  const identity = node('div', 'row-primary');
+  const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
+  const details = node('p', 'meta conversation-meta');
+  details.append(node('span', 'conversation-type', mode));
+  if (item.pinned) details.append(node('span', 'conversation-state', '已置顶'));
+  if (item.muted) details.append(node('span', 'conversation-state', '免打扰'));
+  identity.append(node('p', 'row-title', label), details);
+  const avatar = node('span', 'avatar');
+  setAvatar(avatar, label, item.type === 'GROUP', item.peer_user_id);
+  control.append(avatar, identity);
+  if (item.unread_count > 0) {
+    const count = node('span', 'count', item.unread_count > 99 ? '99+' : String(item.unread_count));
+    count.dataset.muted = Boolean(item.muted);
+    count.setAttribute('aria-hidden', 'true');
+    control.append(count, node('span', 'visually-hidden', `${item.unread_count} 条未读`));
+  }
+  list.append(control);
 }
 
-function paintDirectoryItem(section, item, list) {
-  if (section === 'conversations') {
-    conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
-    const label = conversationLabel(item);
-    const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD'
-      ? openGroup(item.group_id) : openThread(item, label));
-    control.className = 'row conversation-row';
-    control.dataset.conversationId = item.conversation_id;
-    if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
-    const identity = node('div', 'row-primary');
-    const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
-    const details = [mode, item.pinned && '已置顶', item.muted && '免打扰'].filter(Boolean);
-    identity.append(node('p', 'row-title', label), node('p', 'meta', details.join(' · ') || '会话'));
-    const avatar = node('span', 'avatar');
-    setAvatar(avatar, label, item.type === 'GROUP', item.peer_user_id);
-    control.append(avatar, identity);
-    if (item.unread_count > 0) {
-      const count = node('span', 'count', item.unread_count > 99 ? '99+' : String(item.unread_count));
-      count.dataset.muted = Boolean(item.muted);
-      count.append(node('span', 'visually-hidden', `，${item.unread_count} 条未读`));
-      control.append(count);
+const deviceNames = { ACTIVE: '已授权', PENDING_VERIFICATION: '待验证', REVOKED: '已撤销' };
+const deviceDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+let devicePage;
+let pendingDeviceOperation;
+let pendingDeviceTimer;
+let deviceApproval;
+
+function deviceTime(value) {
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? deviceDate.format(time) : '';
+}
+
+function paintPendingDevice(result) {
+  clearTimeout(pendingDeviceTimer);
+  const id = element('pending-device-verification-id');
+  const info = element('pending-device-verification');
+  const expiry = element('pending-device-verification-expiry');
+  const verification = state.mode.fixtures && result?.verification_id;
+  const expires = Date.parse(result?.expires_at);
+  const expired = Number.isFinite(expires) && expires <= Date.now();
+  const value = verification && !expired ? verification : '';
+  info.hidden = !verification;
+  id.value = value;
+  id.hidden = !value;
+  info.querySelector('p.meta').hidden = expired;
+  expiry.hidden = !verification || !Number.isFinite(expires);
+  expiry.textContent = !verification || !Number.isFinite(expires) ? '' :
+    expired ? '设备验证请求已过期，请重新验证设备。' : '有效至 ' + deviceTime(result.expires_at);
+  if (verification && Number.isFinite(expires) && !expired) {
+    pendingDeviceTimer = setTimeout(() => {
+      if (state.account === result) paintPendingDevice(result);
+    }, Math.min(expires - Date.now() + 10, 2_147_483_647));
+  }
+}
+
+async function verifyPendingDevice(method) {
+  const account = state.account;
+  if (account?.device_status !== 'PENDING_VERIFICATION' || pendingDeviceOperation) return;
+  const operation = {};
+  pendingDeviceOperation = operation;
+  const activate = element('activate-device');
+  const check = element('check-device');
+  activate.disabled = check.disabled = true;
+  feedback('auth-feedback', method === 'activate' ? '正在验证设备…' : '正在查询设备状态…');
+  const current = () => pendingDeviceOperation === operation && state.account === account;
+  try {
+    const result = await call(method);
+    if (current()) showAccount(result);
+  } catch (error) {
+    if (current()) feedback('auth-feedback', operationError(error, '无法完成设备验证，请重试。'), true);
+  } finally {
+    if (pendingDeviceOperation === operation) {
+      pendingDeviceOperation = undefined;
+      activate.disabled = !state.mode.fixtures;
+      check.disabled = false;
     }
-    list.append(control);
-  } else if (section === 'contacts') {
-    const known = state.contacts.has(item.user_id);
-    const openContact = async encryptionMode => {
-      const conversation = await call('open', { userId: item.user_id, encryptionMode });
-      await openThread({ ...conversation, peer_user_id: item.user_id }, item.username || '用户名暂不可用');
+  }
+}
+
+function devicePageCurrent(page) {
+  return devicePage === page && page.account === state.account && state.section === 'devices';
+}
+
+function renderDevices(page) {
+  if (!devicePageCurrent(page)) return;
+  const list = element('directory-list');
+  const active = document.activeElement;
+  const restoreRow = active.closest('[data-device-id]')?.dataset.deviceId;
+  const restorePager = active.id === 'load-more-devices';
+  const top = list.scrollTop;
+  list.replaceChildren();
+  for (const item of page.items.values()) paintDeviceRow(list, page, item);
+
+  const status = page.error || (page.loading ? '正在加载登录设备…' : page.loaded && !page.items.size ? '暂无设备记录。' : '');
+  if (status) {
+    const result = node('p', 'feedback device-list-status', status);
+    result.id = 'device-list-status';
+    result.setAttribute('role', 'status');
+    result.dataset.error = String(Boolean(page.error));
+    list.append(result);
+  }
+  let more;
+  if (page.cursor || page.error || restorePager && page.loading) {
+    more = node('button', 'device-pager', page.error ? '重试加载设备' : '加载更多设备');
+    more.type = 'button';
+    more.id = 'load-more-devices';
+    more.setAttribute('aria-disabled', String(page.loading));
+    more.onclick = () => {
+      if (!page.loading) void loadDevices(page, page.error ? page.retryMore : true);
     };
-    const button = known ? makeButton('云聊天', () => openContact('CLOUD')) : makeButton('申请', async () => {
-      await call('requestFriend', item.user_id);
-      feedback('directory-feedback', '好友申请已发送。');
-    });
-    const controls = [button];
-    if (known) controls.push(makeButton('秘密聊天（联调）', () => openContact('E2EE')));
-    if (known) controls.push(makeButton('移除', async () => {
-      if (!await confirmAction('移除该联系人？', { label: '移除', destructive: true })) return;
-      await call('removeContact', item.user_id);
-      await refreshSection();
-    }));
-    controls.push(makeButton('拉黑', async () => {
-      if (!await confirmAction('拉黑该用户？', { label: '拉黑', destructive: true })) return;
-      await call('blockContact', item.user_id);
-      invalidatePeerAvatar(item.user_id);
-      await refreshSection();
-    }));
-    controls.push(makeButton('资料', () => openProfile(item.user_id)));
-    controls.push(makeButton('举报', async () => openReport('USER', item.user_id, item.display_name || item.username)));
-    const name = item.display_name || item.username;
-    const avatar = node('span', 'avatar');
-    setAvatar(avatar, name, false, item.user_id);
-    row(list, name, item.display_name ? '@' + item.username : '', controls).prepend(avatar);
-  } else if (section === 'blocks') {
-    row(list, contactLabel(item.user_id), '', [makeButton('解除拉黑', async () => {
-      await call('unblockContact', item.user_id);
-      invalidatePeerAvatar(item.user_id);
-      await refreshSection();
-    })]);
-  } else if (section === 'inbox' || section === 'outgoing') {
-    const decide = decision => async () => {
-      await call('decide', { requestId: item.request_id, decision });
-      await refreshSection();
-    };
-    if (section === 'outgoing') {
-      row(list, item.target_username || item.target_user_id, '待处理', [makeButton('取消申请', decide('CANCEL'))]);
+    list.append(more);
+  }
+  list.scrollTop = top;
+  if (restoreRow) {
+    const restored = list.querySelector('[data-device-id="' + CSS.escape(restoreRow) + '"]');
+    (restored?.querySelector('button') ?? restored ?? element('directory-title')).focus({ preventScroll: true });
+  } else if (restorePager) {
+    (more ?? list.querySelector('.device-row:last-of-type') ?? element('directory-title')).focus({ preventScroll: true });
+  }
+}
+
+function paintDeviceRow(list, page, item) {
+  const own = item.device_id === state.account?.device_id;
+  const name = item.device_name || item.device_id;
+  const actions = [];
+  const approve = !own && item.status === 'PENDING_VERIFICATION' && state.mode.fixtures;
+  const revoke = !own && item.status === 'ACTIVE';
+  if (approve || revoke) {
+    const button = node('button', revoke ? 'quiet danger' : '', approve ? '批准' : '撤销');
+    button.type = 'button';
+    button.setAttribute('aria-disabled', String(page.loading || page.pending.has(item.device_id)));
+    button.onclick = () => void manageDevice(page, item, approve);
+    actions.push(button);
+  }
+  const entry = row(list, name, '', actions);
+  entry.classList.add('device-row');
+  entry.dataset.deviceId = item.device_id;
+  entry.tabIndex = -1;
+  const details = entry.querySelector('.row-primary');
+  const status = node('p', 'meta device-row-status', [own ? '当前设备' : '', deviceNames[item.status] || item.status].filter(Boolean).join(' · '));
+  status.dataset.status = item.status;
+  details.append(status);
+  const meta = node('div', 'device-row-meta');
+  const lastSeen = deviceTime(item.last_seen_at);
+  if (lastSeen) meta.append(node('p', 'meta', '最近活动 ' + lastSeen));
+  if (typeof item.fingerprint === 'string' && item.fingerprint) {
+    const fingerprint = node('p', 'meta', '指纹 ' + item.fingerprint.slice(0, 12));
+    fingerprint.title = item.fingerprint;
+    meta.append(fingerprint);
+  }
+  if (meta.childElementCount) details.append(meta);
+  const result = page.results.get(item.device_id);
+  const busy = page.pending.has(item.device_id);
+  if (result || busy) {
+    const status = node('p', 'feedback device-row-feedback', result?.message || '正在处理设备…');
+    status.setAttribute('role', 'status');
+    status.dataset.error = String(Boolean(result?.error));
+    details.append(status);
+  }
+}
+
+async function refreshDevices() {
+  if (!devicePage || devicePage.account !== state.account) {
+    devicePage = { account: state.account, items: new Map(), pending: new Set(), results: new Map(), request: 0 };
+  }
+  await loadDevices(devicePage);
+}
+
+async function loadDevices(page, more = false) {
+  if (!devicePageCurrent(page) || more && (page.loading || !page.cursor)) return;
+  const request = ++page.request;
+  const navigation = directoryNavigation;
+  const current = () => devicePageCurrent(page) && navigation === directoryNavigation && request === page.request;
+  const minimum = more ? 0 : Math.max(page.items.size, page.loading ? page.minimum : 0);
+  page.minimum = more ? page.items.size + 1 : minimum;
+  page.loading = true;
+  page.error = '';
+  renderDevices(page);
+  try {
+    const read = pageToken => call('list', pageToken ? { kind: 'devices', pageToken } : 'devices');
+    const data = await readDirectoryPages(read, 'device_id', more ? new Map(page.items) : new Map(),
+      more ? page.cursor : undefined, minimum, current);
+    if (data && current()) Object.assign(page, data, { loaded: true });
+  } catch (error) {
+    if (current()) {
+      page.error = operationError(error, '无法加载登录设备，请重试。');
+      page.retryMore = more;
+    }
+  } finally {
+    if (current()) {
+      page.loading = false;
+      renderDevices(page);
+    }
+  }
+}
+
+async function manageDevice(page, item, approve) {
+  const id = item.device_id;
+  if (!devicePageCurrent(page) || page.loading || page.pending.has(id) || id === state.account?.device_id) return;
+  const navigation = directoryNavigation;
+  const accountCurrent = () => devicePage === page && page.account === state.account;
+  const visible = () => accountCurrent() && devicePageCurrent(page) && navigation === directoryNavigation;
+  const expected = approve ? 'PENDING_VERIFICATION' : 'ACTIVE';
+  const currentDevice = () => visible() && !page.loading && page.items.get(id)?.status === expected;
+  if (!currentDevice()) return;
+  const name = item.device_name || id;
+  page.pending.add(id);
+  page.results.delete(id);
+  renderDevices(page);
+  const perform = async verificationId => {
+    if (!currentDevice()) throw new Error('STATE_CONFLICT');
+    if (approve) await call('approve', { deviceId: id, verificationId });
+    else await call('revoke', id);
+    if (!accountCurrent()) return;
+    page.items.set(id, { ...item, ...page.items.get(id), status: approve ? 'ACTIVE' : 'REVOKED' });
+    if (visible()) page.results.set(id, { message: (approve ? '已批准' : '已撤销') + '「' + name + '」。' });
+    if (devicePageCurrent(page)) void loadDevices(page);
+  };
+  try {
+    if (approve) {
+      await openDeviceApproval(item, perform);
+    } else if (await confirmAction('撤销此设备？', {
+      label: '撤销设备', detail: '「' + name + '」会退出登录，并失去访问此账号的权限。', destructive: true,
+    }) && visible()) {
+      await perform();
+    }
+  } catch (error) {
+    if (visible()) page.results.set(id, { error: true, message: operationError(error, '无法撤销设备，请重试。') });
+  } finally {
+    page.pending.delete(id);
+    if (devicePageCurrent(page)) {
+      renderDevices(page);
+      if (visible() && document.activeElement === document.body && !document.querySelector('dialog[open]')) {
+        const row = element('directory-list').querySelector('[data-device-id="' + CSS.escape(id) + '"]');
+        (row?.querySelector('button') ?? row)?.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+function openDeviceApproval(item, perform) {
+  const dialog = element('device-approval-dialog');
+  if (dialog.open) return;
+  const form = element('device-approval-form');
+  const input = element('device-approval-id');
+  const fingerprint = element('device-approval-fingerprint');
+  const session = { pending: false, perform };
+  deviceApproval = session;
+  element('device-approval-name').textContent = item.device_name || item.device_id;
+  fingerprint.hidden = !item.fingerprint;
+  fingerprint.textContent = item.fingerprint ? '设备指纹 ' + item.fingerprint : '';
+  form.reset();
+  feedback('device-approval-feedback');
+  dialog.showModal();
+  input.focus();
+  return new Promise(resolve => dialog.addEventListener('close', () => {
+    if (deviceApproval === session) {
+      deviceApproval = undefined;
+      form.reset();
+      setDeviceApprovalBusy(false);
+    }
+    resolve();
+  }, { once: true }));
+}
+
+function setDeviceApprovalBusy(busy) {
+  const form = element('device-approval-form');
+  element('device-approval-id').readOnly = busy;
+  for (const button of form.querySelectorAll('button')) button.setAttribute('aria-disabled', String(busy));
+}
+
+function bindDeviceApproval() {
+  const dialog = element('device-approval-dialog');
+  const form = element('device-approval-form');
+  element('device-approval-cancel').onclick = () => {
+    if (!deviceApproval?.pending) dialog.close();
+  };
+  dialog.addEventListener('cancel', event => {
+    if (deviceApproval?.pending) event.preventDefault();
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const approval = deviceApproval;
+    if (!approval || approval.pending) return;
+    const input = element('device-approval-id');
+    const verification = input.value.trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(verification)) {
+      feedback('device-approval-feedback', '请输入待验证设备显示的验证 ID。', true);
+      input.focus();
       return;
     }
-    const username = item.sender_username || state.contacts.get(item.sender_id)?.username || '用户名暂不可用';
-    row(list, username, ({ PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', CANCELED: '已取消', EXPIRED: '已过期' })[item.state] ?? item.state,
-      item.state === 'PENDING' ? [makeButton('接受', decide('ACCEPT')), makeButton('拒绝', decide('REJECT'))] : []);
-  } else {
-    const active = item.status === 'ACTIVE';
-    const own = item.device_id === state.account?.device_id;
-    const controls = [];
-    if (state.mode.fixtures && item.status === 'PENDING_VERIFICATION') controls.push(makeButton('批准', async () => {
-      await call('approve', item.device_id);
-      await refreshSection();
-    }));
-    if (active && !own) controls.push(makeButton('撤销', async () => {
-      await call('revoke', item.device_id);
-      await refreshSection();
-    }));
-    const status = ({ ACTIVE: '已授权', REVOKED: '已撤销', PENDING_VERIFICATION: '待验证' })[item.status] ?? item.status;
-    row(list, item.device_name, (own ? '当前设备 · ' : '') + status + (item.fingerprint ? ' · ' + item.fingerprint.slice(0, 12) : ''), controls);
-  }
+    approval.pending = true;
+    setDeviceApprovalBusy(true);
+    feedback('device-approval-feedback', '正在批准设备…');
+    try {
+      await approval.perform(verification);
+      if (deviceApproval === approval && dialog.open) dialog.close();
+    } catch (error) {
+      if (deviceApproval !== approval || !dialog.open) return;
+      feedback('device-approval-feedback', operationError(error, '无法批准设备，请重试。'), true);
+    } finally {
+      if (deviceApproval === approval) {
+        approval.pending = false;
+        setDeviceApprovalBusy(false);
+      }
+    }
+  });
 }
 
-function renderGroupPage(list, label, page, version, conversations) {
-  const rows = conversations ? page.items.filter(item => item.type !== 'DIRECT') : page.items;
-  const inviteStates = { PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', EXPIRED: '已过期', CANCELED: '已取消' };
-  for (const item of rows) {
-    if (conversations) paintDirectoryItem('conversations', item, list);
-    else {
-      const decide = decision => async () => {
-        await call('decideGroupInvite', { inviteId: item.invite_id, decision });
-        await refreshSection();
+bindDeviceApproval();
+
+let groupDirectory;
+
+const groupLists = {
+  rooms: { title: '我的群聊', label: '群聊', id: 'conversation_id', read: pageToken => call('listGroups', { pageToken }) },
+  invites: { title: '群邀请', label: '群邀请', id: 'invite_id', read: pageToken => call('groupInvites', pageToken) },
+};
+
+async function readDirectoryPages(read, id, items, cursor, minimum, current) {
+  const visited = new Set();
+  do {
+    const page = await read(cursor);
+    if (!current()) return;
+    for (const item of page.items) items.set(item[id], item);
+    visited.add(cursor);
+    cursor = page.next_page_token;
+  } while (cursor && !visited.has(cursor) && items.size < minimum);
+  return { items, cursor: visited.has(cursor) ? undefined : cursor };
+}
+
+function groupStatus(container, message, error = false) {
+  const status = node('p', error ? 'feedback room-section-state' : 'meta room-section-state', message);
+  status.dataset.error = String(error);
+  status.setAttribute('role', 'status');
+  container.append(status);
+  return status;
+}
+
+function renderGroupDirectoryPage(directory, kind) {
+  const list = element('directory-list');
+  const top = list.scrollTop;
+  const page = directory[kind];
+  const { label } = groupLists[kind];
+  const focused = page.content.contains(document.activeElement);
+  const focus = document.activeElement?.dataset.groupDirectoryFocus;
+  const inviteFocus = document.activeElement?.closest('[data-invite-id]')?.dataset.inviteId;
+  page.content.replaceChildren();
+  if (kind === 'rooms') {
+    for (const item of page.items.values()) {
+      if (item.type === 'DIRECT') continue;
+      paintConversationRow(item, page.content);
+      page.content.lastElementChild.dataset.groupDirectoryFocus = item.conversation_id;
+    }
+  } else {
+    const statuses = { PENDING: '待处理', ACCEPTED: '已接受', REJECTED: '已拒绝', EXPIRED: '已过期', CANCELED: '已取消' };
+    for (const item of page.items.values()) {
+      const decide = (decision, label) => {
+        const button = node('button', '', label);
+        button.type = 'button';
+        button.dataset.groupDirectoryFocus = item.invite_id + decision;
+        button.setAttribute('aria-disabled', String(directory.decisions.has(item.invite_id)));
+        button.onclick = () => void decideDirectoryGroupInvite(directory, item, decision);
+        return button;
       };
-      row(list, item.group_name || item.group_id, inviteStates[item.state] || item.state,
-        item.state === 'PENDING' ? [makeButton('接受', decide('ACCEPT')), makeButton('拒绝', decide('REJECT'))] : []);
+      const controls = item.state === 'PENDING' ? [decide('ACCEPT', '接受'), decide('REJECT', '拒绝')] : [];
+      const invite = row(page.content, item.group_name || item.group_id, statuses[item.state] || item.state, controls);
+      invite.dataset.inviteId = item.invite_id;
+      invite.tabIndex = -1;
     }
   }
-  const token = page.next_page_token;
-  if (!token && !list.querySelector('.row')) list.append(node('p', 'empty', '暂无' + label + '。'));
-  if (!token) return;
-  const more = makeButton('加载更多' + label, async () => {
-    const next = conversations ? await call('listGroups', { pageToken: token }) : await call('groupInvites', token);
-    if (state.view !== version) return;
-    more.remove();
-    renderGroupPage(list, label, next, version, conversations);
-  });
-  list.append(more);
+  if (page.loading) groupStatus(page.content, '正在加载' + label + '…');
+  else if (page.error) groupStatus(page.content, page.error, true);
+  else if (page.loaded && !page.cursor && !page.content.childElementCount) groupStatus(page.content, '暂无' + label + '。');
+  let pager;
+  if (page.cursor || page.error || focus === kind + ':more' && page.loading) {
+    pager = node('button', '', page.error ? '重试加载' + label : '加载更多' + label);
+    pager.type = 'button';
+    pager.dataset.groupDirectoryFocus = kind + ':more';
+    pager.setAttribute('aria-disabled', String(page.loading));
+    pager.onclick = () => {
+      if (!page.loading) void loadGroupDirectoryPage(directory, kind, page.error ? page.retryMore : true);
+    };
+    page.content.append(pager);
+  }
+  list.scrollTop = top;
+  if (focused && focus) {
+    const replacement = page.content.querySelector('[data-group-directory-focus="' + CSS.escape(focus) + '"]');
+    const invite = inviteFocus && page.content.querySelector('[data-invite-id="' + CSS.escape(inviteFocus) + '"]');
+    (replacement || invite || pager || page.content.lastElementChild)?.focus({ preventScroll: true });
+  }
 }
 
-let currentGroup;
-let groupView = 0;
+async function loadGroupDirectoryPage(directory, kind, more = false) {
+  const page = directory[kind];
+  if (more && (page.loading || !page.cursor)) return;
+  const request = ++page.request;
+  const navigation = directoryNavigation;
+  const current = () => groupDirectory === directory && directory.account === state.account &&
+    state.section === 'groups' && navigation === directoryNavigation && request === page.request;
+  const { id, read, label } = groupLists[kind];
+  page.loading = true;
+  page.error = '';
+  renderGroupDirectoryPage(directory, kind);
+  try {
+    const next = await readDirectoryPages(read, id, more ? new Map(page.items) : new Map(),
+      more ? page.cursor : undefined, more ? 0 : page.items.size, current);
+    if (next && current()) Object.assign(page, next, { loaded: true });
+  } catch (error) {
+    if (current()) {
+      page.error = operationError(error, '无法加载' + label + '，请重试。');
+      page.retryMore = more;
+    }
+  } finally {
+    if (current()) {
+      page.loading = false;
+      renderGroupDirectoryPage(directory, kind);
+    }
+  }
+}
 
-async function openGroup(groupId) {
-  closeMediaViewer();
-  const dialog = element('group-dialog');
-  if (!dialog.open) dialog.showModal();
-  const version = ++groupView;
-  currentGroup = { group_id: groupId };
-  feedback('group-feedback');
-  element('group-title').textContent = '群聊';
-  element('group-description').textContent = '';
-  element('group-state').textContent = '加载群资料…';
-  const list = element('group-members');
-  const management = element('room-actions');
-  management.replaceChildren();
-  list.replaceChildren();
+async function refreshGroupDirectory(current) {
+  const list = element('directory-list');
+  const kinds = Object.keys(groupLists);
+  if (groupDirectory?.account !== state.account || !groupDirectory) {
+    const directory = { account: state.account, decisions: new Set() };
+    for (const kind of kinds) {
+      const panel = node('section', 'room-directory-section');
+      const content = node('div', 'room-directory-content');
+      panel.append(node('h2', 'group-list-title', groupLists[kind].title), content);
+      directory[kind] = { panel, content, items: new Map(), request: 0 };
+    }
+    groupDirectory = directory;
+  }
+  const directory = groupDirectory;
+  if (current !== state.view) return;
+  if (directory.rooms.panel.parentElement !== list) list.replaceChildren(...kinds.map(kind => directory[kind].panel));
+  await Promise.all(kinds.map(kind => loadGroupDirectoryPage(directory, kind)));
+}
+
+async function decideDirectoryGroupInvite(directory, invite, decision) {
+  const id = invite.invite_id;
+  if (directory.decisions.has(id) || directory.invites.items.get(id)?.state !== 'PENDING') return;
+  directory.decisions.add(id);
+  const current = () => groupDirectory === directory && directory.account === state.account;
+  const navigation = directoryNavigation;
+  const visible = () => current() && state.section === 'groups' && directoryNavigation === navigation;
+  renderGroupDirectoryPage(directory, 'invites');
+  feedback('directory-feedback');
+  try {
+    const item = await call('decideGroupInvite', { inviteId: id, decision });
+    if (!current()) return;
+    directory.invites.items.set(id, { ...invite, ...item });
+    if (visible()) {
+      await loadGroupDirectoryPage(directory, 'invites');
+      if (visible()) {
+        if (decision === 'ACCEPT') void loadGroupDirectoryPage(directory, 'rooms');
+        feedback('directory-feedback', decision === 'ACCEPT' ? '已接受邀请。' : '已拒绝邀请。');
+      }
+    }
+  } catch (error) {
+    if (visible()) feedback('directory-feedback', operationError(error, '无法处理邀请，请重试。'), true);
+  } finally {
+    directory.decisions.delete(id);
+    if (current() && state.section === 'groups') renderGroupDirectoryPage(directory, 'invites');
+  }
+}
+
+const groupDialog = element('group-dialog');
+element('group-state').setAttribute('role', 'status');
+const groupRoles = { OWNER: '群主', ADMIN: '管理员', MEMBER: '成员' };
+const groupSections = ['group-identity', 'group-chat-actions', 'group-invitations-section', 'group-settings-section',
+  'group-topics-section', 'group-members-section', 'group-exit-actions'];
+let groupView;
+let roomThreadRevision = 0;
+
+function operationError(error, fallback) {
+  return error.message === 'NETWORK_UNAVAILABLE' ? '无法连接服务器，请检查网络后重试。'
+    : errors[error.message] ?? fallback;
+}
+
+function groupManager(group) {
+  return group?.role === 'OWNER' || group?.role === 'ADMIN';
+}
+
+function groupCanSend(group) {
+  return groupManager(group) || group?.role === 'MEMBER' && group.type === 'GROUP' && group.members_can_send === true;
+}
+
+function groupCurrent(view, revision = view?.revision) {
+  return view && view === groupView && groupDialog.open && view.account === state.account && view.revision === revision;
+}
+
+function groupReady(view, revision) {
+  return groupCurrent(view, revision) && view.ready;
+}
+
+function resetGroupControls() {
+  for (const id of groupSections) element(id).hidden = true;
+  for (const id of ['group-chat-actions', 'group-invite-actions', 'group-requests', 'room-actions', 'group-topics',
+    'group-members', 'group-exit-actions']) element(id).replaceChildren();
   element('invite-group').hidden = true;
   element('group-report').hidden = true;
+  element('retry-group').hidden = true;
+}
+
+function openGroup(groupId, opener = document.activeElement) {
+  closeMediaViewer();
+  const view = {
+    id: groupId, account: state.account, navigation: directoryNavigation, opener, revision: 0,
+    locks: new Set(), sections: new Map(), members: new Map(), scrollTop: 0,
+  };
+  groupView = view;
+  element('invite-group').reset();
+  const title = element('group-title');
+  title.textContent = '群聊';
+  title.removeAttribute('title');
+  if (!groupDialog.open) groupDialog.showModal();
+  groupDialog.scrollTop = 0;
+  void loadGroupDetails(view);
+}
+
+async function loadGroupDetails(view) {
+  if (!groupCurrent(view)) return;
+  const revision = ++view.revision;
+  if (view.ready) view.scrollTop = groupDialog.scrollTop;
+  view.ready = false;
+  resetGroupControls();
+  element('group-state').textContent = view.detail ? '正在核对群资料与权限…' : '正在加载群资料…';
+  feedback('group-feedback');
   try {
-    const [detail, members] = await Promise.all([call('groupDetails', groupId), call('groupMembers', { groupId })]);
-    if (!dialog.open || version !== groupView) return;
-    currentGroup = detail;
-    element('group-title').textContent = detail.name || groupId;
-    element('group-description').textContent = detail.description || '';
-    if (detail.avatar_png) {
-      const image = node('img', 'room-avatar');
-      image.alt = '';
-      image.src = 'data:image/png;base64,' + detail.avatar_png;
-      element('group-description').prepend(image);
+    const detail = await call('groupDetails', view.id);
+    if (!groupCurrent(view, revision)) return;
+    if (!Object.hasOwn(groupRoles, detail.role)) {
+      element('group-state').textContent = '你的群成员资格已变更。';
+      if (state.selected?.group_id === view.id) leaveRoomThread();
+      return;
     }
-    const stateText = detail.crypto_state === 'READY' ? '群密钥已就绪' : '等待群密钥更新';
+    const previous = view.detail?.role;
+    if (previous === 'OWNER' && detail.role !== 'OWNER' ||
+        previous === 'ADMIN' && detail.role === 'MEMBER') closeGroupPrompts();
+    view.detail = detail;
+    view.ready = true;
+    if (state.selected?.group_id === view.id && state.selected.roomPermissionsPending && !state.selected.roomPermissionsLoading) {
+      void refreshRoomThread(view.id, true).catch(() => {});
+    }
+    paintGroupIdentity(detail);
+    const manager = groupManager(detail);
     const channel = detail.type === 'CHANNEL';
     const cloud = detail.encryption_mode === 'CLOUD';
-    const manager = ['OWNER', 'ADMIN'].includes(detail.role);
-    element('group-state').textContent = (cloud ? (channel ? '频道' : '云群聊') : stateText) + ' · ' + detail.member_count + (channel ? ' 位订阅者' : ' 位成员') + (detail.public_name ? ' · @' + detail.public_name : '');
+    const work = [];
     if (cloud) {
-      management.append(makeButton(channel ? '打开频道' : '打开聊天', async () => {
-        dialog.close();
-        await openThread({ ...detail, can_send: manager || !channel && detail.members_can_send }, detail.name);
-      }, 'group-feedback'));
+      const chat = element('group-chat-actions');
+      chat.hidden = false;
+      chat.append(groupButton(view, channel ? '打开频道' : '打开聊天', 'chat', async () => {
+        view.restoreFocus = false;
+        groupDialog.close();
+        await openThread({ ...detail, can_send: groupCanSend(detail) }, detail.name);
+      }));
       if (manager) {
-        management.append(makeButton('生成邀请链接', async () => {
-          const { token } = await call('room', { operation: 'link', target: groupId, body: { hours: 24 } });
-          await roomInput('邀请链接 · 24 小时有效', 'blackhole://invite/' + token, true);
-        }, 'group-feedback'), makeButton('撤销邀请链接', async () => {
-          if (!await confirmAction('撤销所有邀请链接？', { label: '撤销', destructive: true })) return;
-          await call('room', { operation: 'revoke', target: groupId });
-        }, 'group-feedback'));
-        const requests = (await call('room', { operation: 'requests', target: groupId })).items;
-        if (!dialog.open || version !== groupView) return;
-        for (const applicant of requests) {
-          const decide = decision => makeButton(decision === 'ACCEPT' ? '批准' : '拒绝', async () => {
-            await call('room', { operation: 'decide', target: groupId, query: applicant.user_id, body: { decision } });
-            await openGroup(groupId);
-          }, 'group-feedback');
-          row(list, applicant.username, '待审核', [decide('ACCEPT'), decide('REJECT')]);
-        }
+        renderGroupInviteActions(view);
+        work.push(loadGroupRequests(view));
       }
-      if (detail.role === 'OWNER') {
-        const configure = async body => {
-          await call('room', { operation: 'settings', target: groupId, body });
-          if (dialog.open) await openGroup(groupId);
-        };
-        const avatar = node('input');
-        avatar.type = 'file';
-        avatar.accept = 'image/png';
-        avatar.hidden = true;
-        management.append(avatar, makeButton('更换头像', () => avatar.click(), 'group-feedback'));
-        avatar.addEventListener('change', () => {
-          const file = avatar.files[0];
-          if (!file) return;
-          if (file.size > 32768) { feedback('group-feedback', '请选择 32 KB 以内的 PNG。', true); return; }
-          void file.arrayBuffer().then(bytes => configure({
-            avatar_png: btoa(String.fromCharCode(...new Uint8Array(bytes))),
-          })).catch(error => feedback('group-feedback', errors[error.message] ?? '无法更新头像。', true));
-        });
-        management.append(makeButton('设置公开名称', async () => {
-          const value = await roomInput('公开名称（留空设为私有）', detail.public_name ?? '');
-          if (value !== null) await configure({ public_name: value.trim() });
-        }, 'group-feedback'));
-        management.append(makeButton(detail.join_approval ? '关闭加入审批' : '开启加入审批',
-          () => configure({ join_approval: !detail.join_approval }), 'group-feedback'));
-        if (channel) management.append(makeButton('绑定讨论群', async () => {
-          const groups = (await call('listGroups')).items.filter(item => item.type === 'GROUP' && item.encryption_mode === 'CLOUD' && item.role === 'OWNER');
-          const chosen = await roomInput('选择讨论群', detail.discussion_group_id ?? '', false,
-            [{ group_id: '', group_name: '取消绑定' }, ...groups]);
-          if (chosen !== null) await configure({ discussion_group_id: chosen });
-        }, 'group-feedback'));
-        if (!channel) management.append(makeButton(detail.full_history ? '仅显示加入后的历史' : '允许新成员查看历史',
-          () => configure({ full_history: !detail.full_history }), 'group-feedback'),
-        makeButton(detail.members_can_send ? '仅管理员可发言' : '允许成员发言',
-          () => configure({ members_can_send: !detail.members_can_send }), 'group-feedback'),
-        makeButton('设置慢速模式', async () => {
-          const seconds = await roomInput('发言间隔秒数（0 为关闭）', String(detail.slow_seconds ?? 0));
-          if (seconds !== null) await configure({ slow_seconds: Number(seconds) });
-        }, 'group-feedback'));
-      }
-      if (!channel) {
-        const topics = (await call('room', { operation: 'topics', target: groupId })).items;
-        if (!dialog.open || version !== groupView) return;
-        for (const topic of topics) management.append(makeButton(topic.name, async () => {
-          dialog.close();
-          const parent = { ...detail, label: detail.name, can_send: manager || detail.members_can_send };
-          await openThread({ ...parent, topic_id: topic.topic_id, parent }, `${detail.name} · ${topic.name}`);
-        }, 'group-feedback'));
-        if (manager) management.append(makeButton('新建话题', async () => {
-          const name = await roomInput('话题名称', '');
-          if (!name?.trim()) return;
-          await call('room', { operation: 'topic', target: groupId, body: { name: name.trim() } });
-          await openGroup(groupId);
-        }, 'group-feedback'));
-      }
+      if (detail.role === 'OWNER') renderGroupSettings(view);
+      if (!channel) work.push(loadGroupTopics(view));
     }
-    element('invite-group').hidden = !['OWNER', 'ADMIN'].includes(detail.role);
-    element('group-report').textContent = channel ? '举报频道' : '举报群聊';
-    element('group-report').hidden = false;
-    element('group-friends').replaceChildren(...Array.from(state.contacts.values(),
-      contact => new Option(contact.display_name || contact.username, contact.user_id)));
-    if (!channel || manager) list.append(node('h3', 'group-list-title', channel ? '订阅者' : '群成员'));
-    if (detail.role !== 'OWNER' && detail.self_user_id) list.append(makeButton(channel ? '取消订阅' : '退出群聊', async () => {
-      if (!await confirmAction(channel ? '取消订阅此频道？' : '退出此群聊？', { destructive: true })) return;
-      await call('removeGroupMember', { groupId, userId: detail.self_user_id });
-      if (currentGroup?.group_id === groupId) dialog.close();
-      await refreshSection();
-    }, 'group-feedback'));
-    renderGroupMembers(list, detail, members, version);
+    if (manager) {
+      element('group-invitations-section').hidden = false;
+      element('invite-group').hidden = false;
+      element('group-friends').replaceChildren(...Array.from(state.contacts.values())
+        .filter(contact => !blockedUsers.has(contact.user_id))
+        .map(contact => new Option(contact.display_name || contact.username, contact.user_id)));
+    }
+    if (detail.role !== 'OWNER' && detail.self_user_id) {
+      const exit = element('group-exit-actions');
+      exit.hidden = false;
+      const label = channel ? '取消订阅' : '退出群聊';
+      exit.append(groupButton(view, label, 'leave', async current => {
+        if (!await confirmAction(channel ? '取消订阅此频道？' : '退出此群聊？', { label, destructive: true }) || !current()) return;
+        await call('removeGroupMember', { groupId: view.id, userId: detail.self_user_id });
+        if (state.account !== view.account) return;
+        if (state.selected?.group_id === view.id) leaveRoomThread();
+        if (groupCurrent(view)) groupDialog.close();
+        if (['conversations', 'groups'].includes(state.section)) await refreshSection();
+      }));
+    }
+    if (!channel || manager) {
+      element('group-members-title').textContent = channel ? '订阅者' : '群成员';
+      element('group-members-section').hidden = false;
+      view.membersLoading = false;
+      work.push(loadGroupMembers(view));
+    } else {
+      view.members.clear();
+      view.memberCursor = undefined;
+    }
+    await Promise.all(work);
+    if (groupReady(view, revision)) groupDialog.scrollTop = view.scrollTop;
   } catch (error) {
-    if (dialog.open && version === groupView) {
-      element('group-state').textContent = '无法读取群资料。';
-      feedback('group-feedback', errors[error.message] ?? '请刷新后重试。', true);
+    if (!groupCurrent(view, revision)) return;
+    const gone = error.message === 'RESOURCE_NOT_FOUND' && (view.detail || state.selected?.group_id === view.id);
+    element('group-state').textContent = gone ? '你当前无法查看此群资料。' : '无法加载群资料。';
+    feedback('group-feedback', operationError(error, '请重试。'), true);
+    element('retry-group').hidden = false;
+    if (gone && state.selected?.group_id === view.id) leaveRoomThread();
+  }
+}
+
+function paintGroupIdentity(detail) {
+  const title = element('group-title');
+  title.textContent = title.title = detail.name || detail.group_id;
+  element('group-description').textContent = detail.description || '暂无简介';
+  setAvatar(element('group-avatar'), detail.name || '群', false, null, detail.avatar_png);
+  element('group-identity').hidden = false;
+  const channel = detail.type === 'CHANNEL';
+  const kind = channel ? '频道' : detail.encryption_mode === 'CLOUD' ? '云群聊' : '秘密群聊';
+  const role = channel && detail.role === 'MEMBER' ? '订阅者' : groupRoles[detail.role];
+  const info = [kind, '你的身份：' + role];
+  if (Number.isSafeInteger(detail.member_count)) info.push(detail.member_count + (channel ? ' 位订阅者' : ' 位成员'));
+  if (detail.public_name) info.push('@' + detail.public_name);
+  if (detail.encryption_mode !== 'CLOUD') info.push(detail.crypto_state === 'READY' ? '群密钥已就绪' : '等待群密钥更新');
+  element('group-state').textContent = info.join(' · ');
+  element('group-report').textContent = channel ? '举报频道' : '举报群聊';
+  element('group-report').hidden = false;
+}
+
+function updateGroupLock(view, key) {
+  for (const control of groupDialog.querySelectorAll('[data-group-lock="' + CSS.escape(key) + '"]')) {
+    control.setAttribute('aria-disabled', String(view.locks.has(key)));
+  }
+}
+
+async function groupAction(view, revision, key, perform, feedbackId) {
+  const current = () => groupReady(view, revision);
+  if (!current() || view.locks.has(key)) return;
+  view.locks.add(key);
+  updateGroupLock(view, key);
+  feedback(feedbackId);
+  try {
+    await perform(current);
+  } catch (error) {
+    if (current()) feedback(feedbackId, operationError(error, '操作未完成，请重试。'), true);
+  } finally {
+    view.locks.delete(key);
+    if (groupCurrent(view)) updateGroupLock(view, key);
+  }
+}
+
+function groupButton(view, label, key, perform, feedbackId = 'group-feedback') {
+  const revision = view.revision;
+  const button = node('button', '', label);
+  button.type = 'button';
+  button.dataset.groupLock = key;
+  button.setAttribute('aria-disabled', String(view.locks.has(key)));
+  button.onclick = () => void groupAction(view, revision, key, perform, feedbackId);
+  return button;
+}
+
+function renderGroupInviteActions(view) {
+  element('group-invite-actions').append(
+    groupButton(view, '生成邀请链接', 'links', async current => {
+      const { token } = await call('room', { operation: 'link', target: view.id, body: { hours: 24 } });
+      if (current()) await roomInput('邀请链接 · 24 小时有效', 'blackhole://invite/' + token, true);
+    }),
+    groupButton(view, '撤销邀请链接', 'links', async current => {
+      if (!await confirmAction('撤销所有邀请链接？', { label: '撤销', destructive: true }) || !current()) return;
+      await call('room', { operation: 'revoke', target: view.id });
+      if (current()) feedback('group-feedback', '已撤销邀请链接。');
+    }));
+}
+
+async function loadGroupSubsection(view, container, read, render, subject) {
+  const revision = view.revision;
+  const request = {};
+  view.sections.set(container, request);
+  const current = () => groupReady(view, revision) && view.sections.get(container) === request;
+  container.replaceChildren();
+  groupStatus(container, '正在加载' + subject + '…');
+  try {
+    const { items } = await read();
+    if (!current()) return;
+    container.replaceChildren();
+    render(items);
+  } catch (error) {
+    if (!current()) return;
+    container.replaceChildren();
+    groupStatus(container, operationError(error, '无法加载' + subject + '。'), true);
+    container.append(groupButton(view, '重试加载' + subject, subject, () => loadGroupSubsection(view, container, read, render, subject)));
+  }
+}
+
+function loadGroupRequests(view) {
+  const list = element('group-requests');
+  return loadGroupSubsection(view, list, () => call('room', { operation: 'requests', target: view.id }), items => {
+    if (!items.length) groupStatus(list, '暂无待审核的加入申请。');
+    for (const applicant of items) {
+      const decide = (decision, label) => groupButton(view, label, 'request:' + applicant.user_id, async current => {
+        await call('room', { operation: 'decide', target: view.id, query: applicant.user_id, body: { decision } });
+        if (!current()) return;
+        if (decision === 'ACCEPT') await loadGroupDetails(view);
+        else await loadGroupRequests(view);
+      });
+      row(list, applicant.username || applicant.user_id, '待审核', [decide('ACCEPT', '批准'), decide('REJECT', '拒绝')])
+        .dataset.userId = applicant.user_id;
+    }
+  }, '加入申请');
+}
+
+function loadGroupTopics(view) {
+  const section = element('group-topics-section');
+  const list = element('group-topics');
+  section.hidden = false;
+  return loadGroupSubsection(view, list, () => call('room', { operation: 'topics', target: view.id }), items => {
+    const detail = view.detail;
+    for (const topic of items) list.append(groupButton(view, topic.name, 'topic:' + topic.topic_id, async () => {
+      view.restoreFocus = false;
+      groupDialog.close();
+      const parent = { ...detail, label: detail.name, can_send: groupCanSend(detail) };
+      await openThread({ ...parent, topic_id: topic.topic_id, parent }, detail.name + ' · ' + topic.name);
+    }));
+    if (!items.length) groupStatus(list, '暂无群话题。');
+    if (groupManager(detail)) list.append(groupButton(view, '新建话题', 'new-topic', async current => {
+      const name = await roomInput('话题名称', '');
+      if (!name?.trim() || !current()) return;
+      await call('room', { operation: 'topic', target: view.id, body: { name: name.trim() } });
+      if (current()) await loadGroupTopics(view);
+    }));
+  }, '群话题');
+}
+
+function renderGroupSettings(view) {
+  const detail = view.detail;
+  const management = element('room-actions');
+  const revision = view.revision;
+  element('group-settings-section').hidden = false;
+  const configure = async (body, current) => {
+    if (!current()) return;
+    await call('room', { operation: 'settings', target: view.id, body });
+    if (current()) await loadGroupDetails(view);
+  };
+  const button = (label, perform) => groupButton(view, label, 'settings', perform);
+  const avatar = node('input');
+  avatar.type = 'file';
+  avatar.accept = 'image/png';
+  avatar.hidden = true;
+  management.append(avatar, button('更换头像', () => avatar.click()));
+  avatar.onchange = () => {
+    const file = avatar.files[0];
+    avatar.value = '';
+    if (!file) return;
+    void groupAction(view, revision, 'settings', async current => {
+      if (file.size > 32768) { feedback('group-feedback', '请选择 32 KB 以内的 PNG。', true); return; }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await configure({ avatar_png: btoa(String.fromCharCode(...bytes)) }, current);
+    }, 'group-feedback');
+  };
+  management.append(
+    button('设置公开名称', async current => {
+      const value = await roomInput('公开名称（留空设为私有）', detail.public_name ?? '');
+      if (value !== null) await configure({ public_name: value.trim() }, current);
+    }),
+    button(detail.join_approval ? '关闭加入审批' : '开启加入审批', current => configure({ join_approval: !detail.join_approval }, current)),
+  );
+  if (detail.type === 'CHANNEL') {
+    management.append(button('绑定讨论群', async current => {
+      const groups = await readDirectoryPages(pageToken => call('listGroups', { pageToken }), 'conversation_id', new Map(),
+        undefined, Infinity, current);
+      if (!groups || !current()) return;
+      const choices = Array.from(groups.items.values()).filter(item => item.type === 'GROUP' && item.encryption_mode === 'CLOUD' && item.role === 'OWNER');
+      const selected = detail.discussion_group_id || '';
+      if (selected && !choices.some(group => group.group_id === selected)) {
+        choices.unshift({ group_id: selected, group_name: '保留当前讨论群' });
+      }
+      choices.unshift({ group_id: '', group_name: '取消绑定' });
+      const chosen = await roomInput('选择讨论群', selected, false, choices);
+      if (chosen !== null && chosen !== selected) await configure({ discussion_group_id: chosen }, current);
+    }));
+  } else {
+    management.append(
+      button(detail.full_history ? '仅显示加入后的历史' : '允许新成员查看历史', current => configure({ full_history: !detail.full_history }, current)),
+      button(detail.members_can_send ? '仅管理员可发言' : '允许成员发言', current => configure({ members_can_send: !detail.members_can_send }, current)),
+      button('设置慢速模式', async current => {
+        const seconds = await roomInput('发言间隔秒数（0 为关闭）', String(detail.slow_seconds ?? 0));
+        if (seconds !== null) await configure({ slow_seconds: Number(seconds) }, current);
+      }),
+    );
+  }
+}
+
+async function loadGroupMembers(view, more = false) {
+  const revision = view.revision;
+  const detail = view.detail;
+  if (!groupReady(view, revision) || detail.type === 'CHANNEL' && !groupManager(detail) ||
+      view.membersLoading || more && !view.memberCursor) return;
+  const list = element('group-members');
+  const current = () => groupReady(view, revision);
+  const memberLabel = detail.type === 'CHANNEL' ? '订阅者' : '成员';
+  const top = groupDialog.scrollTop;
+  const restorePager = list.contains(document.activeElement) && document.activeElement.classList.contains('group-members-more');
+  view.membersLoading = true;
+  if (!more) list.replaceChildren();
+  const previous = list.querySelector('.group-members-more');
+  if (previous) previous.setAttribute('aria-disabled', 'true');
+  list.querySelector('.room-section-state')?.remove();
+  const status = groupStatus(list, '正在加载' + memberLabel + '…');
+  try {
+    const page = await readDirectoryPages(pageToken => call('groupMembers', { groupId: view.id, pageToken }),
+      'user_id', more ? new Map(view.members) : new Map(), more ? view.memberCursor : undefined,
+      more ? 0 : view.members.size, current);
+    if (!page || !current()) return;
+    const before = view.members;
+    view.members = page.items;
+    view.memberCursor = page.cursor;
+    if (!more) list.replaceChildren();
+    status.remove();
+    previous?.remove();
+    for (const [id, member] of view.members) {
+      if (!more || !before.has(id)) renderGroupMember(list, view, detail, member);
+    }
+    if (!view.members.size) groupStatus(list, '暂无' + memberLabel + '。');
+    if (view.memberCursor) {
+      const pager = groupButton(view, '加载更多' + memberLabel, 'members-page', () => loadGroupMembers(view, true));
+      pager.className = 'group-members-more';
+      list.append(pager);
+    }
+  } catch (error) {
+    if (!current()) return;
+    status.remove();
+    previous?.remove();
+    groupStatus(list, operationError(error, '无法加载' + memberLabel + '。'), true);
+    const retry = groupButton(view, '重试加载' + memberLabel, 'members-page', () => loadGroupMembers(view, more));
+    retry.className = 'group-members-more';
+    list.append(retry);
+  } finally {
+    if (current()) {
+      view.membersLoading = false;
+      groupDialog.scrollTop = top;
+      if (restorePager) (list.querySelector('.group-members-more') ?? list.lastElementChild)?.focus({ preventScroll: true });
     }
   }
 }
 
-function renderGroupMembers(list, group, page, version) {
-  const roles = { OWNER: '群主', ADMIN: '管理员', MEMBER: '成员' };
-  const groupId = group.group_id;
-  for (const member of page.items) {
-    const userId = member.user_id;
-    const self = userId === group.self_user_id;
-    const controls = [];
-    const actionFor = (label, command, args = {}, confirmation = '') => makeButton(label, async () => {
+function renderGroupMember(list, view, group, member) {
+  const userId = member.user_id;
+  const self = userId === group.self_user_id;
+  const controls = [];
+  const display = member.username || contactLabel(userId);
+  const actionFor = (label, command, args = {}, confirmation = '') =>
+    groupButton(view, label, 'member:' + userId, async current => {
       if (confirmation && !await confirmAction(confirmation, { label, destructive: true })) return;
-      await call(command, { groupId, userId, ...args });
-      if (currentGroup?.group_id === groupId && element('group-dialog').open) await openGroup(groupId);
-    }, 'group-feedback');
-    if (!self && group.role === 'OWNER' && member.role !== 'OWNER') {
-      const role = member.role === 'ADMIN' ? 'MEMBER' : 'ADMIN';
-      controls.push(actionFor(role === 'ADMIN' ? '设为管理员' : '取消管理员', 'setGroupRole', { role }));
-      controls.push(actionFor('转让群主', 'transferGroup', {}, '确认转让群主？'));
-    }
-    if (!self && member.role !== 'OWNER' &&
-        (group.role === 'OWNER' || (group.role === 'ADMIN' && member.role === 'MEMBER'))) {
-      controls.push(actionFor('移除成员', 'removeGroupMember', {}, '确认移除此成员？'));
-    }
-    row(list, self ? '我' : member.username || contactLabel(userId), roles[member.role] || member.role, controls);
+      if (!current()) return;
+      await call(command, { groupId: view.id, userId, ...args });
+      if (current()) await loadGroupDetails(view);
+    });
+  if (!self && group.role === 'OWNER' && member.role !== 'OWNER') {
+    const role = member.role === 'ADMIN' ? 'MEMBER' : 'ADMIN';
+    controls.push(actionFor(role === 'ADMIN' ? '设为管理员' : '取消管理员', 'setGroupRole', { role }),
+      actionFor('转让群主', 'transferGroup', {}, '确认将群主转让给 ' + display + '？'));
   }
-  if (!page.next_page_token) return;
-  const more = makeButton('加载更多成员', async () => {
-    const next = await call('groupMembers', { groupId, pageToken: page.next_page_token });
-    if (version !== groupView) return;
-    more.remove();
-    renderGroupMembers(list, group, next, version);
-  }, 'group-feedback');
-  list.append(more);
+  if (!self && member.role !== 'OWNER' &&
+      (group.role === 'OWNER' || group.role === 'ADMIN' && member.role === 'MEMBER')) {
+    controls.push(actionFor('移除成员', 'removeGroupMember', {}, '确认移除 ' + display + '？'));
+  }
+  const role = member.role === 'MEMBER' && group.type === 'CHANNEL' ? '订阅者' : groupRoles[member.role];
+  const entry = row(list, display + (self ? '（我）' : ''), role, controls);
+  entry.classList.add('room-member');
+  entry.dataset.userId = userId;
+  entry.tabIndex = -1;
 }
 
 async function openThread(conversation, label) {
@@ -806,7 +1906,8 @@ async function openThread(conversation, label) {
   updateSelectedConversation();
   updateThreadSettings();
   state.messages.clear();
-  state.before = state.latestRead = null;
+  state.before = undefined;
+  state.latestRead = null;
   state.retryDraft = null;
   const version = ++state.historyView;
   element('thread-title').textContent = label;
@@ -849,13 +1950,20 @@ function updateThreadRoom() {
   element('thread-menu').hidden = !conversation;
   element('thread-parent').hidden = !conversation?.parent;
   element('thread-parent').textContent = conversation?.reply_to ? '返回频道' : '返回群聊';
-  element('thread-origin').hidden = !conversation?.reply_to;
+  element('thread-origin').hidden = !conversation?.reply_to || !conversation.parent;
   element('thread-pin').hidden = !conversation?.pinned_message_id;
   element('mention-options').hidden = true;
   element('composer').hidden = !state.mode.fixtures || !conversation ||
-    (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || conversation.can_send === false));
+    (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || !conversation.can_send || conversation.roomPermissionsPending));
   sendingAllowed = !element('composer').hidden;
-  if (!sendingAllowed) clearVoiceComposer();
+  const blocked = element('composer-blocked');
+  blocked.hidden = !conversation || sendingAllowed;
+  if (!blocked.hidden) {
+    blocked.textContent = conversation.roomPermissionsPending ? '正在核对会话权限…' :
+      !state.mode.fixtures ? '此版本未启用消息发送。' :
+      conversation.type === 'CHANNEL' ? '你可以阅读此频道的消息。' : '当前无法在此会话发送消息。';
+  }
+  if (!sendingAllowed && !conversation?.roomPermissionsPending) clearVoiceComposer();
   element('send-message').textContent = conversation?.type === 'CHANNEL' ? '发布' : '发送';
   syncComposeActions();
 }
@@ -864,6 +1972,7 @@ function syncComposeActions() {
   const hasText = Boolean(element('message').value.trim());
   element('send-message').setAttribute('aria-disabled', String(!hasText));
   element('record-voice').hidden = hasText;
+  element('pending-send').hidden = !state.retryDraft;
 }
 
 function draftRoom(room) {
@@ -878,13 +1987,27 @@ function draftKey(room) {
 function setReply(message) {
   state.replyTo = message?.message_id;
   state.replyTopic = message?.topic_id;
-  const button = element('reply-target');
-  button.hidden = !message;
-  button.textContent = message ? `回复 ${message.sender_username || '消息'} · 取消` : '取消回复';
+  updateReplyPreview();
+}
+
+function messageSummary(entry) {
+  if (!entry) return '原消息不可用';
+  if (entry.content_state === 'RECALLED') return '消息已撤回';
+  if (entry.fixture_attachment) return entry.fixture_attachment.name || '附件消息';
+  return entry.fixture_text?.trim().replace(/\s+/g, ' ') || '消息内容不可用';
+}
+
+function updateReplyPreview() {
+  const entry = state.messages.get(state.replyTo);
+  element('reply-preview').hidden = !state.replyTo;
+  element('reply-author').textContent = entry?.sender_username && entry.content_state !== 'RECALLED'
+    ? `回复 ${entry.sender_username}` : '回复消息';
+  element('reply-excerpt').textContent = state.replyTo ? messageSummary(entry) : '';
 }
 
 function roomInput(title, initial, readonly = false, choices = null) {
   const dialog = element('room-input');
+  if (dialog.open) return Promise.resolve(null);
   const input = element('room-input-value');
   element('room-input-title').textContent = title;
   input.value = initial;
@@ -923,7 +2046,6 @@ async function loadHistory(older, background) {
   const generation = state.historyView;
   const conversationId = state.selected.conversation_id;
   const before = older ? state.before : null;
-  const timeline = element('timeline');
   try {
     if (!older && !state.messages.size && state.selected.encryption_mode === 'CLOUD') {
       const cached = await call('cachedHistory', { conversationId, topicId: state.selected.topic_id, replyTo: state.selected.reply_to })
@@ -939,15 +2061,20 @@ async function loadHistory(older, background) {
     const result = await call('history', { conversationId, before, topicId: state.selected.topic_id, replyTo: state.selected.reply_to });
     if (generation !== state.historyView || (older && before !== state.before)) return;
     if (!older && !result.items.length) state.messages.clear();
-    const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+    const atBottom = !timelineRows.length || isAtLatest();
     if (!older && state.messages.size && result.items.length &&
         !result.items.some(item => state.messages.has(item.message_id))) {
       if (timelineRows.length && BigInt(result.items[0].seq) < BigInt(timelineRows.at(-1).seq)) return;
-      if (background && !atBottom) return;
+      if (!atBottom) return;
       state.messages.clear();
       rowHeights.clear();
+      state.before = undefined;
     }
-    if (older || !state.messages.size) state.before = result.next_before_seq;
+    // Live events or cache can paint before the first server cursor is known.
+    // A null cursor already means the oldest page has been reached.
+    if (older || state.before === undefined || !state.messages.size) {
+      state.before = result.next_before_seq ?? null;
+    }
     let changed = false;
     for (const item of result.items) {
       if (hiddenMessages.has(item.message_id)) continue;
@@ -966,9 +2093,9 @@ async function loadHistory(older, background) {
       feedback('thread-feedback');
     }
     if (generation !== state.historyView) return;
-    if (changed || !state.messages.size || !background) paintHistory(!older && (atBottom || !background));
+    if (changed || !state.messages.size || !background) paintHistory(!older && atBottom);
     element('history-more').hidden = !state.before;
-    if (document.hasFocus() && !older && result.items.length && !state.selected.topic_id && !state.selected.reply_to) {
+    if (document.hasFocus() && !older && isAtLatest() && result.items.length && !state.selected.topic_id && !state.selected.reply_to) {
       const seq = result.items[0].seq;
       if (seq !== state.latestRead) {
         await call('markRead', { conversationId, seq });
@@ -977,7 +2104,11 @@ async function loadHistory(older, background) {
     }
   } catch (error) {
     if (generation !== state.historyView) return;
-    if (['RESOURCE_NOT_FOUND', 'FORBIDDEN'].includes(error.message)) state.messages.clear();
+    if (['RESOURCE_NOT_FOUND', 'FORBIDDEN'].includes(error.message)) {
+      state.messages.clear();
+      state.before = null;
+      element('history-more').hidden = true;
+    }
     if (!state.messages.size) resetTimeline(errors[error.message] ?? '无法加载消息。');
     if (!background) feedback('thread-feedback', errors[error.message] ?? '无法加载消息。', true);
   }
@@ -1556,8 +2687,9 @@ function addAttachment(item, attachment) {
 
 const timeline = element('timeline');
 const messageTimeFormat = new Intl.DateTimeFormat('zh-CN', {
-  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
+const messageDateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full' });
 const beforeRows = node('div', 'timeline-spacer');
 const afterRows = node('div', 'timeline-spacer');
 beforeRows.setAttribute('aria-hidden', 'true');
@@ -1565,20 +2697,51 @@ afterRows.setAttribute('aria-hidden', 'true');
 const rowHeights = new Map();
 let timelineRows = [];
 let rowIndices = new Map();
+let rowDates = new Map();
 let rowOffsets = [16];
 let timelineWidth = 0;
 let timelineFrame = 0;
 let refreshMeasurements = false;
 let lastScrollTop = 0;
+let followingLatest = true;
 
 function resetTimeline(message) {
+  updateReplyPreview();
   timelineRows = [];
   rowIndices.clear();
   rowHeights.clear();
+  rowDates.clear();
   rowOffsets = [16];
   for (const row of timeline.querySelectorAll('.message-row')) rowMeasurements.unobserve(row);
   timeline.replaceChildren(node('p', 'empty thread-placeholder', message));
+  element('jump-latest').hidden = true;
   lastScrollTop = 0;
+  followingLatest = true;
+}
+
+function messageDate(entry) {
+  if (typeof entry.committed_at !== 'string') return null;
+  const date = new Date(entry.committed_at);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function rebuildDateSeparators() {
+  const dates = new Map();
+  let previousDay;
+  for (const entry of timelineRows) {
+    const date = messageDate(entry);
+    if (!date) continue;
+    const day = date.toDateString();
+    if (day !== previousDay) dates.set(entry.message_id, messageDateFormat.format(date));
+    previousDay = day;
+  }
+  for (const [id, date] of dates) {
+    if (rowDates.get(id) !== date) rowHeights.delete(id);
+  }
+  for (const id of rowDates.keys()) {
+    if (!dates.has(id)) rowHeights.delete(id);
+  }
+  rowDates = dates;
 }
 
 function rebuildOffsets() {
@@ -1588,7 +2751,8 @@ function rebuildOffsets() {
     const media = attachment?.type?.startsWith('image/') || attachment?.type?.startsWith('video/');
     const estimated = media ? Math.min(380, Math.max(0, timelineWidth - 40)) * 10 / 16 + 41
       : attachment ? 140 : 62;
-    rowOffsets.push(rowOffsets.at(-1) + (rowHeights.get(entry.message_id) ?? estimated));
+    const dateHeight = rowDates.has(entry.message_id) ? 36 : 0;
+    rowOffsets.push(rowOffsets.at(-1) + (rowHeights.get(entry.message_id) ?? (estimated + dateHeight)));
   }
 }
 
@@ -1603,12 +2767,17 @@ function rowAt(offset) {
   return low;
 }
 
+function messageContentTop(row) {
+  const content = row.querySelector(':scope > :not(.message-date, .message-avatar)');
+  return (content || row).getBoundingClientRect().top;
+}
+
 function timelineAnchor() {
   const viewport = timeline.getBoundingClientRect();
   for (const row of timeline.querySelectorAll('.message-row')) {
     const bounds = row.getBoundingClientRect();
     if (bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
-      return { id: row.dataset.messageId, offset: viewport.top - bounds.top };
+      return { id: row.dataset.messageId, offset: viewport.top - messageContentTop(row) };
     }
   }
   const index = rowAt(timeline.scrollTop);
@@ -1618,6 +2787,17 @@ function timelineAnchor() {
 function anchorScrollTop(anchor) {
   const index = rowIndices.get(anchor.id);
   return index === undefined ? timeline.scrollTop : rowOffsets[index] + anchor.offset;
+}
+
+function isAtLatest() {
+  return timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+}
+
+function saveTimelinePosition() {
+  lastScrollTop = timeline.scrollTop;
+  followingLatest = isAtLatest();
+  element('jump-latest').hidden = !timelineRows.length ||
+    timeline.scrollHeight - timeline.clientHeight - lastScrollTop < 240;
 }
 
 function renderTimeline(scrollTop, followLatest = false, anchor = null) {
@@ -1638,8 +2818,13 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
     const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
     const receipt = entry.content_state === 'RECALLED' ? '' :
       entry.read_by_peer ? '已读' : entry.delivered_at ? '已送达' : '';
+    const dateLabel = rowDates.get(entry.message_id);
+    const quote = entry.reply_message_id && state.messages.get(entry.reply_message_id);
+    const quoteSummary = quote ? messageSummary(quote) : '';
     const presentation = JSON.stringify([content, attachment, receipt, entry.edited_at, entry.reply_message_id,
-      state.selected.role, state.selected.discussion_group_id, state.selected.pinned_message_id, sendingAllowed]);
+      entry.committed_at, entry.sender_username, entry.is_own, quoteSummary,
+      state.selected.role, state.selected.discussion_group_id, state.selected.pinned_message_id,
+      state.selected.roomPermissionsPending, sendingAllowed]);
     let item = existing.get(entry.message_id);
     const position = previous ? previous.nextElementSibling : beforeRows.nextElementSibling;
     if (item?.dataset.presentation !== presentation) {
@@ -1656,11 +2841,20 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
         item.classList.add('has-message-avatar');
       }
       const meta = node('p', 'meta');
-      const date = new Date(entry.committed_at);
-      const time = Number.isNaN(date.getTime()) ? '' : messageTimeFormat.format(date);
+      const date = messageDate(entry);
+      const time = date ? messageTimeFormat.format(date) : '';
       meta.textContent = [state.selected.type !== 'DIRECT' && entry.sender_username, time, entry.edited_at && '已编辑', receipt].filter(Boolean).join(' · ');
       if (entry.reply_message_id) {
-        item.append(makeButton('查看原消息', () => showMessage(entry.reply_message_id), 'thread-feedback'));
+        const button = makeButton('查看原消息', () => showMessage(entry.reply_message_id), 'thread-feedback');
+        button.className = 'message-quote';
+        if (quoteSummary) {
+          const excerpt = node('span', 'message-quote-summary', quoteSummary);
+          excerpt.id = 'quote-' + entry.message_id;
+          button.setAttribute('aria-label', '查看原消息');
+          button.setAttribute('aria-describedby', excerpt.id);
+          button.append(excerpt);
+        }
+        item.append(button);
       }
       const voice = attachment?.voiceDuration && existing.get(entry.message_id)?.querySelector('.voice-message');
       if (voice && voice.dataset.attachmentId === attachment.id) item.append(voice);
@@ -1681,7 +2875,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       });
       const actions = node('div', 'row-actions');
       const generation = state.historyView;
-      const manager = ['OWNER', 'ADMIN'].includes(state.selected.role);
+      const manager = !state.selected.roomPermissionsPending && groupManager(state.selected);
       if ((own || manager) && entry.content_state !== 'RECALLED') {
         actions.append(makeButton('撤回', async () => {
           if (!await confirmAction('撤回该消息？', { label: '撤回', destructive: true })) return;
@@ -1703,12 +2897,18 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
         }, 'thread-feedback'));
         const pinned = state.selected.pinned_message_id === entry.message_id;
         if (manager) actions.append(makeButton(pinned ? '取消置顶' : '置顶消息', async () => {
-          await call('room', { operation: 'pin', target: state.selected.group_id, body: { message_id: pinned ? '' : entry.message_id } });
-          await refreshRoomThread(state.selected.group_id);
+          const thread = state.selected;
+          if (state.historyView !== generation || thread.roomPermissionsPending || !groupManager(thread)) return;
+          await call('room', { operation: 'pin', target: thread.group_id, body: { message_id: pinned ? '' : entry.message_id } });
+          if (state.selected === thread) await refreshRoomThread(thread.group_id);
         }, 'thread-feedback'));
         if (manager && state.selected.type === 'CHANNEL' && !attachment) actions.append(makeButton('编辑帖子', async () => {
+          const thread = state.selected;
           const value = await roomInput('编辑帖子', content);
-          if (value?.trim()) await call('room', { operation: 'edit', target: entry.message_id, body: { content: value.trim() } });
+          if (value?.trim() && state.historyView === generation && state.selected === thread &&
+              !thread.roomPermissionsPending && groupManager(thread)) {
+            await call('room', { operation: 'edit', target: entry.message_id, body: { content: value.trim() } });
+          }
         }, 'thread-feedback'));
       }
       actions.append(makeButton('为自己删除', async () => {
@@ -1724,6 +2924,16 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       item.append(footer);
       rowMeasurements.observe(item);
     }
+    const separator = item.firstElementChild?.classList.contains('message-date') ? item.firstElementChild : null;
+    if (dateLabel && !separator) {
+      const day = node('time', 'message-date', dateLabel);
+      day.dateTime = entry.committed_at;
+      item.prepend(day);
+    } else if (dateLabel && separator.textContent !== dateLabel) {
+      separator.textContent = dateLabel;
+    } else if (!dateLabel) {
+      separator?.remove();
+    }
     if (item !== position) timeline.insertBefore(item, position);
     if (existing.get(entry.message_id) === item) existing.delete(entry.message_id);
     if (entry.message_id === anchor?.id) anchorRow = item;
@@ -1735,13 +2945,14 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
   }
   let destination = top;
   if (followLatest) destination = timeline.scrollHeight;
-  else if (anchorRow) destination = timeline.scrollTop + anchorRow.getBoundingClientRect().top
+  else if (anchorRow) destination = timeline.scrollTop + messageContentTop(anchorRow)
     - timeline.getBoundingClientRect().top + anchor.offset;
   if (timeline.scrollTop !== destination) timeline.scrollTop = destination;
-  lastScrollTop = timeline.scrollTop;
+  saveTimelinePosition();
 }
 
 function paintHistory(followLatest) {
+  updateReplyPreview();
   if (!state.messages.size) {
     closeMediaViewer();
     resetTimeline('还没有消息。');
@@ -1750,6 +2961,7 @@ function paintHistory(followLatest) {
   const anchor = timelineAnchor();
   timelineRows = Array.from(state.messages.values()).sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1));
   rowIndices = new Map(timelineRows.map((entry, index) => [entry.message_id, index]));
+  rebuildDateSeparators();
   rebuildOffsets();
   renderTimeline(followLatest ? rowOffsets.at(-1) + 16 : anchorScrollTop(anchor), followLatest, anchor);
   if (viewer) {
@@ -1767,26 +2979,44 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
     return;
   }
   if (snapshot) {
+    if (reset) {
+      socialPages.clear();
+      state.contacts.clear();
+      blockedUsers.clear();
+      pendingFriendRequests.clear();
+      resolvedFriendRequests.clear();
+    }
     if (reset && state.section === 'conversations') {
       state.conversationPage = null;
       element('directory-list').replaceChildren();
     }
     for (const item of snapshot) {
       if (item.type === 'CONVERSATION') applyConversationSettings(item.data);
+      else if (item.type === 'CONTACT') state.contacts.set(item.data.user_id, item.data);
+      else if (item.type === 'BLOCK') blockedUsers.add(item.data.user_id);
+      else if (item.type === 'FRIEND_REQUEST' && item.data.state !== 'PENDING') rememberFriendRequest(item.data);
     }
     if (reset && state.selected) {
       state.historyView++;
       state.messages.clear();
-      state.before = state.latestRead = null;
+      state.before = undefined;
+      state.latestRead = null;
+      element('history-more').hidden = true;
       resetTimeline('正在重新同步消息…');
       void refreshHistory();
     }
-    void refreshSection();
+    if (reset) {
+      const rooms = new Set([state.selected?.group_id, state.selected?.parent?.group_id, groupView?.id]);
+      for (const room of rooms) if (room) handleGroupUpdate(room, true);
+    }
+    void refreshSection({ reuseSocial: !reset });
   }
   if (!events) return;
-  const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+  const atBottom = isAtLatest();
   let changed = false;
   let directoryChanged = false;
+  let socialChanged = false;
+  const roomsChanged = new Map();
   let read;
   for (const item of events) {
     const data = item.data;
@@ -1840,24 +3070,17 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
     } else if (item.event === 'group.updated' || item.event === 'group_invite.updated') {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
-      if (item.event === 'group.updated' && mentionCache?.group === data.group_id) mentionCache = undefined;
-      if (item.event === 'group.updated' && currentGroup?.group_id === data.group_id && element('group-dialog').open) {
-        if (data.visible === false) element('group-dialog').close();
-        else void openGroup(data.group_id);
-      }
-      if (item.event === 'group.updated' && state.selected?.group_id === data.group_id) {
-        if (data.visible === false) leaveRoomThread();
-        else void refreshRoomThread(data.group_id).then(() => {
-          if (mentionToken()) void updateMentions();
-        }).catch(() => {});
-      }
-    } else if (item.event === 'contact.updated' || item.event === 'friend_request.updated' ||
-        item.event === 'block.updated' || item.event === 'device.updated') {
-      if (item.event === 'block.updated' && data.user_id) invalidatePeerAvatar(data.user_id);
-      directoryChanged = true;
+      if (item.event === 'group.updated') roomsChanged.set(data.group_id, data.visible !== false);
+    } else if (['contact.updated', 'friend_request.updated', 'block.updated'].includes(item.event)) {
+      updateSocialRelationship(item.event, data);
+      socialChanged = true;
+      directoryChanged ||= !Object.hasOwn(socialSections, state.section);
+    } else if (item.event === 'device.updated') {
+      directoryChanged ||= state.section === 'devices';
     }
   }
-  if (changed) paintHistory(atBottom);
+  for (const [id, visible] of roomsChanged) handleGroupUpdate(id, visible);
+  if (changed && state.selected) paintHistory(atBottom);
   if (read && state.selected && !state.selected.topic_id && !state.selected.reply_to && document.hasFocus() && atBottom &&
       (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) {
     const conversationId = state.selected.conversation_id;
@@ -1866,7 +3089,8 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
           (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) state.latestRead = read;
     }).catch(() => {});
   }
-  if (directoryChanged) void refreshSection();
+  if (socialChanged) renderSocialDirectory();
+  if (directoryChanged) void refreshSection({ reuseSocial: true });
 });
 
 function applyConversationSettings(data) {
@@ -1896,16 +3120,74 @@ function leaveRoomThread() {
   resetTimeline('此会话已退出。');
 }
 
-async function refreshRoomThread(groupId) {
-  const detail = await call('groupDetails', groupId);
-  if (state.selected?.group_id !== groupId) return;
-  Object.assign(state.selected, detail, { can_send: detail.role !== 'MEMBER' || detail.type === 'GROUP' && detail.members_can_send });
+function closeGroupPrompts() {
+  for (const id of ['room-input', 'confirm-dialog']) if (element(id).open) element(id).close();
+}
+
+function handleGroupUpdate(groupId, visible) {
+  if (mentionCache?.group === groupId) mentionCache = undefined;
+  const view = groupView;
+  if (groupCurrent(view) && view.id === groupId) {
+    if (visible) void loadGroupDetails(view);
+    else {
+      closeGroupPrompts();
+      groupDialog.close();
+    }
+  }
+  const selected = state.selected;
+  if (selected?.parent?.group_id === groupId) {
+    selected.parent = visible ? { ...selected.parent } : undefined;
+    if (!visible && selected.group_id !== groupId) updateThreadRoom();
+  }
+  if (selected?.group_id !== groupId) return;
+  if (visible) void refreshRoomThread(groupId, true).catch(() => {});
+  else leaveRoomThread();
+}
+
+async function refreshRoomThread(groupId, revalidate = false) {
+  const selected = state.selected;
+  if (selected?.group_id !== groupId) return;
+  const account = state.account;
+  const version = ++roomThreadRevision;
+  const current = () => state.selected === selected && state.account === account && version === roomThreadRevision;
+  if (revalidate && !selected.roomPermissionsPending) {
+    selected.roomPermissionsPending = true;
+    updateThreadRoom();
+    if (state.messages.size) paintHistory(false);
+  }
+  let detail;
+  try {
+    selected.roomPermissionsLoading = true;
+    detail = await call('groupDetails', groupId);
+  } catch (error) {
+    if (!current()) return;
+    if (error.message === 'RESOURCE_NOT_FOUND') leaveRoomThread();
+    else if (selected.roomPermissionsPending) {
+      element('composer-blocked').textContent = '无法核对会话权限，请打开会话资料后重试。';
+      feedback('thread-feedback', operationError(error, '无法核对会话权限。'), true);
+    }
+    throw error;
+  } finally {
+    if (current()) selected.roomPermissionsLoading = false;
+  }
+  if (!current()) return;
+  if (!Object.hasOwn(groupRoles, detail.role)) {
+    leaveRoomThread();
+    return;
+  }
+  const permissions = { can_send: groupCanSend(detail), roomPermissionsPending: false };
+  Object.assign(selected, detail, permissions);
+  if (selected.parent?.group_id === groupId) Object.assign(selected.parent, detail, permissions);
+  if (revalidate) feedback('thread-feedback');
   updateThreadRoom();
   if (state.messages.size) paintHistory(false);
+  if (mentionToken()) void updateMentions();
 }
 
 async function showMessage(id) {
+  const view = state.historyView;
   const entry = await call('room', { operation: 'message', target: id });
+  if (view !== state.historyView) return;
   await roomInput('消息', entry.content_state === 'RECALLED' ? '消息已撤回' : entry.fixture_text ?? entry.fixture_attachment?.name ?? '消息内容不可用', true);
 }
 
@@ -1921,7 +3203,7 @@ function scheduleTimeline(measure = false) {
     }
     refreshMeasurements = false;
     const anchor = timelineAnchor();
-    const followLatest = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 20;
+    const followLatest = followingLatest;
     rebuildOffsets();
     renderTimeline(followLatest ? rowOffsets.at(-1) + 16 : anchorScrollTop(anchor), followLatest, anchor);
   });
@@ -1954,12 +3236,18 @@ const rowMeasurements = new ResizeObserver(entries => {
 rowMeasurements.observe(timeline);
 timeline.addEventListener('scroll', () => {
   if (timeline.scrollTop < 160 && timeline.scrollTop < lastScrollTop) void refreshHistory(true);
-  lastScrollTop = timeline.scrollTop;
+  saveTimelinePosition();
   scheduleTimeline();
 });
 timeline.addEventListener('wheel', event => {
   if (event.deltaY < 0 && timeline.scrollTop < 160) void refreshHistory(true);
 }, { passive: true });
+click('jump-latest', 'thread-feedback', async () => {
+  if (!timelineRows.length) return;
+  renderTimeline(rowOffsets.at(-1) + 16, true);
+  element('thread-title').focus({ preventScroll: true });
+  await refreshHistory();
+});
 
 submit('login-form', 'auth-feedback', async fields => {
   const session = await call('login', { phone: phoneAccount(fields), password: fields.password });
@@ -1970,7 +3258,7 @@ submit('login-form', 'auth-feedback', async fields => {
   }
   showAccount(session);
   if (session.fixture_profile === 'development' && session.device_status === 'PENDING_VERIFICATION') {
-    await action(element('activate-device'), 'auth-feedback', async () => showAccount(await call('activate')));
+    await verifyPendingDevice('activate');
   }
 });
 submit('register-form', 'auth-feedback', async fields => {
@@ -2033,17 +3321,20 @@ for (const input of [element('register-form').elements.prefix, element('register
   });
 }
 click('toggle-auth', 'auth-feedback', async () => setAuth(element('register-form').hidden ? 'register' : 'login'));
-click('activate-device', 'auth-feedback', async () => showAccount(await call('activate')));
-click('check-device', 'auth-feedback', async () => showAccount(await call('verification')));
+element('activate-device').onclick = () => void verifyPendingDevice('activate');
+element('check-device').onclick = () => void verifyPendingDevice('verification');
 async function logoutAccount() {
+  pendingDeviceOperation = undefined;
+  devicePage = undefined;
+  element('check-device').disabled = false;
   closeMediaViewer();
   clearVoiceComposer();
-  for (const id of ['room-flow-dialog', 'confirm-dialog', 'room-input']) {
+  for (const id of ['room-flow-dialog', 'confirm-dialog', 'room-input', 'device-approval-dialog']) {
     if (element(id).open) element(id).close();
   }
   if (element('profile-dialog').open) element('profile-dialog').close();
   if (element('report-dialog').open) element('report-dialog').close();
-  if (element('recovery-dialog').open) closeRecovery();
+  if (element('recovery-dialog').open) closeRecovery(false);
   if (element('group-dialog').open) element('group-dialog').close();
   try {
     await call('logout');
@@ -2055,9 +3346,22 @@ async function logoutAccount() {
     state.view++;
     state.historyView++;
     state.contacts.clear();
+    paintSettingsProfile(null);
+    feedback('settings-storage-feedback');
+    groupDirectory = undefined;
     state.messages.clear();
     state.drafts.clear();
     directoryScroll.clear();
+    socialPages.clear();
+    socialActions.clear();
+    pendingFriendRequests.clear();
+    resolvedFriendRequests.clear();
+    blockedUsers.clear();
+    contactThreadReturn = undefined;
+    requestDirection = 'inbox';
+    state.searchQuery = '';
+    element('search').value = '';
+    element('clear-contact-search').hidden = true;
     state.conversationPage = null;
     element('conversation-search').value = '';
     setConversationFilter('all');
@@ -2085,100 +3389,299 @@ click('exit-verification', 'auth-feedback', logoutAccount);
 document.querySelectorAll('[data-section]').forEach(button => {
   button.addEventListener('click', () => { void selectSection(button.dataset.section); });
 });
-click('directory-back', 'directory-feedback', () => selectSection(sectionParents[state.section]));
+click('directory-back', 'directory-feedback', async () => {
+  const section = state.section;
+  const parent = sectionParents[section];
+  const load = selectSection(parent);
+  if (state.section !== parent) return;
+  const trigger = section === 'inbox' ? element('friend-requests') :
+    section === 'devices' ? element('settings-devices') :
+      section === 'blocks' ? element('settings-home').querySelector('[data-section="blocks"]') : null;
+  (trigger || element('directory-title')).focus({ preventScroll: true });
+  await load;
+});
 click('refresh-directory', 'directory-feedback', refreshSection);
-let recoveryMode;
-let recoveryView = 0;
-let recoveryVerification;
+const recoveryDialog = element('recovery-dialog');
+const recoveryForms = {
+  manage: {
+    form: element('recovery-email'), request: element('request-recovery-email'),
+    feedback: 'recovery-email-feedback', targetFields: ['email'], method: 'requestRecoveryEmail',
+  },
+  reset: {
+    form: element('reset-password'), request: element('request-password-reset'),
+    feedback: 'recovery-reset-feedback', targetFields: ['prefix', 'phone'], method: 'requestPasswordReset',
+  },
+};
+let recoveryView;
+
+function recoveryCurrent(view, revision = view?.revision) {
+  return view && view === recoveryView && recoveryDialog.open && view.account === state.account && view.revision === revision;
+}
+
+function recoveryTarget(view) {
+  const fields = view.controls.form.elements;
+  return view.mode === 'manage' ? fields.email.value.trim().toLowerCase() : fields.prefix.value + fields.phone.value.trim();
+}
+
+function validateRecoveryTarget(view) {
+  const form = view.controls.form;
+  if (view.mode === 'reset') return phoneAccount(formFields(form));
+  const email = form.elements.email;
+  const target = recoveryTarget(view);
+  if (email.validity.typeMismatch || !/^[^@\s]{1,64}@[^@\s]+\.[^@\s.]+$/.test(target)) {
+    throw new Error('RECOVERY_EMAIL_INVALID');
+  }
+  return target;
+}
 
 function clearRecoveryInput() {
-  recoveryVerification = undefined;
-  element('recovery-email').reset();
-  element('reset-password').reset();
+  for (const { form, feedback: id } of Object.values(recoveryForms)) {
+    form.reset();
+    for (const field of form.querySelectorAll('input[readonly], select:disabled')) {
+      if (field.tagName === 'SELECT') field.disabled = false;
+      else field.readOnly = false;
+    }
+    for (const button of form.querySelectorAll('button')) button.removeAttribute('aria-disabled');
+    feedback(id);
+  }
+  element('issue-recovery-code').removeAttribute('aria-disabled');
   element('recovery-code-value').textContent = '';
   element('recovery-code-result').hidden = true;
+  feedback('recovery-code-feedback');
+  feedback('recovery-feedback');
 }
 
-function openRecovery(mode) {
-  if (!state.mode.fixtures) return;
-  const dialog = element('recovery-dialog');
+function openRecovery(mode, opener) {
+  if (!state.mode.fixtures || recoveryDialog.open || mode === 'manage' && state.account?.device_status !== 'ACTIVE') return;
   clearRecoveryInput();
-  feedback('recovery-feedback');
-  recoveryView++;
-  recoveryMode = mode;
+  const controls = recoveryForms[mode];
+  const view = { mode, opener, controls, account: state.account, revision: 0 };
+  recoveryView = view;
+  view.target = recoveryTarget(view);
   element('recovery-title').textContent = mode === 'manage' ? '账号恢复' : '重置密码';
   element('recover-account').hidden = mode !== 'manage';
-  element('reset-password').hidden = mode !== 'reset';
-  dialog.showModal();
+  recoveryForms.reset.form.hidden = mode !== 'reset';
+  recoveryDialog.showModal();
+  controls.form.elements[mode === 'manage' ? 'email' : 'phone'].focus();
 }
 
-for (const [control, mode, form, method, value] of [
-  ['request-recovery-email', 'manage', 'recovery-email', 'requestRecoveryEmail', fields => fields.email.trim()],
-  ['request-password-reset', 'reset', 'reset-password', 'requestPasswordReset', phoneAccount],
-]) {
-  click(control, 'recovery-feedback', async () => {
-    if (recoveryMode !== mode) return;
-    const version = recoveryView;
-    const target = value(formFields(element(form)));
-    if (!target) throw new Error('REQUEST_INVALID');
-    recoveryVerification = undefined;
-    const { verification_id } = await call(method, target);
-    if (version !== recoveryView || !element('recovery-dialog').open) return;
-    recoveryVerification = { target, id: verification_id };
-    feedback('recovery-feedback', '如符合验证条件，请输入邮件验证码。');
-  });
+function updateRecoveryControls(view) {
+  const { form, request } = view.controls;
+  const mutating = Boolean(view.mutation);
+  for (const input of form.querySelectorAll('input')) input.readOnly = mutating;
+  for (const select of form.querySelectorAll('select')) select.disabled = mutating;
+  const busy = mutating || Boolean(view.request);
+  request.setAttribute('aria-disabled', String(busy));
+  form.querySelector('[type="submit"]').setAttribute('aria-disabled', String(busy));
+  if (view.mode === 'manage') element('issue-recovery-code').setAttribute('aria-disabled', String(busy));
 }
 
-click('manage-recovery', 'auth-feedback', async () => openRecovery('manage'));
-click('forgot-password', 'auth-feedback', async () => openRecovery('reset'));
-click('issue-recovery-code', 'recovery-feedback', async () => {
-  if (recoveryMode !== 'manage' || !await confirmAction('生成新恢复码？', { detail: '旧恢复码将失效。', label: '生成' })) return;
-  const version = recoveryView;
-  element('recovery-code-value').textContent = '';
-  element('recovery-code-result').hidden = true;
-  const result = await call('issueRecoveryCode');
-  if (version !== recoveryView || !element('recovery-dialog').open) return;
-  element('recovery-code-value').textContent = result.recovery_code;
-  element('recovery-code-result').hidden = false;
-});
-submit('recovery-email', 'recovery-feedback', async fields => {
-  if (recoveryMode !== 'manage' || recoveryVerification?.target !== fields.email.trim()) {
-    feedback('recovery-feedback', '请先为当前邮箱获取验证码。', true);
+function clearRecoveryProof(view) {
+  view.verification = undefined;
+  const fields = view.controls.form.elements;
+  fields.code.value = '';
+  if (view.mode === 'reset') fields.password.value = fields.confirmPassword.value = '';
+}
+
+function changeRecoveryTarget(view) {
+  const target = recoveryTarget(view);
+  if (target === view.target) return;
+  view.target = target;
+  view.revision++;
+  view.request = undefined;
+  clearRecoveryProof(view);
+  feedback(view.controls.feedback);
+  updateRecoveryControls(view);
+}
+
+function recoveryError(error, conflict, fallback) {
+  if (error.message === 'RECOVERY_EMAIL_INVALID') return '请输入有效的恢复邮箱。';
+  if (error.message === 'STATE_CONFLICT' && conflict) return conflict;
+  return operationError(error, fallback);
+}
+
+async function requestRecoveryVerification(view) {
+  if (!recoveryCurrent(view) || view.request || view.mutation) return;
+  const { form, feedback: box, method, targetFields } = view.controls;
+  let target;
+  try {
+    target = validateRecoveryTarget(view);
+  } catch (error) {
+    feedback(box, recoveryError(error, '', '请检查恢复信息。'), true);
+    form.elements[targetFields.at(-1)].focus();
     return;
   }
-  const version = recoveryView;
-  await call('bindRecoveryEmail', { verificationId: recoveryVerification.id, code: fields.code });
-  if (version !== recoveryView || !element('recovery-dialog').open) return;
-  recoveryVerification = undefined;
-  element('recovery-email').reset();
-  feedback('recovery-feedback', '恢复邮箱已绑定。现在可生成恢复码。');
-});
-submit('reset-password', 'recovery-feedback', async fields => {
-  if (recoveryMode !== 'reset' || recoveryVerification?.target !== phoneAccount(fields)) {
-    feedback('recovery-feedback', '请先为当前手机号获取验证码。', true);
+  changeRecoveryTarget(view);
+  clearRecoveryProof(view);
+  const revision = view.revision;
+  const request = {};
+  view.request = request;
+  const current = () => recoveryCurrent(view, revision) && view.request === request && recoveryTarget(view) === target;
+  updateRecoveryControls(view);
+  feedback(box, '正在获取邮件验证码…');
+  try {
+    const { verification_id, expires_at } = await call(method, target);
+    if (!current()) return;
+    view.verification = { target, id: verification_id, expires: Date.parse(expires_at) };
+    feedback(box, view.mode === 'manage' ? '请输入发送到恢复邮箱的验证码。' : '如账号满足恢复条件，请输入恢复邮箱收到的验证码。');
+    if (document.activeElement === view.controls.request) form.elements.code.focus();
+  } catch (error) {
+    if (current()) feedback(box, recoveryError(error, view.mode === 'manage'
+      ? '恢复邮箱已绑定，可直接生成恢复码。' : '', '无法获取验证码，请重试。'), true);
+  } finally {
+    if (recoveryCurrent(view, revision) && view.request === request) {
+      view.request = undefined;
+      updateRecoveryControls(view);
+    }
+  }
+}
+
+async function submitRecovery(view) {
+  if (!recoveryCurrent(view) || view.request || view.mutation) return;
+  const { form, feedback: box, request } = view.controls;
+  let target;
+  try {
+    target = validateRecoveryTarget(view);
+  } catch (error) {
+    feedback(box, recoveryError(error, '', '请检查恢复信息。'), true);
     return;
   }
-  if (fields.password !== fields.confirmPassword) {
-    feedback('recovery-feedback', '两次输入的密码不一致。', true);
+  const verification = view.verification;
+  if (!verification || verification.target !== target) {
+    feedback(box, view.mode === 'manage' ? '请先为当前邮箱获取验证码。' : '请先为当前手机号获取验证码。', true);
+    request.focus();
     return;
   }
-  const version = recoveryView;
-  await call('confirmPasswordReset', { verificationId: recoveryVerification.id, code: fields.code, password: fields.password });
-  if (version !== recoveryView || !element('recovery-dialog').open) return;
-  closeRecovery();
-  feedback('auth-feedback', '密码已重置，请使用新密码登录。');
-});
-function closeRecovery() {
-  element('recovery-dialog').close();
-  recoveryMode = undefined;
-  recoveryView++;
+  if (Number.isFinite(verification.expires) && verification.expires <= Date.now()) {
+    clearRecoveryProof(view);
+    feedback(box, '验证码已过期，请重新获取。', true);
+    request.focus();
+    return;
+  }
+  const fields = formFields(form);
+  const code = fields.code.trim();
+  if (!/^[0-9]{6}$/.test(code)) {
+    feedback(box, '请输入 6 位邮件验证码。', true);
+    form.elements.code.focus();
+    return;
+  }
+  if (view.mode === 'reset') {
+    if (Array.from(fields.password).length < 6 || new TextEncoder().encode(fields.password).length > 128) {
+      feedback(box, '新密码至少需要 6 个字符，长度最多为 128 字节。', true);
+      form.elements.password.focus();
+      return;
+    }
+    if (fields.password !== fields.confirmPassword) {
+      feedback(box, '两次输入的密码不一致。', true);
+      form.elements.confirmPassword.focus();
+      return;
+    }
+  }
+
+  const revision = view.revision;
+  const operation = {};
+  view.mutation = operation;
+  const current = () => recoveryCurrent(view, revision) && view.mutation === operation;
+  updateRecoveryControls(view);
+  feedback(box, view.mode === 'manage' ? '正在绑定恢复邮箱…' : '正在重置密码…');
+  try {
+    const credentials = { verificationId: verification.id, code };
+    if (view.mode === 'manage') {
+      await call('bindRecoveryEmail', credentials);
+      if (!current()) return;
+      form.reset();
+      view.target = recoveryTarget(view);
+      view.verification = undefined;
+      feedback('recovery-code-feedback');
+      feedback(box, '恢复邮箱已绑定。现在可生成恢复码。');
+    } else {
+      await call('confirmPasswordReset', { ...credentials, password: fields.password });
+      if (!current()) return;
+      closeRecovery(false);
+      const login = element('login-form');
+      login.elements.password.value = '';
+      (login.elements.phone.value ? login.elements.password : login.elements.phone).focus();
+      feedback('auth-feedback', '密码已重置，请使用新密码登录。');
+    }
+  } catch (error) {
+    if (current()) feedback(box, recoveryError(error, view.mode === 'manage'
+      ? '恢复邮箱已绑定，可直接生成恢复码。' : '', '操作未完成，请重试。'), true);
+  } finally {
+    if (current()) {
+      view.mutation = undefined;
+      updateRecoveryControls(view);
+    }
+  }
+}
+
+async function issueRecoveryCode() {
+  const view = recoveryView;
+  if (!recoveryCurrent(view) || view.mode !== 'manage' || view.request || view.mutation) return;
+  const revision = view.revision;
+  const operation = {};
+  view.mutation = operation;
+  const current = () => recoveryCurrent(view, revision) && view.mutation === operation;
+  updateRecoveryControls(view);
+  const box = 'recovery-code-feedback';
+  feedback(box);
+  try {
+    if (!await confirmAction('生成新恢复码？', { detail: '旧恢复码将失效。', label: '生成' }) || !current()) return;
+    element('recovery-code-value').textContent = '';
+    element('recovery-code-result').hidden = true;
+    feedback(box, '正在生成恢复码…');
+    const result = await call('issueRecoveryCode');
+    if (!current()) return;
+    element('recovery-code-value').textContent = result.recovery_code;
+    element('recovery-code-result').hidden = false;
+    feedback(box, '恢复码已生成。');
+  } catch (error) {
+    if (current()) feedback(box, recoveryError(error, '请先绑定并验证恢复邮箱。', '无法生成恢复码，请重试。'), true);
+  } finally {
+    if (current()) {
+      view.mutation = undefined;
+      updateRecoveryControls(view);
+    }
+  }
+}
+
+function closeRecovery(restoreFocus = true) {
+  const view = recoveryView;
+  recoveryView = undefined;
+  if (recoveryDialog.open) recoveryDialog.close();
   clearRecoveryInput();
+  if (restoreFocus && view?.account === state.account) {
+    const opener = view?.opener;
+    if (opener?.getClientRects().length) opener.focus({ preventScroll: true });
+  }
 }
-element('recovery-close').addEventListener('click', closeRecovery);
-element('recovery-dialog').addEventListener('cancel', event => {
+
+for (const [mode, controls] of Object.entries(recoveryForms)) {
+  controls.form.noValidate = true;
+  controls.request.onclick = () => { if (recoveryView?.mode === mode) void requestRecoveryVerification(recoveryView); };
+  controls.form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (recoveryView?.mode === mode) void submitRecovery(recoveryView);
+  });
+  for (const name of controls.targetFields) {
+    const field = controls.form.elements[name];
+    field.addEventListener(field.tagName === 'SELECT' ? 'change' : 'input', () => {
+      const view = recoveryView;
+      if (view?.mode === mode && recoveryCurrent(view) && !view.mutation) changeRecoveryTarget(view);
+    });
+  }
+}
+element('manage-recovery').onclick = event => openRecovery('manage', event.currentTarget);
+element('forgot-password').onclick = event => openRecovery('reset', event.currentTarget);
+element('issue-recovery-code').onclick = () => void issueRecoveryCode();
+element('recovery-close').onclick = () => closeRecovery();
+recoveryDialog.addEventListener('cancel', event => {
   event.preventDefault();
   closeRecovery();
 });
+recoveryDialog.addEventListener('close', () => {
+  if (!recoveryDialog.open && recoveryView) closeRecovery();
+});
+
 function openRoomFlow(kind) {
   const join = kind === 'join';
   const channel = kind === 'CHANNEL';
@@ -2244,16 +3747,34 @@ submit('join-room', 'room-flow-feedback', async fields => {
   await openGroup(room.group_id);
 });
 click('thread-details', 'thread-feedback', async () => {
-  if (state.selected?.group_id) await openGroup(state.selected.group_id);
-  else if (state.selected?.peer_user_id) await openProfile(state.selected.peer_user_id);
+  if (state.selected?.group_id) openGroup(state.selected.group_id, element('thread-details'));
+  else if (state.selected?.peer_user_id) await openProfile(state.selected.peer_user_id, element('thread-details'));
 });
 click('thread-parent', 'thread-feedback', async () => {
-  const parent = state.selected?.parent;
-  if (parent) await openThread(parent, parent.label);
+  const thread = state.selected;
+  const parent = thread?.parent;
+  if (!parent) return;
+  const account = state.account;
+  const current = () => state.account === account && state.selected === thread && thread.parent === parent;
+  try {
+    const detail = await call('groupDetails', parent.group_id);
+    if (!current()) return;
+    if (!Object.hasOwn(groupRoles, detail.role)) throw new Error('RESOURCE_NOT_FOUND');
+    await openThread({ ...parent, ...detail, can_send: groupCanSend(detail) }, parent.label);
+  } catch (error) {
+    if (!current()) return;
+    if (error.message !== 'RESOURCE_NOT_FOUND') throw error;
+    thread.parent = undefined;
+    updateThreadRoom();
+    feedback('thread-feedback', '你当前无法返回此会话。', true);
+  }
 });
 click('thread-pin', 'thread-feedback', async () => { if (state.selected?.pinned_message_id) await showMessage(state.selected.pinned_message_id); });
 click('thread-origin', 'thread-feedback', async () => { if (state.selected?.reply_to) await showMessage(state.selected.reply_to); });
-element('reply-target').addEventListener('click', () => setReply(null));
+element('reply-target').addEventListener('click', () => {
+  setReply(null);
+  if (sendingAllowed) element('message').focus();
+});
 async function mentionMembers(groupId) {
   let pageToken;
   const usernames = [];
@@ -2325,20 +3846,39 @@ async function updateMentions() {
     if (version === mentionVersion) panel.replaceChildren(node('p', 'meta', '无法加载成员，请重新输入 @ 重试。'));
   }
 }
-submit('invite-group', 'group-feedback', async fields => {
-  const groupId = currentGroup?.group_id;
-  const version = groupView;
-  if (!groupId) return;
-  await call('inviteGroupMember', { groupId, userId: fields.userId.trim() });
-  if (groupView !== version) return;
-  element('invite-group').reset();
-  feedback('group-feedback', '群邀请已发送。');
+const groupInviteForm = element('invite-group');
+groupInviteForm.querySelector('[type="submit"]').dataset.groupLock = 'invite';
+groupInviteForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const view = groupView;
+  if (!groupReady(view) || !groupManager(view.detail)) return;
+  const user = groupInviteForm.elements.userId;
+  const userId = user.value.trim();
+  if (!userId) return;
+  void groupAction(view, view.revision, 'invite', async current => {
+    await call('inviteGroupMember', { groupId: view.id, userId });
+    if (!current()) return;
+    if (user.value.trim() === userId) groupInviteForm.reset();
+    feedback('group-feedback', '群邀请已发送。');
+  }, 'group-feedback');
 });
-element('group-close').addEventListener('click', () => element('group-dialog').close());
-element('group-dialog').addEventListener('close', () => {
-  currentGroup = undefined;
-  groupView++;
+element('retry-group').addEventListener('click', () => void loadGroupDetails(groupView));
+element('group-close').addEventListener('click', () => groupDialog.close());
+groupDialog.addEventListener('close', () => {
+  if (groupDialog.open) return;
+  const view = groupView;
+  groupView = undefined;
   element('invite-group').reset();
+  if (!view || view.restoreFocus === false || view.account !== state.account || view.navigation !== directoryNavigation ||
+      document.querySelector('dialog[open]')) return;
+  const opener = view.opener;
+  const conversation = opener?.dataset.conversationId;
+  const replacement = conversation && element('directory-list').querySelector('[data-conversation-id="' + CSS.escape(conversation) + '"]');
+  for (const control of [opener, replacement, element('directory-title')]) {
+    if (!control?.getClientRects().length || control.disabled) continue;
+    control.focus({ preventScroll: true });
+    break;
+  }
 });
 let reportTarget;
 let reportId;
@@ -2377,7 +3917,8 @@ function showReportStatus(result) {
 }
 
 click('group-report', 'group-feedback', async () => {
-  if (currentGroup) openReport('GROUP', currentGroup.group_id, currentGroup.name || currentGroup.group_id);
+  const view = groupView;
+  if (groupReady(view)) openReport('GROUP', view.id, view.detail.name || view.id);
 });
 element('report-form').elements.evidence.addEventListener('input', updateReportConsent);
 submit('report-form', 'report-feedback', async fields => {
@@ -2430,6 +3971,13 @@ click('back', 'thread-feedback', async () => {
   clearVoiceComposer();
   releaseVoiceMessage();
   element('workspace').dataset.thread = 'false';
+  if (state.section === 'contacts' && contactThreadReturn) {
+    const { top, focus } = contactThreadReturn;
+    element('directory-list').scrollTop = top;
+    restoreDirectoryFocus(focus);
+    contactThreadReturn = undefined;
+    return;
+  }
   const selected = element('directory-list').querySelector('[aria-current="true"]');
   (selected || element('directory-title')).focus({ preventScroll: true });
 });
@@ -2479,15 +4027,30 @@ for (const target of [conversationSearch, element('directory-list')]) {
   });
 }
 
-submit('search-form', 'directory-feedback', async () => {
-  state.searchQuery = element('search').value.trim();
-  await refreshSection();
+element('search-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const query = element('search').value.trim();
+  if (state.section !== 'contacts' || !query) return;
+  if (query === state.searchQuery && socialPages.get('search')?.pending) return;
+  state.searchQuery = query;
+  feedback('directory-feedback');
+  void loadSocialPage('search', freshSocialPage('search'));
 });
-element('search').addEventListener('input', event => {
-  if (!event.currentTarget.value && state.searchQuery) {
+function contactSearchChanged() {
+  const input = element('search');
+  element('clear-contact-search').hidden = !input.value;
+  if (input.value.trim() !== state.searchQuery && state.searchQuery) {
     state.searchQuery = '';
-    void refreshSection();
+    socialPages.delete('search');
+    feedback('directory-feedback');
+    renderSocialDirectory();
   }
+}
+element('search').addEventListener('input', contactSearchChanged);
+element('clear-contact-search').addEventListener('click', () => {
+  element('search').value = '';
+  contactSearchChanged();
+  element('search').focus();
 });
 element('message').addEventListener('input', event => {
   if (state.selected) state.drafts.set(draftKey(state.selected), event.currentTarget.value);
@@ -2545,7 +4108,11 @@ submit('composer', 'thread-feedback', async () => {
     await call('send', { ...room, message, encryptionMode: selected.encryption_mode,
       replyTo: selected.reply_to || state.replyTo, topicId: selected.topic_id || state.replyTopic });
   } catch (error) {
-    if (state.selected === selected) state.retryDraft = await call('pending', room);
+    if (state.selected !== selected) return;
+    const pending = await call('pending', room).catch(() => null);
+    if (state.selected !== selected) return;
+    state.retryDraft = pending;
+    syncComposeActions();
     throw error;
   }
   if (state.drafts.get(key) === message) state.drafts.delete(key);
@@ -2578,51 +4145,91 @@ click('send-attachment', 'thread-feedback', async () => {
     if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;
   }
 });
+const profileDialog = element('profile-dialog');
+const profileForm = element('profile-form');
 let profileView;
+let profileSave;
 
-async function openProfile(userId) {
+function profileCurrent(view) {
+  return view && profileView === view && profileDialog.open && view.account === state.account;
+}
+
+function openProfile(userId, opener) {
   if (voiceDraft && !voiceDraft.bytes) clearVoiceComposer();
   voicePreview.pause();
   activeVoice?.player.pause();
-  const dialog = element('profile-dialog');
-  const view = { userId, account: state.account };
+  const view = { userId, opener, account: state.account, navigation: directoryNavigation };
   profileView = view;
   element('profile-title').textContent = userId ? '用户资料' : '我的个人资料';
-  for (const id of ['profile-identity', 'profile-form', 'profile-bio', 'retry-profile', 'edit-profile', 'profile-chat', 'profile-calls']) element(id).hidden = true;
-  if (!dialog.open) dialog.showModal();
-  feedback('profile-feedback', '正在加载资料…');
+  for (const id of ['profile-identity', 'profile-form', 'profile-about', 'profile-actions', 'retry-profile']) element(id).hidden = true;
+  profileDialog.scrollTop = 0;
+  if (!profileDialog.open) profileDialog.showModal();
+  void loadProfile(view);
+}
+
+async function loadProfile(view) {
+  if (!profileCurrent(view) || view.loading) return;
+  const loading = element('profile-loading');
+  const retry = element('retry-profile');
+  const retried = document.activeElement === retry;
+  view.loading = true;
+  loading.hidden = false;
+  retry.hidden = true;
+  if (retried) element('profile-close').focus();
+  feedback('profile-feedback');
   try {
-    const profile = await call('profile', userId);
-    if (profileView !== view || !dialog.open || view.account !== state.account) return;
+    if (!view.userId && profileSave?.account === view.account) await profileSave.pending.catch(() => {});
+    if (!profileCurrent(view)) return;
+    const profile = await call('profile', view.userId);
+    if (!profileCurrent(view)) return;
     showProfile(view, profile);
-    feedback('profile-feedback');
+    if (retried && document.activeElement === element('profile-close')) element('profile-name').focus();
   } catch (error) {
-    if (profileView !== view || !dialog.open) return;
-    feedback('profile-feedback', errors[error.message] ?? '无法加载资料。', true);
-    element('retry-profile').hidden = false;
+    if (!profileCurrent(view)) return;
+    const message = {
+      RESOURCE_NOT_FOUND: '此用户的资料暂不可用。',
+      NETWORK_UNAVAILABLE: '无法连接服务器，请检查网络后重试。',
+    }[error.message] ?? errors[error.message] ?? '无法加载资料，请重试。';
+    feedback('profile-feedback', message, true);
+    retry.hidden = false;
+    if (retried && document.activeElement === element('profile-close')) retry.focus();
+  } finally {
+    if (profileCurrent(view)) loading.hidden = true;
+    view.loading = false;
   }
+}
+
+function updateProfileActions() {
+  const view = profileView;
+  if (!profileCurrent(view) || !view.profile) return;
+  const canEdit = !view.userId && profileForm.hidden;
+  const canChat = view.userId && !blockedUsers.has(view.userId) &&
+    (state.selected?.peer_user_id === view.userId || state.contacts.has(view.userId));
+  element('profile-actions').hidden = !(canEdit || canChat);
+  element('edit-profile').hidden = !canEdit;
+  element('profile-chat').hidden = !canChat;
+  window.dispatchEvent(new Event('blackhole:call-profile'));
 }
 
 function showProfile(view, profile) {
   view.profile = profile;
   view.photo = profile.avatar_png || '';
-  view.photoChanged = false;
   const name = profile.display_name || profile.username;
+  const hasUsername = Boolean(profile.username);
   element('profile-name').textContent = name;
-  element('profile-username').textContent = '@' + profile.username;
+  element('profile-username').textContent = hasUsername ? '@' + profile.username : '';
+  element('copy-profile-username').hidden = !hasUsername;
   element('profile-bio').textContent = profile.bio || '暂无个人简介';
-  element('profile-bio').hidden = false;
+  element('profile-about').hidden = false;
   element('profile-identity').hidden = false;
   showProfilePhoto(view.photo, name);
-  element('profile-chat').hidden = !view.userId || !(state.selected?.peer_user_id === view.userId || state.contacts.has(view.userId));
-  window.dispatchEvent(new Event('blackhole:call-profile'));
+  profileForm.hidden = true;
   if (!view.userId) {
-    const form = element('profile-form');
-    form.elements.display_name.value = name;
-    form.elements.bio.value = profile.bio;
-    form.hidden = true;
-    element('edit-profile').hidden = false;
+    profileForm.elements.display_name.value = name;
+    profileForm.elements.bio.value = profile.bio || '';
+    setProfileFormBusy(view);
   }
+  updateProfileActions();
 }
 
 function showProfilePhoto(photo, name = element('profile-name').textContent) {
@@ -2631,51 +4238,117 @@ function showProfilePhoto(photo, name = element('profile-name').textContent) {
   element('remove-profile-photo').hidden = !photo;
 }
 
-click('my-profile', 'auth-feedback', () => openProfile());
+function setProfileFormBusy(view, task = '') {
+  view.task = task;
+  for (const button of profileForm.querySelectorAll('button')) button.setAttribute('aria-disabled', String(Boolean(task)));
+  profileForm.elements.display_name.readOnly = profileForm.elements.bio.readOnly = Boolean(task);
+  feedback('profile-edit-feedback', task);
+}
+
+element('my-profile').addEventListener('click', event => openProfile(undefined, event.currentTarget));
+click('copy-profile-username', 'profile-feedback', async () => {
+  const view = profileView;
+  if (!profileCurrent(view) || !view.profile?.username) return;
+  try {
+    await call('copyUsername', view.profile.username);
+    if (profileCurrent(view)) feedback('profile-feedback', '已复制用户名。');
+  } catch {
+    if (profileCurrent(view)) feedback('profile-feedback', '无法复制用户名，可以选中用户名后复制。', true);
+  }
+});
 click('profile-chat', 'profile-feedback', async () => {
   const view = profileView;
-  if (!view?.userId) return;
-  if (state.selected?.peer_user_id === view.userId) {
-    element('profile-dialog').close();
-    if (!element('composer').hidden) element('message').focus();
+  if (!profileCurrent(view) || !view.userId || element('profile-chat').hidden) return;
+  if (state.selected?.peer_user_id === view.userId && element('workspace').dataset.thread === 'true') {
+    const input = element('message');
+    view.continuedToChat = !element('composer').hidden;
+    profileDialog.close();
+    if (view.continuedToChat) input.focus();
     return;
   }
-  const opened = await call('open', { userId: view.userId, encryptionMode: 'CLOUD' });
-  if (profileView !== view || !element('profile-dialog').open || state.account !== view.account) return;
-  element('profile-dialog').close();
-  await selectSection('conversations');
+  let opened;
+  try {
+    opened = await call('open', { userId: view.userId, encryptionMode: 'CLOUD' });
+  } catch (error) {
+    if (profileCurrent(view)) feedback('profile-feedback', errors[error.message] ?? '无法打开聊天，请重试。', true);
+    return;
+  }
+  if (!profileCurrent(view) || element('profile-chat').hidden) return;
+  view.continuedToChat = true;
+  profileDialog.close();
+  const directory = selectSection('conversations');
+  const navigation = directoryNavigation;
+  await directory;
+  if (view.account !== state.account || navigation !== directoryNavigation) return;
   await openThread({ ...opened, peer_user_id: view.userId, type: 'DIRECT', encryption_mode: 'CLOUD' },
     view.profile.display_name || view.profile.username);
+  if (view.account === state.account && navigation === directoryNavigation &&
+      state.selected?.conversation_id === opened.conversation_id && !element('composer').hidden) element('message').focus();
 });
 element('edit-profile').addEventListener('click', () => {
-  element('edit-profile').hidden = true;
-  element('profile-form').hidden = false;
-  element('profile-form').elements.display_name.focus();
+  const view = profileView;
+  if (!profileCurrent(view) || view.userId || !view.profile) return;
+  profileForm.hidden = false;
+  element('profile-about').hidden = true;
+  feedback('profile-feedback');
+  updateProfileActions();
+  profileForm.elements.display_name.focus();
 });
 element('cancel-profile-edit').addEventListener('click', () => {
-  showProfile(profileView, profileView.profile);
+  const view = profileView;
+  if (!profileCurrent(view) || view.task || profileForm.hidden) return;
+  showProfile(view, view.profile);
   feedback('profile-feedback');
   element('edit-profile').focus();
 });
-click('settings-cache', 'directory-feedback', async () => {
-  await call('clearMediaCache');
-  feedback('directory-feedback', '已清理媒体缓存。');
+profileForm.elements.display_name.addEventListener('input', event => {
+  const view = profileView;
+  if (!profileCurrent(view) || profileForm.hidden) return;
+  const name = event.target.value.trim() || view.profile.username;
+  element('profile-name').textContent = name;
+  if (!view.photo) showProfilePhoto('', name);
 });
-click('retry-profile', 'profile-feedback', () => openProfile(profileView?.userId));
-element('profile-close').addEventListener('click', () => element('profile-dialog').close());
-element('choose-profile-photo').addEventListener('click', () => element('profile-photo').click());
+click('settings-cache', 'settings-storage-feedback', async () => {
+  const account = state.account;
+  const current = () => state.account === account;
+  feedback('settings-storage-feedback', '正在清理媒体缓存…');
+  try {
+    await call('clearMediaCache');
+    if (current()) feedback('settings-storage-feedback', '已清理媒体缓存。');
+  } catch (error) {
+    if (current()) feedback('settings-storage-feedback', operationError(error, '无法清理媒体缓存，请重试。'), true);
+  }
+});
+element('retry-profile').addEventListener('click', () => void loadProfile(profileView));
+element('profile-close').addEventListener('click', () => profileDialog.close());
+profileDialog.addEventListener('close', () => {
+  if (profileDialog.open) return;
+  const view = profileView;
+  profileView = undefined;
+  if (!view || view.account !== state.account || view.navigation !== directoryNavigation) return;
+  if (view.continuedToChat || document.querySelector('dialog[open]')) return;
+  const opener = view.opener;
+  if (opener?.getClientRects().length && !opener.disabled) opener.focus({ preventScroll: true });
+  else if (opener?.dataset.socialFocus) restoreDirectoryFocus(opener.dataset.socialFocus);
+});
+element('choose-profile-photo').addEventListener('click', () => {
+  if (profileCurrent(profileView) && !profileView.task && !profileForm.hidden) element('profile-photo').click();
+});
 element('remove-profile-photo').addEventListener('click', () => {
-  profileView.photo = '';
-  profileView.photoChanged = true;
+  const view = profileView;
+  if (!profileCurrent(view) || view.task || profileForm.hidden) return;
+  view.photo = '';
   showProfilePhoto('');
+  feedback('profile-edit-feedback');
+  element('choose-profile-photo').focus();
 });
 element('profile-photo').addEventListener('change', async event => {
   const file = event.target.files[0];
   event.target.value = '';
-  if (!file) return;
   const view = profileView;
-  const save = element('save-profile');
-  save.disabled = true;
+  if (!file || !profileCurrent(view) || view.task || profileForm.hidden) return;
+  setProfileFormBusy(view, '正在处理头像…');
+  let failed = false;
   try {
     if (file.size > 10_000_000) throw new Error();
     const image = await createImageBitmap(file);
@@ -2692,41 +4365,64 @@ element('profile-photo').addEventListener('change', async event => {
           crop, crop, 0, 0, 64, 64);
         photo = canvas.toDataURL('image/png').split(',')[1];
       }
-      if (profileView !== view || !element('profile-dialog').open) return;
+      if (!profileCurrent(view)) return;
       view.photo = photo;
-      view.photoChanged = true;
       showProfilePhoto(photo);
-      feedback('profile-feedback');
     } finally {
       image.close();
     }
   } catch {
-    if (profileView === view) feedback('profile-feedback', '无法读取图片，请选择 10 MB 以内的 PNG、JPEG 或 WebP。', true);
+    failed = true;
   } finally {
-    save.disabled = false;
+    if (profileCurrent(view)) {
+      setProfileFormBusy(view);
+      if (failed) feedback('profile-edit-feedback', '无法读取图片，请选择 10 MB 以内的 PNG、JPEG 或 WebP。', true);
+    }
   }
 });
-submit('profile-form', 'profile-feedback', async fields => {
+profileForm.addEventListener('submit', async event => {
+  event.preventDefault();
   const view = profileView;
-  if (!element('profile-dialog').open || view.userId) return;
+  if (!profileCurrent(view) || view.userId || view.task || profileForm.hidden) return;
+  const fields = formFields(profileForm);
   const patch = {};
   const name = fields.display_name.trim();
   const bio = fields.bio.trim();
+  if (!name) {
+    feedback('profile-edit-feedback', '请输入显示名称。', true);
+    profileForm.elements.display_name.focus();
+    return;
+  }
   if (name !== (view.profile.display_name || view.profile.username)) patch.display_name = name;
-  if (bio !== view.profile.bio) patch.bio = bio;
-  if (view.photoChanged) patch.avatar_png = view.photo;
-  if (!Object.keys(patch).length) return;
-  const form = element('profile-form');
-  form.inert = true;
+  if (bio !== (view.profile.bio ?? '').trim()) patch.bio = bio;
+  if (view.photo !== (view.profile.avatar_png || '')) patch.avatar_png = view.photo;
+  if (!Object.keys(patch).length) {
+    showProfile(view, view.profile);
+    element('edit-profile').focus();
+    return;
+  }
+  setProfileFormBusy(view, '正在保存资料…');
+  const save = { account: view.account, pending: call('updateProfile', patch) };
+  profileSave = save;
   try {
-    const profile = await call('updateProfile', patch);
-    if (profileView !== view || !element('profile-dialog').open || view.account !== state.account) return;
+    const profile = await save.pending;
+    if (view.account !== state.account) return;
+    settingsProfileRevision++;
+    paintSettingsProfile(profile);
+    if (profile.user_id) invalidatePeerAvatar(profile.user_id, profile.avatar_png || null);
+    if (!profileCurrent(view)) return;
     showProfile(view, profile);
     feedback('profile-feedback', '资料已保存。');
     element('edit-profile').focus();
-    if (state.section === 'settings') void refreshSection();
+  } catch (error) {
+    if (!profileCurrent(view)) return;
+    setProfileFormBusy(view);
+    const message = error.message === 'NETWORK_UNAVAILABLE'
+      ? '资料暂未保存，请检查网络后重试。'
+      : errors[error.message] ?? '无法保存资料，请重试。';
+    feedback('profile-edit-feedback', message, true);
   } finally {
-    form.inert = false;
+    if (profileSave === save) profileSave = undefined;
   }
 });
 

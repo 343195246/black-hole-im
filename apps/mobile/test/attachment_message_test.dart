@@ -10,9 +10,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _PreviewApi extends ImApi {
-  _PreviewApi()
+  _PreviewApi({this.firstFailure})
     : super(baseUri: Uri.parse('https://fixture.invalid'), allowFixture: false);
 
+  final ImApiError? firstFailure;
   final complete = Completer<Uint8List>();
   final downloads = <String>[];
 
@@ -24,6 +25,9 @@ class _PreviewApi extends ImApi {
     HttpClient? transport,
   }) {
     downloads.add(attachment.id);
+    if (downloads.length == 1 && firstFailure != null) {
+      return Future.error(firstFailure!);
+    }
     onProgress?.call(25, 100);
     return complete.future;
   }
@@ -96,6 +100,52 @@ void main() {
       expect(find.byTooltip('下载媒体'), findsOneWidget);
     },
   );
+
+  testWidgets('failed image preview leaves an inline error and can retry', (
+    tester,
+  ) async {
+    const failure = ImApiError('ATTACHMENT_NOT_READY');
+    final api = _PreviewApi(firstFailure: failure);
+    addTearDown(api.close);
+    final semantics = tester.ensureSemantics();
+    try {
+      final image = find.bySemanticsLabel('查看图片');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AttachmentMessage(
+              attachment: const FixtureAttachment(
+                'att',
+                'image.png',
+                820000,
+                'image/png',
+                [],
+                [],
+              ),
+              api: api,
+              session: session,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(image);
+      await tester.pumpAndSettle();
+      expect(find.text(failure.message), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(find.byType(InteractiveViewer), findsNothing);
+
+      await tester.tap(image);
+      await tester.pump();
+      expect(api.downloads, ['att', 'att']);
+      expect(find.text(failure.message), findsNothing);
+      expect(find.text('下载图片 25%'), findsOneWidget);
+      api.complete.complete(png);
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+    } finally {
+      semantics.dispose();
+    }
+  });
 
   testWidgets(
     'small images load into the message cover without opening a route',

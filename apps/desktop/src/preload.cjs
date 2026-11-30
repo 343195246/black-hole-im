@@ -6,7 +6,7 @@ const methods = [
   'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
   'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
   'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
-  'profile', 'updateProfile', 'sendVoice',
+  'profile', 'updateProfile', 'copyUsername', 'sendVoice',
   'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
   'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
   'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',

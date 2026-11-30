@@ -297,6 +297,7 @@ class _VoiceComposerState extends State<VoiceComposer>
             child: Semantics(
               button: true,
               label: '录制语音',
+              enabled: recordEnabled,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: recordEnabled ? () => _start(locked: true) : null,
@@ -453,8 +454,12 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
         child: Row(
           children: [
             IconButton.filled(
-              tooltip: playing
+              tooltip: _loading
+                  ? '正在加载语音'
+                  : playing
                   ? '暂停语音'
+                  : _error != null
+                  ? '重试播放语音'
                   : widget.preview
                   ? '试听录音'
                   : '播放语音',
@@ -483,14 +488,24 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
                           painter: _VoiceWaveform(
                             widget.waveform ?? _decodedWaveform,
                             duration == 0 ? 0 : elapsed / duration,
-                            colors.primary,
+                            playedColor: colors.primary,
+                            trackColor: colors.outline,
                           ),
                         ),
                       ),
-                      Text(
-                        _loading ? '加载中…' : _error ?? _time(remaining * 1000),
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelSmall,
+                      Semantics(
+                        liveRegion: _loading || _error != null,
+                        child: Text(
+                          _loading
+                              ? '加载语音…'
+                              : _error ?? _time(remaining * 1000),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: _error == null
+                                    ? colors.onSurfaceVariant
+                                    : colors.error,
+                              ),
+                        ),
                       ),
                     ],
                   );
@@ -505,11 +520,17 @@ class _VoiceMessagePlayerState extends State<VoiceMessagePlayer> {
 }
 
 class _VoiceWaveform extends CustomPainter {
-  const _VoiceWaveform(this.samples, this.progress, this.color);
+  const _VoiceWaveform(
+    this.samples,
+    this.progress, {
+    required this.playedColor,
+    required this.trackColor,
+  });
 
   final List<int>? samples;
   final double progress;
-  final Color color;
+  final Color playedColor;
+  final Color trackColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -521,8 +542,8 @@ class _VoiceWaveform extends CustomPainter {
       final x = (index + 0.5) * step;
       final half = 1 + (samples?[index] ?? 0) / 31 * (size.height / 2 - 3);
       paint.color = progress >= (index + 0.5) / voiceWaveformBars
-          ? color
-          : color.withValues(alpha: 0.35);
+          ? playedColor
+          : trackColor;
       canvas.drawLine(
         Offset(x, size.height / 2 - half),
         Offset(x, size.height / 2 + half),
@@ -535,7 +556,8 @@ class _VoiceWaveform extends CustomPainter {
   bool shouldRepaint(_VoiceWaveform oldDelegate) =>
       samples != oldDelegate.samples ||
       progress != oldDelegate.progress ||
-      color != oldDelegate.color;
+      playedColor != oldDelegate.playedColor ||
+      trackColor != oldDelegate.trackColor;
 }
 
 Future<void> _deleteVoiceDirectory(Directory? directory) async {

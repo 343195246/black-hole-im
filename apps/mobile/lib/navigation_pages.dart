@@ -17,7 +17,7 @@ Future<String?> _showActions(
   context: context,
   showDragHandle: true,
   useSafeArea: true,
-  backgroundColor: Colors.white,
+  backgroundColor: Theme.of(context).colorScheme.surface,
   builder: (sheet) => SafeArea(
     top: false,
     child: SingleChildScrollView(
@@ -61,7 +61,11 @@ class _DevicesPage extends StatefulWidget {
 class _DevicesPageState extends State<_DevicesPage> {
   late Future<JsonObject> _rows = widget.api.devices(widget.session);
   StreamSubscription<RealtimeUpdate>? _subscription;
-  bool _busy = false;
+  String? _operatingDevice;
+  ({String device, String message, bool error})? _feedback;
+  String? _pageError;
+  Object? _pageLoad;
+  bool _refreshing = false;
 
   @override
   void initState() {
@@ -81,23 +85,80 @@ class _DevicesPageState extends State<_DevicesPage> {
 
   Future<void> _reload() async {
     if (!mounted) return;
-    setState(() => _rows = widget.api.devices(widget.session));
+    final next = widget.api.devices(widget.session);
+    setState(() {
+      _rows = next;
+      _refreshing = true;
+      _pageLoad = null;
+      _pageError = null;
+    });
     try {
-      await _rows;
+      await next;
     } on ImApiError {
       // The list renders its own error state.
+    } finally {
+      if (mounted && identical(_rows, next)) {
+        setState(() => _refreshing = false);
+      }
     }
   }
 
+  Future<void> _loadMore(JsonObject current, String token) async {
+    if (_refreshing || _pageLoad != null) return;
+    final request = Object();
+    setState(() {
+      _pageLoad = request;
+      _pageError = null;
+    });
+    try {
+      final next = await widget.api.devices(widget.session, page: token);
+      if (!mounted || _pageLoad != request) return;
+      final entries = {
+        for (final row in [...resultItems(current), ...resultItems(next)])
+          row['device_id']: row,
+      };
+      setState(() {
+        _rows = Future.value({...next, 'items': entries.values.toList()});
+      });
+    } on ImApiError catch (error) {
+      if (mounted && _pageLoad == request) _pageError = error.message;
+    } finally {
+      if (mounted && _pageLoad == request) setState(() => _pageLoad = null);
+    }
+  }
+
+  String? _lastSeen(JsonObject row) {
+    final raw = row['last_seen_at'];
+    if (raw is! String) return null;
+    final date = DateTime.tryParse(raw)?.toLocal();
+    if (date == null) return null;
+    final locale = MaterialLocalizations.of(context);
+    final time = locale.formatTimeOfDay(
+      TimeOfDay.fromDateTime(date),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    return '${locale.formatShortDate(date)} $time';
+  }
+
   Future<void> _manage(JsonObject row, bool approve) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+    if (_operatingDevice != null || _refreshing) return;
     final id = stringField(row, 'device_id');
+    final name = _usernameLabel(row['device_name'], fallback: id);
+    setState(() {
+      _operatingDevice = id;
+      _feedback = null;
+    });
     try {
       if (approve) {
+        final fingerprint = row['fingerprint'];
         final verification = await showDialog<String>(
           context: context,
-          builder: (_) => const _ApprovalDialog(),
+          builder: (_) => _ApprovalDialog(
+            deviceName: name,
+            fingerprint: fingerprint is String && fingerprint.isNotEmpty
+                ? fingerprint
+                : null,
+          ),
         );
         if (verification == null || !mounted) return;
         await widget.api.approveFixtureDevice(widget.session, id, verification);
@@ -105,7 +166,8 @@ class _DevicesPageState extends State<_DevicesPage> {
         if (!await _confirmOperation(
               context,
               '撤销此设备',
-              action: '撤销',
+              action: '撤销设备',
+              detail: '「$name」会退出登录，并失去访问此账号的权限。',
               destructive: true,
             ) ||
             !mounted)
@@ -113,17 +175,29 @@ class _DevicesPageState extends State<_DevicesPage> {
         await widget.api.revoke(widget.session, id);
       }
       await _reload();
+      if (mounted) {
+        setState(() {
+          _feedback = (
+            device: id,
+            message: approve ? '已批准「$name」。' : '已撤销「$name」。',
+            error: false,
+          );
+        });
+      }
     } on ImApiError catch (error) {
-      if (mounted)
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+      if (mounted) {
+        setState(() {
+          _feedback = (device: id, message: error.message, error: true);
+        });
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _operatingDevice = null);
     }
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Theme.of(context).colorScheme.surface,
     appBar: AppBar(title: const Text('登录设备')),
     body: RefreshIndicator(
       onRefresh: _reload,
@@ -131,29 +205,79 @@ class _DevicesPageState extends State<_DevicesPage> {
         padding: const EdgeInsets.all(16),
         physics: const AlwaysScrollableScrollPhysics(),
         children: [
+          if (_feedback case final feedback? when !feedback.error)
+            _Status(feedback.message),
           _Rows(
             rows: _rows,
             empty: '暂无设备记录',
+            onRetry: _reload,
+            footer: (page) {
+              final token = page['next_page_token'];
+              if (token is! String || token.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return Column(
+                children: [
+                  if (_pageError case final error?) _Status(error, error: true),
+                  TextButton(
+                    onPressed: _refreshing || _pageLoad != null
+                        ? null
+                        : () => _loadMore(page, token),
+                    child: Text(_pageLoad == null ? '加载更多' : '正在加载…'),
+                  ),
+                ],
+              );
+            },
             builder: (row) {
               final id = stringField(row, 'device_id');
               final here = id == widget.session.deviceId;
               final status = row['status'];
               final approve =
                   status == 'PENDING_VERIFICATION' && widget.api.allowFixture;
-              return ListTile(
-                leading: const Icon(Icons.devices_outlined),
-                title: Text(_usernameLabel(row['device_name'], fallback: id)),
-                subtitle: Text(
-                  here
-                      ? '当前设备 · ${_deviceLabel(status)}'
-                      : _deviceLabel(status),
-                ),
-                trailing: here || status == 'REVOKED'
-                    ? null
-                    : TextButton(
-                        onPressed: _busy ? null : () => _manage(row, approve),
+              final canManage =
+                  !here &&
+                  (status == 'ACTIVE' || status == 'PENDING_VERIFICATION');
+              final lastSeen = _lastSeen(row);
+              return Column(
+                key: ValueKey(id),
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.devices_outlined),
+                    title: Text(
+                      _usernameLabel(row['device_name'], fallback: id),
+                    ),
+                    subtitle: Text(
+                      [
+                        [if (here) '当前设备', _deviceLabel(status)].join(' · '),
+                        if (lastSeen != null) '最近活动 $lastSeen',
+                      ].join('\n'),
+                    ),
+                  ),
+                  if (_operatingDevice == id)
+                    const LinearProgressIndicator(semanticsLabel: '正在处理设备'),
+                  if (_feedback case final feedback?
+                      when feedback.error && feedback.device == id)
+                    _Status(feedback.message, error: true),
+                  if (canManage)
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: TextButton(
+                        onPressed: _operatingDevice != null || _refreshing
+                            ? null
+                            : () => _manage(row, approve),
+                        style: approve
+                            ? null
+                            : TextButton.styleFrom(
+                                foregroundColor: Theme.of(context)
+                                    .colorScheme
+                                    .error,
+                              ),
                         child: Text(approve ? '联调批准' : '撤销'),
                       ),
+                    ),
+                ],
               );
             },
           ),
@@ -174,23 +298,17 @@ class _FriendRequestsPage extends StatefulWidget {
 }
 
 class _FriendRequestsPageState extends State<_FriendRequestsPage> {
-  late Future<JsonObject> _incoming = widget.api.requests(widget.session);
-  late Future<JsonObject> _outgoing = widget.api.requests(
-    widget.session,
-    outgoing: true,
-  );
+  final _lists = [_FriendRequestList(false), _FriendRequestList(true)];
+  final _pending = <String>{};
+  final _resolved = <String>{};
+  final _actionErrors = <String, String>{};
   StreamSubscription<RealtimeUpdate>? _subscription;
-  bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _subscription = widget.updates?.listen((update) {
-      if (update.event == 'friend_request.updated' ||
-          update.event == 'snapshot') {
-        unawaited(_reload());
-      }
-    });
+    _subscription = widget.updates?.listen(_onUpdate);
+    unawaited(_reload());
   }
 
   @override
@@ -200,37 +318,216 @@ class _FriendRequestsPageState extends State<_FriendRequestsPage> {
   }
 
   Future<void> _reload() async {
-    if (!mounted) return;
-    setState(() {
-      _incoming = widget.api.requests(widget.session);
-      _outgoing = widget.api.requests(widget.session, outgoing: true);
-    });
-    try {
-      await Future.wait([_incoming, _outgoing]);
-    } on ImApiError {
-      // The lists render their own error state.
+    await Future.wait(_lists.map(_load));
+  }
+
+  void _onUpdate(RealtimeUpdate update) {
+    if (update.event == 'snapshot') {
+      unawaited(_reload());
+    } else if (update.event == 'friend_request.updated') {
+      if (update.data['request'] case {
+        'request_id': final String id,
+        'state': 'ACCEPTED' || 'REJECTED' || 'CANCELED' || 'EXPIRED',
+      }) {
+        setState(() => _remove(id));
+      } else {
+        unawaited(_reload());
+      }
     }
   }
 
-  Future<void> _act(Future<void> Function() operation) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+  void _remove(String id) {
+    _resolved.add(id);
+    _actionErrors.remove(id);
+    for (final list in _lists) {
+      list.rows.removeWhere((row) => row['request_id'] == id);
+    }
+  }
+
+  Future<void> _load(_FriendRequestList list, {bool more = false}) async {
+    final token = more ? list.nextPage : null;
+    if (!mounted || (more && (list.loading || token == null))) return;
+    final generation = ++list.generation;
+    setState(() {
+      list.loading = true;
+      list.appending = more;
+      list.error = null;
+    });
+    try {
+      final page = await widget.api.requests(
+        widget.session,
+        outgoing: list.outgoing,
+        page: token,
+      );
+      if (!mounted || generation != list.generation) return;
+      final entries = {
+        for (final row in [if (more) ...list.rows, ...resultItems(page)])
+          if (!_resolved.contains(row['request_id'])) row['request_id']: row,
+      };
+      final nextPage = page['next_page_token'];
+      setState(() {
+        list.rows = entries.values.toList();
+        list.nextPage = nextPage is String && nextPage.isNotEmpty
+            ? nextPage
+            : null;
+      });
+    } on ImApiError catch (error) {
+      if (mounted && generation == list.generation) {
+        setState(() => list.error = error.message);
+      }
+    } finally {
+      if (mounted && generation == list.generation) {
+        setState(() => list.loading = false);
+      }
+    }
+  }
+
+  Future<void> _act(String id, Future<void> Function() operation) async {
+    if (_pending.contains(id) || _resolved.contains(id)) return;
+    setState(() {
+      _pending.add(id);
+      _actionErrors.remove(id);
+    });
     try {
       await operation();
-      await _reload();
+      if (mounted) setState(() => _remove(id));
     } on ImApiError catch (error) {
-      if (mounted)
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+      if (mounted && !_resolved.contains(id)) {
+        setState(() => _actionErrors[id] = error.message);
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _pending.remove(id));
     }
+  }
+
+  Widget _requestRow(JsonObject row, {required bool outgoing}) {
+    final id = stringField(row, 'request_id');
+    final username = _usernameLabel(
+      row[outgoing ? 'target_username' : 'sender_username'],
+    );
+    final busy = _pending.contains(id);
+    final theme = Theme.of(context);
+    return Column(
+      key: ValueKey(id),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          leading: _ChatAvatar(username),
+          title: Text(username),
+          subtitle: outgoing ? const Text('等待回应') : null,
+        ),
+        if (busy)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                '正在处理…',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        if (_actionErrors[id] case final error?) _Status(error, error: true),
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: Wrap(
+            spacing: 4,
+            children: [
+              if (outgoing)
+                TextButton(
+                  onPressed: busy
+                      ? null
+                      : () => _act(
+                          id,
+                          () => widget.api.cancelRequest(widget.session, id),
+                        ),
+                  child: const Text('取消申请'),
+                )
+              else ...[
+                TextButton(
+                  onPressed: busy
+                      ? null
+                      : () => _act(
+                          id,
+                          () => widget.api.decideRequest(
+                            widget.session,
+                            id,
+                            false,
+                          ),
+                        ),
+                  child: const Text('拒绝'),
+                ),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: theme.colorScheme.primaryContainer,
+                    foregroundColor: theme.colorScheme.onPrimaryContainer,
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => _act(
+                          id,
+                          () => widget.api.decideRequest(
+                            widget.session,
+                            id,
+                            true,
+                          ),
+                        ),
+                  child: const Text('接受'),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  Widget _footer(_FriendRequestList list) {
+    if (list.error case final error?) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _Status(error, error: true),
+          TextButton(
+            onPressed: () => _load(list, more: list.appending),
+            child: const Text('重试'),
+          ),
+        ],
+      );
+    }
+    if (list.loading && list.rows.isEmpty) {
+      return const LinearProgressIndicator(semanticsLabel: '正在加载好友申请');
+    }
+    if (list.nextPage != null) {
+      return TextButton(
+        onPressed: list.loading ? null : () => _load(list, more: true),
+        child: Text(list.loading ? '正在加载…' : '加载更多'),
+      );
+    }
+    if (list.rows.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 24),
+        child: Text(
+          list.outgoing ? '暂无发出的待处理申请' : '暂无收到的待处理申请',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
   }
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
     length: 2,
     child: Scaffold(
+      backgroundColor: Theme.of(context).colorScheme.surface,
       appBar: AppBar(
         title: const Text('好友申请'),
         bottom: const TabBar(
@@ -242,92 +539,40 @@ class _FriendRequestsPageState extends State<_FriendRequestsPage> {
       ),
       body: TabBarView(
         children: [
-          for (final outgoing in [false, true])
+          for (final list in _lists)
             RefreshIndicator(
-              onRefresh: _reload,
-              child: ListView(
-                key: PageStorageKey('requests-$outgoing'),
+              onRefresh: () => _load(list),
+              child: ListView.builder(
+                key: PageStorageKey('requests-${list.outgoing}'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.all(12),
-                children: [
-                  _Rows(
-                    rows: outgoing ? _outgoing : _incoming,
-                    empty: '暂无待处理申请',
-                    footer: outgoing
-                        ? (page) => page['next_page_token'] is String
-                              ? TextButton(
-                                  onPressed: () => setState(() {
-                                    _outgoing = widget.api.requests(
-                                      widget.session,
-                                      page: stringField(
-                                        page,
-                                        'next_page_token',
-                                      ),
-                                      outgoing: true,
-                                    );
-                                  }),
-                                  child: const Text('下一页'),
-                                )
-                              : const SizedBox.shrink()
-                        : null,
-                    builder: (row) {
-                      final id = stringField(row, 'request_id');
-                      return ListTile(
-                        title: Text(
-                          _usernameLabel(
-                            row[outgoing
-                                ? 'target_username'
-                                : 'sender_username'],
-                          ),
-                        ),
-                        trailing: outgoing
-                            ? TextButton(
-                                onPressed: _busy
-                                    ? null
-                                    : () => _act(
-                                        () => widget.api.cancelRequest(
-                                          widget.session,
-                                          id,
-                                        ),
-                                      ),
-                                child: const Text('取消申请'),
-                              )
-                            : Wrap(
-                                children: [
-                                  TextButton(
-                                    onPressed: _busy
-                                        ? null
-                                        : () => _act(
-                                            () => widget.api.decideRequest(
-                                              widget.session,
-                                              id,
-                                              false,
-                                            ),
-                                          ),
-                                    child: const Text('拒绝'),
-                                  ),
-                                  TextButton(
-                                    onPressed: _busy
-                                        ? null
-                                        : () => _act(
-                                            () => widget.api.decideRequest(
-                                              widget.session,
-                                              id,
-                                              true,
-                                            ),
-                                          ),
-                                    child: const Text('接受'),
-                                  ),
-                                ],
-                              ),
-                      );
-                    },
-                  ),
-                ],
+                itemCount: list.rows.length + 1,
+                findChildIndexCallback: (key) {
+                  if (key is! ValueKey<String>) return null;
+                  final index = list.rows.indexWhere(
+                    (row) => row['request_id'] == key.value,
+                  );
+                  return index < 0 ? null : index;
+                },
+                itemBuilder: (_, index) => index == list.rows.length
+                    ? _footer(list)
+                    : _requestRow(list.rows[index], outgoing: list.outgoing),
               ),
             ),
         ],
       ),
     ),
   );
+}
+
+class _FriendRequestList {
+  _FriendRequestList(this.outgoing);
+
+  final bool outgoing;
+  List<JsonObject> rows = [];
+  String? nextPage;
+  String? error;
+  bool loading = true;
+  bool appending = false;
+  int generation = 0;
 }

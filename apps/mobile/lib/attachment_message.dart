@@ -78,6 +78,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   static const _thumbnailLimit = 512000;
   bool _busy = false;
   int? _percent;
+  String? _failure;
   Uint8List? _image;
   double? _coverAspect;
   Future<Uint8List>? _thumbnail;
@@ -331,7 +332,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   }
 
   void _reportProgress(int loaded, int total) {
-    final percent = loaded * 100 ~/ total;
+    final percent = total > 0 ? (loaded * 100 ~/ total).clamp(0, 100) : null;
     if (mounted && _percent != percent) setState(() => _percent = percent);
   }
 
@@ -438,11 +439,19 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     }
   }
 
-  Future<void> _load({required bool save}) async {
+  void _showFailure(String message) {
+    if (mounted) setState(() => _failure = message);
+  }
+
+  Future<void> _load({
+    required bool save,
+    ValueChanged<String>? onFailure,
+  }) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _percent = null;
+      _failure = null;
     });
     try {
       if (!save && _item.isVideo) {
@@ -469,9 +478,9 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         _showImage(bytes);
       }
     } on ImApiError catch (error) {
-      _notice(error.message);
+      (onFailure ?? _showFailure)(error.message);
     } on Exception {
-      _notice(save ? '无法保存此文件。' : '无法预览此格式，可下载后查看。');
+      (onFailure ?? _showFailure)(save ? '无法保存此文件，可重新下载。' : '无法预览，可重试或下载后查看。');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -480,7 +489,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   Future<void> _openMedia() async {
     if (_viewing || _busy) return;
     final playback = widget.inlinePlayback;
-    setState(() => _viewing = true);
+    setState(() {
+      _viewing = true;
+      _failure = null;
+    });
     if (playback != null && !playback.openViewer(_videoTile)) {
       setState(() => _viewing = false);
       return;
@@ -499,13 +511,13 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           name: _item.name,
           image: _image,
           video: video,
-          save: () => _load(save: true),
+          save: (onFailure) => _load(save: true, onFailure: onFailure),
         ),
       );
       await Navigator.of(context).push<void>(route);
       await route.completed;
     } on Exception {
-      _notice('无法打开此媒体，可下载后查看。');
+      _showFailure('无法打开此媒体，可重试或下载后查看。');
     } finally {
       try {
         if (mounted) await _video?.setVolume(0);
@@ -518,21 +530,51 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     }
   }
 
-  Widget _progress({Color? color}) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Text(_percent == null ? '准备下载$_kind…' : '下载$_kind $_percent%'),
-      LinearProgressIndicator(
-        value: _percent == null ? null : _percent! / 100,
-        color: color,
+  Widget _feedback() {
+    final theme = Theme.of(context);
+    if (_failure case final failure?) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            failure,
+            style: theme.textTheme.bodySmall!.copyWith(
+              color: theme.colorScheme.error,
+            ),
+          ),
+        ),
+      );
+    }
+    if (!_busy) return const SizedBox.shrink();
+    final percent = _percent;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ExcludeSemantics(
+            child: Text(
+              percent == null ? '准备下载$_kind…' : '下载$_kind $percent%',
+              style: theme.textTheme.bodySmall,
+            ),
+          ),
+          const SizedBox(height: 4),
+          LinearProgressIndicator(
+            value: percent == null ? null : percent / 100,
+            semanticsLabel: '下载$_kind',
+            semanticsValue: percent == null ? '正在准备' : '$percent%',
+          ),
+        ],
       ),
-    ],
-  );
+    );
+  }
 
   Widget _cover(double ratio) {
     if (_autoplay) _scheduleVisibility();
     final colors = Theme.of(context).colorScheme;
     final label = _item.isVideo ? '播放视频' : '查看图片';
+    final canOpen = !_busy && _item.canPreview;
     final image = _image ?? _item.poster;
     final video = _viewing ? null : _video;
     return Column(
@@ -552,6 +594,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                     image,
                     fit: BoxFit.contain,
                     cacheWidth: 720,
+                    excludeFromSemantics: true,
                     errorBuilder: (_, _, _) =>
                         const Center(child: Icon(Icons.broken_image_outlined)),
                   ),
@@ -579,11 +622,11 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                 Material(
                   color: Colors.transparent,
                   child: Semantics(
-                    button: true,
-                    label: label,
-                    child: InkWell(
-                      onTap: !_busy && _item.canPreview ? _openMedia : null,
-                    ),
+                    button: _item.canPreview,
+                    enabled: _item.canPreview ? canOpen : null,
+                    label: _item.canPreview ? label : _item.name,
+                    hint: _item.canPreview ? _item.name : null,
+                    child: InkWell(onTap: canOpen ? _openMedia : null),
                   ),
                 ),
                 if (_item.isVideo && video == null && _preparingVideo != null)
@@ -642,7 +685,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
             ),
           ),
         ),
-        if (_busy) _progress(color: colors.primary),
+        _feedback(),
       ],
     );
   }
@@ -696,7 +739,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                         onPressed: _busy ? null : () => _load(save: true),
                       ),
                     ),
-                    if (_busy) _progress(color: colors.onSurfaceVariant),
+                    _feedback(),
                   ],
                 ),
               ),
@@ -738,7 +781,7 @@ class _MediaViewer extends StatefulWidget {
   final String name;
   final Uint8List? image;
   final VideoPlayerController? video;
-  final Future<void> Function() save;
+  final Future<void> Function(ValueChanged<String> onFailure) save;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -749,6 +792,7 @@ class _MediaViewerState extends State<_MediaViewer> {
   final _pointers = <int>{};
   Offset? _dragStart;
   bool _saving = false;
+  String? _failure;
 
   @override
   void initState() {
@@ -764,9 +808,14 @@ class _MediaViewerState extends State<_MediaViewer> {
   }
 
   Future<void> _save() async {
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _failure = null;
+    });
     try {
-      await widget.save();
+      await widget.save((message) {
+        if (mounted) setState(() => _failure = message);
+      });
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -788,6 +837,23 @@ class _MediaViewerState extends State<_MediaViewer> {
     final drag = event.position - start;
     if (drag.dy > 80 && drag.dy > 1.5 * drag.dx.abs()) {
       Navigator.of(context).maybePop();
+    }
+  }
+
+  String _playbackTime(Duration time) {
+    final minutes = time.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = time.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return time.inHours > 0
+        ? '${time.inHours}:$minutes:$seconds'
+        : '$minutes:$seconds';
+  }
+
+  Future<void> _seekBy(VideoPlayerController video, Duration offset) async {
+    if (_failure != null) setState(() => _failure = null);
+    try {
+      await video.seekTo(video.value.position + offset);
+    } on Exception {
+      if (mounted) setState(() => _failure = '无法跳转到该位置，可重试。');
     }
   }
 
@@ -817,7 +883,23 @@ class _MediaViewerState extends State<_MediaViewer> {
         top: false,
         child: Column(
           children: [
-            if (_saving) const LinearProgressIndicator(),
+            if (_saving)
+              const LinearProgressIndicator(
+                color: Colors.white,
+                backgroundColor: Colors.white24,
+                semanticsLabel: '正在保存媒体',
+              ),
+            if (_failure case final failure?)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    failure,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ),
             Expanded(
               child: Listener(
                 behavior: HitTestBehavior.opaque,
@@ -856,50 +938,78 @@ class _MediaViewerState extends State<_MediaViewer> {
     );
   }
 
-  Widget _player(VideoPlayerController video) =>
-      ValueListenableBuilder<VideoPlayerValue>(
-        valueListenable: video,
-        builder: (context, value, child) {
-          if (value.hasError) {
-            return const Text(
-              '无法播放此格式，可下载后查看。',
-              style: TextStyle(color: Colors.white),
-            );
-          }
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Flexible(
-                child: Center(
-                  child: AspectRatio(
-                    aspectRatio: value.aspectRatio,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        child!,
-                        if (value.isBuffering) const _VideoBuffer(),
-                      ],
-                    ),
-                  ),
+  Widget _player(
+    VideoPlayerController video,
+  ) => ValueListenableBuilder<VideoPlayerValue>(
+    valueListenable: video,
+    builder: (context, value, child) {
+      if (value.hasError) {
+        return const Text(
+          '无法播放此格式，可下载后查看。',
+          style: TextStyle(color: Colors.white),
+        );
+      }
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Flexible(
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: value.aspectRatio,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    child!,
+                    if (value.isBuffering) const _VideoBuffer(),
+                  ],
                 ),
               ),
-              VideoProgressIndicator(video, allowScrubbing: true),
-              TextButton.icon(
-                onPressed: () async {
-                  if (value.isPlaying) {
-                    await video.pause();
-                  } else {
-                    if (value.isCompleted) await video.seekTo(Duration.zero);
-                    await video.play();
-                  }
-                },
-                icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-                label: Text(value.isPlaying ? '暂停' : '播放'),
+            ),
+          ),
+          Semantics(
+            slider: true,
+            label: '视频播放进度',
+            value:
+                '${_playbackTime(value.position)} / ${_playbackTime(value.duration)}',
+            onIncrease: value.position < value.duration
+                ? () => _seekBy(video, const Duration(seconds: 5))
+                : null,
+            onDecrease: value.position > Duration.zero
+                ? () => _seekBy(video, const Duration(seconds: -5))
+                : null,
+            child: ExcludeSemantics(
+              child: VideoProgressIndicator(
+                video,
+                allowScrubbing: true,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                colors: const VideoProgressColors(
+                  playedColor: Colors.white,
+                  bufferedColor: Colors.white54,
+                  backgroundColor: Colors.white24,
+                ),
               ),
-            ],
-          );
-        },
-        child: VideoPlayer(video),
+            ),
+          ),
+          TextButton.icon(
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            onPressed: () async {
+              if (value.isPlaying) {
+                await video.pause();
+              } else {
+                if (value.isCompleted) await video.seekTo(Duration.zero);
+                await video.play();
+              }
+            },
+            icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+            label: Text(value.isPlaying ? '暂停' : '播放'),
+          ),
+        ],
       );
+    },
+    child: VideoPlayer(video),
+  );
 }

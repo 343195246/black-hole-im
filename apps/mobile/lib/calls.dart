@@ -434,7 +434,7 @@ class _CallOverlay extends StatelessWidget {
         right: 12,
         width: ringing ? null : 175,
         child: Material(
-          color: _accentSoft,
+          color: Theme.of(context).colorScheme.primaryContainer,
           borderRadius: BorderRadius.circular(12),
           elevation: 2,
           child: ringing
@@ -687,7 +687,7 @@ class _GroupCallBarState extends State<_GroupCallBar> {
   Widget build(BuildContext context) => _call?['state'] == 'ACTIVE'
       ? ListTile(
           dense: true,
-          tileColor: _accentSoft,
+          tileColor: Theme.of(context).colorScheme.primaryContainer,
           leading: const Icon(Icons.graphic_eq),
           title: Text('${_call?['participant_count'] ?? 0} 人通话中'),
           trailing: TextButton(onPressed: _join, child: const Text('加入')),

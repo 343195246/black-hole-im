@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, net, Notification, protocol, safeStorage, session } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, protocol, safeStorage, session } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { mkdir, readdir, readFile, rename, stat, unlink, writeFile } = require('node:fs/promises');
@@ -312,7 +312,7 @@ app.whenReady().then(async () => {
     'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
-    'profile', 'updateProfile', 'sendVoice',
+    'profile', 'updateProfile', 'copyUsername', 'sendVoice',
     'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
@@ -361,6 +361,11 @@ app.whenReady().then(async () => {
       return { ok: false, error: 'FORBIDDEN' };
     }
     try {
+      if (command === 'copyUsername') {
+        if (typeof args !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{2,31}$/.test(args)) throw new DesktopError('REQUEST_INVALID');
+        clipboard.writeText(args);
+        return { ok: true };
+      }
       if (command === 'calls' && args?.operation === 'token') throw new DesktopError('FORBIDDEN');
       if (command === 'callPreview') {
         cameraPreviewUntil = args === true && (await api.calls({ operation: 'active' })).enabled ? Date.now() + 30000 : 0;
