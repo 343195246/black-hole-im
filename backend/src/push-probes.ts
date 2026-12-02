@@ -22,7 +22,7 @@ function signedToken(header: object, claims: object, key: KeyObject) {
   return text + '.' + signature.toString('base64url');
 }
 
-function sendApns(origin: string, headers: http2.OutgoingHttpHeaders, alert: typeof notification) {
+function sendApns(origin: string, headers: http2.OutgoingHttpHeaders, aps: { alert: typeof notification; sound?: string }) {
   return new Promise<void>((resolve, reject) => {
     const connection = http2.connect(origin, { minVersion: 'TLSv1.2' });
     let finished = false;
@@ -47,14 +47,14 @@ function sendApns(origin: string, headers: http2.OutgoingHttpHeaders, alert: typ
       request.once('end', () => complete(status === 200 ? undefined : status === 410
         ? new PushTokenExpired() : new Error('APNs rejected the test or delivery.')));
       request.resume();
-      request.end(JSON.stringify({ aps: { alert } }));
+      request.end(JSON.stringify({ aps }));
     } catch {
       complete(new Error('APNs request failed.'));
     }
   });
 }
 
-export function prepareApnsProbe(values: Record<string, string>, credential: string, recipient: string, alert = notification, ttlSeconds?: number) {
+export function prepareApnsProbe(values: Record<string, string>, credential: string, recipient: string, alert?: typeof notification, ttlSeconds?: number) {
   if (!/^[A-Z0-9]{10}$/.test(values.team_id) || !/^[A-Z0-9]{10}$/.test(values.key_id) ||
       !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(values.bundle_id) || values.bundle_id.length > 255 ||
       !['sandbox', 'production'].includes(values.environment) ||
@@ -72,10 +72,10 @@ export function prepareApnsProbe(values: Record<string, string>, credential: str
     'apns-topic': values.bundle_id,
     'apns-push-type': 'alert',
     'apns-expiration': ttlSeconds === undefined ? '0' : String(nowSeconds() + ttlSeconds),
-  }, alert);
+  }, alert ? { alert, sound: 'message.wav' } : { alert: notification });
 }
 
-export function prepareFcmProbe(values: Record<string, string>, credential: string, recipient: string, alert = notification, ttlSeconds?: number) {
+export function prepareFcmProbe(values: Record<string, string>, credential: string, recipient: string, alert?: typeof notification, ttlSeconds?: number) {
   if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(values.project_id) ||
       !/^[\x21-\x7e]{1,4096}$/.test(recipient)) throw invalid();
   let account: unknown;
@@ -102,10 +102,14 @@ export function prepareFcmProbe(values: Record<string, string>, credential: stri
     }
     const { access_token: access } = await token.json();
     if (typeof access !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(access)) throw new Error('Invalid OAuth response.');
+    const android = alert || ttlSeconds !== undefined ? {
+      ttl: ttlSeconds === undefined ? undefined : ttlSeconds + 's',
+      notification: alert ? { sound: 'message' } : undefined,
+    } : undefined;
     const response = await fetch('https://fcm.googleapis.com/v1/projects/' + values.project_id + '/messages:send', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + access },
-      body: JSON.stringify({ message: { token: recipient, notification: alert, ...(ttlSeconds !== undefined && { android: { ttl: ttlSeconds + 's' } }) } }),
+      body: JSON.stringify({ message: { token: recipient, notification: alert ?? notification, android } }),
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null);

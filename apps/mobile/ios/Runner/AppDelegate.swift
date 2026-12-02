@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Flutter
 import ImageIO
 import UIKit
@@ -10,6 +11,7 @@ import UserNotifications
   private var pushToken: String?
   private var waitingForToken = [FlutterResult]()
   private var registrationAttempt = 0
+  private let chatSounds = ChatSounds()
 
   private func obtainToken(_ result: @escaping FlutterResult) {
     if let token = pushToken {
@@ -75,6 +77,7 @@ import UserNotifications
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    chatSounds.register(with: engineBridge.applicationRegistrar.messenger())
     let push = FlutterMethodChannel(name: "blackhole/push", binaryMessenger: engineBridge.applicationRegistrar.messenger())
     pushChannel = push
     push.setMethodCallHandler { [weak self] call, result in
@@ -178,5 +181,74 @@ import UserNotifications
       }
     }
     return nil
+  }
+}
+
+private final class ChatSounds: NSObject {
+  private var owner: Int?
+  private var sound: SystemSoundID?
+  private var generation = 0
+
+  override init() {
+    super.init()
+    NotificationCenter.default.addObserver(self, selector: #selector(interrupted(_:)),
+      name: UIApplication.willResignActiveNotification, object: nil)
+  }
+
+  @objc private func interrupted(_ notification: Notification) { stop() }
+
+  func register(with messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "blackhole/alerts", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self, let args = call.arguments as? [String: Any], let requested = args["owner"] as? Int
+      else { result(FlutterMethodNotImplemented); return }
+      switch call.method {
+      case "stop":
+        if self.owner == requested { self.stop() }
+      case "play":
+        guard let tone = args["tone"] as? String, ["message", "voice-call", "video-call"].contains(tone)
+        else { result(FlutterMethodNotImplemented); return }
+        self.play(tone, owner: requested)
+      default:
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(nil)
+    }
+  }
+
+  private func play(_ tone: String, owner: Int) {
+    stop()
+    self.owner = owner
+    let request = generation
+    if tone == "message" {
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        guard settings.authorizationStatus == .notDetermined || settings.soundSetting == .enabled else { return }
+        DispatchQueue.main.async { [weak self] in self?.playIfCurrent(tone, request: request) }
+      }
+    } else {
+      playIfCurrent(tone, request: request)
+    }
+  }
+
+  private func playIfCurrent(_ tone: String, request: Int) {
+    guard generation == request, UIApplication.shared.applicationState == .active,
+          let url = Bundle.main.url(forResource: tone, withExtension: "wav") else { return }
+    var id: SystemSoundID = 0
+    guard AudioServicesCreateSystemSoundID(url as CFURL, &id) == kAudioServicesNoError else { return }
+    sound = id
+    // System UI sounds leave the shared AVAudioSession used by LiveKit alone.
+    AudioServicesPlaySystemSoundWithCompletion(id) { [weak self] in
+      DispatchQueue.main.async {
+        if let self, self.generation == request { self.stop() }
+      }
+    }
+  }
+
+  private func stop() {
+    generation += 1
+    owner = nil
+    if let id = sound { AudioServicesDisposeSystemSoundID(id) }
+    sound = nil
   }
 }

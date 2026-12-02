@@ -13,6 +13,19 @@ function loadFrames() {
   };
 }
 
+function hasLiveMessageAlert({ events, liveEventIds }, conversations) {
+  if (!events?.length || !liveEventIds?.length) return false;
+  const live = new Set(liveEventIds);
+  const removed = new Set(events.filter(item => item.event === 'message.recall' || item.event === 'message.view_deleted')
+    .map(item => item.data.message_id));
+  return events.some(({ event_id, event, data }) => {
+    if (event !== 'message.receive' || !live.has(event_id) || data.is_own !== false ||
+        data.content_state === 'RECALLED' || removed.has(data.message_id)) return false;
+    const conversation = conversations.get(data.conversation_id);
+    return Boolean(conversation?.peer_user_id && conversation.peer_user_id === data.sender_user_id && conversation.muted === false);
+  });
+}
+
 class Realtime {
   constructor(api, publish, { WebSocketType = WebSocket, frames } = {}) {
     this.api = api;
@@ -312,4 +325,4 @@ class Realtime {
   }
 }
 
-module.exports = { Realtime, loadFrames };
+module.exports = { Realtime, loadFrames, hasLiveMessageAlert };

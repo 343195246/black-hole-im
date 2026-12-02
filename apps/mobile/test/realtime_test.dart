@@ -64,6 +64,7 @@ void main() {
     final cursors = <String>[];
     final pages = <String?>[];
     final received = <String>[];
+    final liveMessages = <String>[];
     final first = Completer<void>();
     final second = Completer<void>();
     final callReceived = Completer<void>();
@@ -154,6 +155,37 @@ void main() {
                     'event': 'call.updated',
                     'data': {'call_id': 'call_test'},
                   },
+                  {
+                    'event_id': 'live-id',
+                    'event': 'message.receive',
+                    'data': {'message_id': 'live-message'},
+                  },
+                  {
+                    'event_id': 'recall-id',
+                    'event': 'message.receive',
+                    'data': {'message_id': 'gone'},
+                  },
+                  {
+                    'event_id': 'muted-id',
+                    'event': 'message.receive',
+                    'data': {
+                      'message_id': 'quiet',
+                      'conversation_id': 'muted-room',
+                    },
+                  },
+                  {
+                    'event_id': 'gone',
+                    'event': 'message.recall',
+                    'data': {'message_id': 'gone'},
+                  },
+                  {
+                    'event_id': 'set-mute',
+                    'event': 'conversation.updated',
+                    'data': {
+                      'conversation_id': 'muted-room',
+                      'conversation': {'muted': true},
+                    },
+                  },
                 ]
               : [];
           callPending = false;
@@ -184,6 +216,7 @@ void main() {
     );
     final subscription = realtime.updates.listen((update) {
       received.add(update.event);
+      if (update.live) liveMessages.add(update.data['message_id'] as String);
       if (update.event == 'message.receive' && !first.isCompleted)
         first.complete();
       if (update.event == 'message.view_deleted') second.complete();
@@ -211,6 +244,11 @@ void main() {
       );
       expect(persisted?['deliveries'], ['history-message']);
       callPending = true;
+      // Only this matching WS event and REST record may notify. The initial
+      // duplicate REST messages above are catch-up, not audible deliveries.
+      for (final id in ['live-id', 'recall-id', 'muted-id']) {
+        sockets.first.add([8, 1, 26, id.length, ...utf8.encode(id), 106, 0]);
+      }
       sockets.first.add([
         8,
         1,
@@ -229,9 +267,15 @@ void main() {
         'snapshot',
         'message.receive',
         'call.updated',
+        'message.receive',
+        'message.receive',
+        'message.receive',
+        'message.recall',
+        'conversation.updated',
         'snapshot',
         'message.view_deleted',
       ]);
+      expect(liveMessages, ['live-message']);
       realtime.close();
       cursors.clear();
       final restarted = RealtimeSession(

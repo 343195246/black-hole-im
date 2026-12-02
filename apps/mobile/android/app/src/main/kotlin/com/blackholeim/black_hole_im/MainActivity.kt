@@ -19,6 +19,7 @@ import java.io.File
 import java.net.URI
 
 class MainActivity : FlutterActivity() {
+    private var chatSounds: ChatSounds? = null
     private var permissionResult: MethodChannel.Result? = null
 
     private fun loadPushToken(result: MethodChannel.Result) {
@@ -46,6 +47,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        chatSounds?.close()
+        chatSounds = null
         PushTokenService.changed = null
         permissionResult?.success(mapOf("state" to "unavailable"))
         permissionResult = null
@@ -54,7 +57,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        registerMessageChannel(this)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        chatSounds = ChatSounds(this, messenger)
         val push = MethodChannel(messenger, "blackhole/push")
         PushTokenService.changed = { runOnUiThread { push.invokeMethod("tokenChanged", null) } }
         push.setMethodCallHandler { call, result ->
@@ -89,6 +94,11 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onPause() {
+        chatSounds?.stop()
+        super.onPause()
     }
 
     private fun firstFrame(path: String, gallery: Boolean = false): ByteArray? {

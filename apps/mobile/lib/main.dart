@@ -18,6 +18,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'api/fixture_attachment.dart';
 import 'api/realtime.dart';
 import 'app_theme.dart';
+import 'chat_alerts.dart';
 import 'chat_surfaces.dart';
 import 'appearance_preferences.dart';
 import 'brand_launch.dart';
@@ -1096,6 +1097,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _realtimeRefresh;
   _Calls? _calls;
+  final _alerts = ChatAlerts();
+  final _chatRoutes = <Route<void>, String>{};
   DevicePush? _push;
   OverlayEntry? _callOverlay;
 
@@ -1114,7 +1117,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       _push!.setForeground(state == null || state == AppLifecycleState.resumed);
     }
     WidgetsBinding.instance.addObserver(this);
-    final calls = _calls = _Calls(api, session);
+    final calls = _calls = _Calls(api, session, _alerts);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final overlay = _callOverlay = OverlayEntry(
@@ -1152,6 +1155,11 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   void _onRealtimeUpdate(RealtimeUpdate update) {
+    _alerts.update(
+      update,
+      audible: _selectedWorkspace && _appResumed && _calls?.active == null,
+      openChat: _chatRoutes.values.lastOrNull,
+    );
     if (update.data['conversation'] case final JsonObject summary
         when update.event == 'conversation.updated') {
       _rememberModeration(summary);
@@ -1218,6 +1226,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       if (generation == _listGeneration) {
         for (final room in resultItems(page)) {
           _rememberModeration(room);
+          _alerts.remember(room);
         }
       }
       return page;
@@ -1427,33 +1436,37 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           )
         : null;
     if (!mounted || group && checked == null) return;
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => _Conversation(
-          api: api,
-          session: session,
-          id: id,
-          title: title,
-          group: group,
-          room: checked,
-          onBanned: (room, exit) => _roomBan(room, exit: exit),
-          openRoom: (source, room, title) => _chat(
-            stringField(room, 'conversation_id'),
-            title,
-            group: true,
-            room: room,
-            encryptionMode: _chatMode(room),
-            source: source,
-            exitIfBanned: room['conversation_id'] == id,
-          ),
-          peer: peer,
-          encryptionMode: encryptionMode,
-          realtime: _realtime?.updates,
-          recordHistory: _realtime?.recordHistory,
-          calls: _calls,
+    final route = MaterialPageRoute<void>(
+      builder: (_) => _Conversation(
+        api: api,
+        session: session,
+        id: id,
+        title: title,
+        group: group,
+        room: checked,
+        onBanned: (room, exit) => _roomBan(room, exit: exit),
+        openRoom: (source, room, title) => _chat(
+          stringField(room, 'conversation_id'),
+          title,
+          group: true,
+          room: room,
+          encryptionMode: _chatMode(room),
+          source: source,
+          exitIfBanned: room['conversation_id'] == id,
         ),
+        peer: peer,
+        encryptionMode: encryptionMode,
+        realtime: _realtime?.updates,
+        recordHistory: _realtime?.recordHistory,
+        calls: _calls,
       ),
     );
+    _chatRoutes[route] = id;
+    try {
+      await Navigator.of(context).push<void>(route);
+    } finally {
+      _chatRoutes.remove(route);
+    }
     if (mounted && _tab == 0) await _reload();
   }
 
@@ -1724,6 +1737,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           ? await api.conversations(session, page: token)
           : await api.contacts(session, page: token);
       if (!mounted || _tab != tab || !identical(source, _rows)) return;
+      if (tab == 0) resultItems(tail).forEach(_alerts.remember);
       final key = tab == 0 ? 'conversation_id' : 'user_id';
       final rows = {
         for (final row in [...resultItems(current), ...resultItems(tail)])
@@ -2172,12 +2186,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     ]);
     if (!mounted || choice == null) return;
     await _action(() async {
-      await api.updateConversationSettings(
+      final settings = await api.updateConversationSettings(
         session,
         stringField(row, 'conversation_id'),
         pinned: choice == 'pin' ? row['pinned'] != true : null,
         muted: choice == 'mute' ? row['muted'] != true : null,
       );
+      if (mounted) _alerts.remember({...row, ...settings});
     }, '会话设置已更新');
   }
 

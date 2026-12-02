@@ -18,10 +18,11 @@ String _callError(ImApiError error) => switch (error.code) {
 };
 
 class _Calls extends ChangeNotifier {
-  _Calls(this.api, this.session);
+  _Calls(this.api, this.session, this.alerts);
 
   final ImApi api;
   final Session session;
+  final ChatAlerts alerts;
   bool enabled = false;
   bool pageOpen = false;
   bool _closed = false;
@@ -52,6 +53,7 @@ class _Calls extends ChangeNotifier {
   void setForeground(bool value) {
     if (_closed) return;
     _foreground = value;
+    if (!value) alerts.stop();
     _poll?.cancel();
     if (value) {
       unawaited(refresh());
@@ -97,13 +99,14 @@ class _Calls extends ChangeNotifier {
             state['participation'] == 'LEFT'
         ? null
         : state;
+    if (_foreground) alerts.ringing(enabled ? active : null);
     if (_foreground &&
+        enabled &&
         active?['state'] == 'RINGING' &&
         active?['direction'] == 'INCOMING' &&
         active?['muted'] != true &&
         previous?['id'] != active?['id']) {
       unawaited(HapticFeedback.vibrate());
-      unawaited(SystemSound.play(SystemSoundType.alert));
     }
     if (!onDevice ||
         previous?['id'] != active?['id'] ||
@@ -128,6 +131,9 @@ class _Calls extends ChangeNotifier {
   }) {
     final call = id ?? active?['id'];
     if (call is! String || _operating) return Future.value(false);
+    if (call == active?['id'] && (action == 'ACCEPT' || action == 'DECLINE')) {
+      alerts.stop();
+    }
     if (onDevice &&
         call == active?['id'] &&
         const {'LEAVE', 'END', 'CANCEL'}.contains(action)) {
@@ -290,6 +296,7 @@ class _Calls extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    alerts.stop();
     _poll?.cancel();
     unawaited(_disconnect());
     super.dispose();

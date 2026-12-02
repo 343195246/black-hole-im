@@ -5,7 +5,7 @@ const { access, mkdir, stat } = require('node:fs/promises');
 const { basename, join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
-const { Realtime } = require('./realtime.cjs');
+const { Realtime, hasLiveMessageAlert } = require('./realtime.cjs');
 const { startMlsWorker } = require('./mls-worker.cjs');
 const { localDevices, localOutbox } = require('./local-store.cjs');
 const { albumLimit, maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
@@ -63,6 +63,9 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       ['/livekit.js', require.resolve('livekit-client')],
       ['/inter.woff2', require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')],
     ]);
+    for (const sound of ['message', 'voice-call', 'video-call']) {
+      assets.set('/assets/sounds/' + sound + '.wav', join(renderer, 'assets', 'sounds', sound + '.wav'));
+    }
     browserSession.protocol.handle('blackhole', request => {
       const url = new URL(request.url);
       if (url.host !== 'desktop' || url.search || url.hash) {
@@ -218,10 +221,13 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
   const notificationSettings = new Map();
   let ringNotice;
   let notifiedOffer;
+  let ringRevision = 0;
   async function refreshRingNotice() {
     if (!window || !Notification.isSupported()) return;
-    const { call } = await api.calls({ operation: 'active' });
-    if (!window || call?.state !== 'RINGING' || call.direction !== 'INCOMING' || call.muted) {
+    const revision = ++ringRevision;
+    const { call, enabled } = await api.calls({ operation: 'active' });
+    if (!window || revision !== ringRevision) return;
+    if (!enabled || call?.state !== 'RINGING' || call.direction !== 'INCOMING' || call.muted) {
       ringNotice?.close();
       return;
     }
@@ -241,6 +247,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     });
   }
   function stopSessionActivity() {
+    ringRevision++;
     cameraPreviewUntil = 0;
     closeCallWindow();
     ringNotice?.close();
@@ -256,32 +263,32 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       return;
     }
     if (update.error) {
+      ringRevision++;
       api.clearCachedSession();
       closeCallWindow();
       ringNotice?.close();
     }
-    const contents = window?.webContents;
-    if (contents && !contents.isDestroyed()) contents.send('blackhole:realtime', update);
     if (update.snapshot) {
       notificationSettings.clear();
       for (const item of update.snapshot) {
         if (item.type === 'CONVERSATION') rememberConversation(item.data);
       }
     }
-    if (!update.events) return;
-    if (update.events.some(event => event.event === 'call.updated')) {
+    if (update.events?.some(event => event.event === 'call.updated')) {
       void refreshRingNotice().catch(() => {});
     }
-    for (const event of update.events) {
-      if (event.event === 'conversation.updated') rememberConversation(event.data.conversation ?? event.data);
+    for (const event of update.events ?? []) {
+      if (event.event !== 'conversation.updated') continue;
+      if (event.data.visible === false) notificationSettings.delete(event.data.conversation_id);
+      else rememberConversation(event.data.conversation ?? event.data);
     }
-    if (!window || window.isFocused() || !Notification.isSupported() || !update.liveEventIds?.length) return;
-    const events = new Set(update.liveEventIds);
-    if (update.events.some(event => {
-      if (!events.has(event.event_id) || event.event !== 'message.receive' || event.data.content_state === 'RECALLED') return false;
-      const conversation = notificationSettings.get(event.data.conversation_id);
-      return conversation?.peer_user_id === event.data.sender_user_id && conversation?.muted === false;
-    })) {
+    if (!window) return;
+    const messageAlert = hasLiveMessageAlert(update, notificationSettings);
+    const focused = window.isFocused();
+    const contents = window.webContents;
+    if (!contents.isDestroyed()) contents.send('blackhole:realtime',
+      messageAlert && focused ? { ...update, messageAlert: true } : update);
+    if (messageAlert && !focused && Notification.isSupported()) {
       const notice = new Notification({ title: profile.name, body: '你收到一条新消息。' });
       notice.on('click', () => { window?.show(); window?.focus(); });
       notice.show();

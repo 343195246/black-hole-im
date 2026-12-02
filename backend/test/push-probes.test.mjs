@@ -44,11 +44,12 @@ test('APNs test signs a sandbox request for the configured bundle and explicit d
       stream.end = body => {
         const parsed = JSON.parse(body);
         assert.deepEqual(Object.keys(parsed), ['aps']);
-        assert.deepEqual(Object.keys(parsed.aps), ['alert']);
         if (responseStatus === 410) {
-          assert.deepEqual(parsed.aps.alert, { title: 'Black Hole IM', body: '你有新消息' });
+          assert.deepEqual(parsed.aps, {
+            alert: { title: 'Black Hole IM', body: '你有新消息' }, sound: 'message.wav',
+          });
           assert.ok(Number(headers['apns-expiration']) > Date.now() / 1000);
-        }
+        } else assert.deepEqual(Object.keys(parsed.aps), ['alert']);
         assert.equal(body.includes(recipient), false);
         queueMicrotask(() => {
           stream.emit('response', { ':status': responseStatus });
@@ -98,7 +99,9 @@ test('FCM test exchanges a signed assertion at the fixed Google issuer and targe
     assert.equal(message.token, recipient);
     assert.equal(message.notification.title, 'Black Hole IM');
     if (unregistered) {
-      assert.deepEqual(message, { token: recipient, notification: newMessageAlert, android: { ttl: '90s' } });
+      assert.deepEqual(message, {
+        token: recipient, notification: newMessageAlert, android: { ttl: '90s', notification: { sound: 'message' } },
+      });
       return Response.json({ error: { details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } }, { status: 404 });
     }
     assert.deepEqual(Object.keys(message).sort(), ['notification', 'token']);

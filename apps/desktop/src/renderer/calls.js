@@ -5,37 +5,39 @@ let callRefresh = 0;
 let pendingPreview;
 let previewStream;
 let previewGeneration = 0;
-let ringTimer;
-let ringAudio;
+let alertAudio;
+let ringingOffer;
+let ringDeadline;
+let answeringOffer;
 
-function playCallRing(enabled) {
-  if (!enabled) {
-    clearInterval(ringTimer);
-    ringTimer = undefined;
-    void ringAudio?.close().catch(() => {});
-    ringAudio = undefined;
+function stopAlertSound() {
+  clearTimeout(ringDeadline);
+  ringingOffer = undefined;
+  alertAudio?.pause();
+  alertAudio = undefined;
+}
+
+function playAlertSound(name, offer) {
+  stopAlertSound();
+  const audio = new Audio('assets/sounds/' + name + '.wav');
+  alertAudio = audio;
+  ringingOffer = offer;
+  audio.loop = Boolean(offer);
+  const release = () => { if (alertAudio === audio) stopAlertSound(); };
+  audio.onended = audio.onerror = release;
+  void audio.play().catch(release);
+}
+
+function updateRingSound(offer) {
+  const remaining = Date.parse(offer?.deadline_at) - Date.now();
+  if (!offer || remaining <= 0 || !document.hasFocus() || document.hidden) {
+    if (ringingOffer) stopAlertSound();
     return;
   }
-  if (ringTimer) return;
-  ringAudio = new AudioContext();
-  const tone = () => {
-    if (!ringAudio) return;
-    const now = ringAudio.currentTime;
-    for (const offset of [0, 0.2]) {
-      const start = now + offset;
-      const signal = ringAudio.createOscillator();
-      const volume = ringAudio.createGain();
-      signal.frequency.value = 494;
-      volume.gain.setValueAtTime(0, start);
-      volume.gain.linearRampToValueAtTime(0.055, start + 0.018);
-      volume.gain.linearRampToValueAtTime(0, start + 0.13);
-      signal.connect(volume).connect(ringAudio.destination);
-      signal.start(start);
-      signal.stop(start + 0.14);
-    }
-  };
-  tone();
-  ringTimer = setInterval(tone, 2800);
+  if (ringingOffer === offer.id) return;
+  playAlertSound(offer.media_mode === 'VIDEO' ? 'video-call' : 'voice-call', offer.id);
+  // A lost connection must not extend a known invitation beyond its expiry.
+  if (Number.isFinite(remaining)) ringDeadline = setTimeout(stopAlertSound, remaining);
 }
 
 const callErrors = {
@@ -75,9 +77,10 @@ function paintCallEntry() {
   const join = element('join-group-call');
   join.hidden = !canJoin;
   if (canJoin) join.textContent = `${groupCall.participant_count} 人通话中 · 加入`;
-  const ringing = currentCall?.direction === 'INCOMING' && currentCall.state === 'RINGING' && !currentCall.muted;
+  const ringing = callsEnabled && state.account?.device_status === 'ACTIVE' &&
+    currentCall?.direction === 'INCOMING' && currentCall.state === 'RINGING' && !currentCall.muted;
   element('incoming-call').hidden = !ringing;
-  playCallRing(ringing && document.hasFocus());
+  updateRingSound(ringing && currentCall.id !== answeringOffer && currentCall.id !== pendingPreview?.call ? currentCall : null);
   if (ringing) {
     const avatar = element('incoming-call-avatar');
     if (avatar.dataset.callId !== currentCall.id) {
@@ -100,6 +103,7 @@ async function refreshCalls() {
   if (account?.device_status !== 'ACTIVE') {
     currentCall = groupCall = undefined;
     callsEnabled = false;
+    stopAlertSound();
     paintCallEntry();
     return;
   }
@@ -134,6 +138,11 @@ function callError(error) {
 }
 
 async function activateCall(operation, choices) {
+  const answering = ['ACCEPT', 'DECLINE'].includes(operation.action) ? operation.call : undefined;
+  if (answering) {
+    answeringOffer = answering;
+    updateRingSound(null);
+  }
   try {
     const updated = await callRequest(operation);
     currentCall = updated.state === 'ENDED' ? null : updated;
@@ -144,6 +153,12 @@ async function activateCall(operation, choices) {
     }
     await refreshCalls();
   } catch (error) { callError(error); }
+  finally {
+    if (answering && answeringOffer === answering) {
+      answeringOffer = undefined;
+      paintCallEntry();
+    }
+  }
 }
 
 async function startCall(mode) {
@@ -199,6 +214,7 @@ async function updateCallPreview() {
 
 function openCallPreview(operation, title, { camera = false, microphone = false } = {}) {
   pendingPreview = operation;
+  if (operation.action === 'ACCEPT') updateRingSound(null);
   element('call-preview-title').textContent = title;
   element('call-preview-camera').checked = camera;
   element('call-preview-mic').checked = microphone;
@@ -254,6 +270,7 @@ element('call-preview-camera').onchange = () => void updateCallPreview();
 element('call-preview').addEventListener('close', () => {
   previewGeneration++;
   pendingPreview = undefined;
+  paintCallEntry();
   stopCallPreview();
   void call('callPreview', false).catch(() => {});
 });
@@ -297,7 +314,9 @@ element('show-call-history').onclick = () => {
 element('call-history-more').onclick = () => void loadCallHistory(false);
 
 window.blackhole?.onCallRefresh?.(refreshCalls);
-window.blackhole?.onRealtime?.(({ events, snapshot, reset, ready }) => {
+window.blackhole?.onRealtime?.(({ events, snapshot, reset, ready, messageAlert }) => {
+  if (messageAlert && state.account?.device_status === 'ACTIVE' && document.hasFocus() &&
+      !document.hidden && !alertAudio && !currentCall?.is_this_device) playAlertSound('message');
   if (snapshot || reset || ready || events?.some(event => ['call.updated', 'group.updated', 'block.updated', 'contact.updated'].includes(event.event))) {
     void refreshCalls();
   }
@@ -305,5 +324,7 @@ window.blackhole?.onRealtime?.(({ events, snapshot, reset, ready }) => {
 window.addEventListener('blackhole:call-context', refreshCalls);
 window.addEventListener('blackhole:call-profile', paintProfileCalls);
 window.addEventListener('focus', paintCallEntry);
-window.addEventListener('blur', paintCallEntry);
+window.addEventListener('blur', stopAlertSound);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopAlertSound(); else paintCallEntry(); });
+window.addEventListener('pagehide', stopAlertSound);
 setInterval(() => { if (state.account && callsEnabled) void refreshCalls(); }, 2500);

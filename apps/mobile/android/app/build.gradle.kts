@@ -20,6 +20,23 @@ val signingReady = keystore?.isFile == true && listOf("storePassword", "keyAlias
 val firebaseConfig = providers.environmentVariable("IM_ANDROID_GOOGLE_SERVICES").orNull?.let { file(it) }
 val packageId = "com.blackholeim.black_hole_im"
 
+abstract class PrepareNotificationSounds : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sounds: DirectoryProperty
+    @get:OutputDirectory
+    abstract val resOutput: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val raw = resOutput.get().dir("raw").asFile
+        raw.mkdirs()
+        for (name in listOf("message.wav", "voice-call.wav", "video-call.wav")) {
+            sounds.file(name).get().asFile.copyTo(raw.resolve(name.replace('-', '_')), overwrite = true)
+        }
+    }
+}
+
 android {
     namespace = "com.blackholeim.black_hole_im"
     compileSdk = flutter.compileSdkVersion
@@ -77,6 +94,13 @@ android {
             signingConfig = signingConfigs.findByName("release")
         }
     }
+}
+
+androidComponents.onVariants { variant ->
+    val prepare = tasks.register<PrepareNotificationSounds>("prepare${variant.name.replaceFirstChar { it.uppercaseChar() }}NotificationSounds") {
+        sounds.set(layout.projectDirectory.dir("../../assets/sounds"))
+    }
+    variant.sources.res?.addGeneratedSourceDirectory(prepare, PrepareNotificationSounds::resOutput)
 }
 
 gradle.taskGraph.whenReady {
