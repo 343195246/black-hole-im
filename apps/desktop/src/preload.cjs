@@ -2,6 +2,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 ipcRenderer.on('blackhole:api-trace', (_event, summary) => console.info(summary));
 
+const coldStart = process.argv.includes('--blackhole-cold-start');
+const launchVisible = coldStart && location.href === 'blackhole://desktop/index.html'
+  ? ipcRenderer.invoke('blackhole:launch-visible').catch(() => false) : Promise.resolve(false);
+
 const methods = [
   'servers', 'defaultServer', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
   'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
@@ -19,7 +23,8 @@ const methods = [
 ];
 
 contextBridge.exposeInMainWorld('blackhole', {
-  coldStart: process.argv.includes('--blackhole-cold-start'),
+  coldStart,
+  whenLaunchVisible: () => launchVisible,
   ...Object.fromEntries(methods.map(method => [method, args => ipcRenderer.invoke('blackhole:command', method, args)])),
   onAttachmentProgress: callback => {
     ipcRenderer.on('blackhole:attachment-progress', (_event, detail) => callback(detail));

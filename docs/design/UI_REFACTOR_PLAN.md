@@ -11,7 +11,11 @@
 | Windows 冷启动 | [播放桌面开屏](../../output/playwright/event-horizon/desktop-launch.webm) · [查看桌面关键帧](../../output/playwright/event-horizon/desktop-launch-dark.png) |
 | Flutter 冷启动到登录页 | [播放移动开屏](../../output/playwright/event-horizon/mobile-launch.webm) · [查看移动关键帧](../../output/playwright/event-horizon/mobile-launch-dark.png) |
 
-桌面预览取自 Electron 的 27 帧画面。移动预览由 Flutter 实际组件按 50 毫秒间隔渲染，共 22 帧，最后几帧展示登录页。测试覆盖轻触跳过、减少动态效果、底层界面未收到跳过手势，以及切换皮肤后保留亮度选择。Android 和 iOS 系统启动画面的初始亮度取自系统，进入客户端后使用已保存的界面偏好。
+两段预览分别由 Electron 和 Flutter 的实际开屏界面按每秒 60 帧采样。前 2 秒展示动画，之后保留 0.2 秒以查看登录页的衔接。桌面在首窗可见后开始计时。移动端先将原生画面的静态徽记交给 Flutter，再收拢光环。桌面最后 360 毫秒、移动端最后 380 毫秒淡出，两端都可以立即跳过。
+
+在相同的前 48 个模拟刷新周期内，优化前 Flutter 每帧都会为字标和底色各构建一个新组件，优化后两者均复用原实例。光环独立重绘，登录页在动画期间完成布局。Android 和 iOS 系统启动画面的初始亮度取自系统，进入客户端后使用已保存的界面偏好。
+
+Windows 开发包用五个独立进程实测，三次进入登录页，两次进入选服页。从首次内容绘制到开屏关闭用时 2.012–2.068 秒。提前绘制登录页壁纸与磨砂面板后，淡出开始时的 83–104 毫秒间隔在复测中消失。本机约 144 Hz，采样从动画开始后 56–69 毫秒持续到结束，各次 `requestAnimationFrame` 回调间隔的第 95 百分位为 7.1–7.2 毫秒。初始绘制不在这组帧间隔统计内，部分启动的初始渲染用时 52–62 毫秒。
 
 ## 客户端日夜壁纸与悬浮控件
 

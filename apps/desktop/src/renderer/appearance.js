@@ -30,5 +30,11 @@ const clientAppearance = (() => {
 
 if (window.blackhole?.coldStart && !matchMedia('(prefers-reduced-motion: reduce)').matches &&
     performance.getEntriesByType('navigation')[0]?.type === 'navigate') {
-  document.documentElement.dataset.starting = '';
+  // A fresh renderer in this window should paint its destination immediately.
+  let firstDocument = true;
+  try {
+    firstDocument = sessionStorage.getItem('blackhole.launch.seen') !== '1';
+    sessionStorage.setItem('blackhole.launch.seen', '1');
+  } catch { /* The main process also grants the launch once per window. */ }
+  if (firstDocument) document.documentElement.dataset.starting = '';
 }

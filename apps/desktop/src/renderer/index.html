@@ -8,6 +8,7 @@
   <script src="appearance.js"></script>
   <link rel="stylesheet" href="appearance.css">
   <link rel="stylesheet" href="style.css">
+  <script src="launch.js" defer></script>
   <script src="voice.js" defer></script>
   <script src="app.js" defer></script>
   <script src="calls.js" defer></script>
@@ -15,9 +16,10 @@
 <body>
   <dialog id="launch-cover" aria-labelledby="launch-name">
     <div class="launch-lockup">
-      <div class="launch-symbol" aria-hidden="true"><span class="launch-ring"></span><img src="brand/horizon-mark.png" width="176" height="176" alt=""></div>
+      <div class="launch-symbol" aria-hidden="true"><span class="launch-ring"></span><img src="brand/horizon-mark.png" width="176" height="176" fetchpriority="high" alt=""></div>
       <strong id="launch-name">Black Hole IM</strong>
     </div>
+    <button type="button" id="launch-skip" class="quiet">跳过</button>
   </dialog>
   <header class="topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>

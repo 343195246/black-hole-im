@@ -34,9 +34,13 @@ async function start() {
     let surface = windows.get(key);
     if (!surface) {
       surface = createServerWindow(profile, { directory, openServer, cache, firstWindow, pendingDefault });
-      firstWindow = false;
       windows.set(key, surface);
       surface.once('closed', () => windows.delete(key));
+      if (firstWindow) {
+        firstWindow = false;
+        surface.once('ready-to-show', () => surface.show());
+        return;
+      }
     }
     if (surface.isMinimized()) surface.restore();
     surface.show();

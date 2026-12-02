@@ -48,6 +48,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       ['/style.css', join(renderer, 'style.css')],
       ['/appearance.css', join(renderer, 'appearance.css')],
       ['/appearance.js', join(renderer, 'appearance.js')],
+      ['/launch.js', join(renderer, 'launch.js')],
       ['/brand/horizon-mark.png', join(renderer, 'brand', 'horizon-mark.png')],
       ['/wallpapers/horizon-light.webp', join(renderer, 'wallpapers', 'horizon-light.webp')],
       ['/wallpapers/horizon-dark.webp', join(renderer, 'wallpapers', 'horizon-dark.webp')],
@@ -134,6 +135,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     window = new BrowserWindow({
       icon: windowIcon,
       title: 'Black Hole IM · ' + profile.name,
+      show: !firstWindow,
       width: 1180, height: 820, minWidth: 560, minHeight: 540,
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#121519' : '#f5f0e8', autoHideMenuBar: true,
       webPreferences: { session: browserSession,
@@ -165,6 +167,15 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     });
     window.on('page-title-updated', event => event.preventDefault());
     window.webContents.ipc.handle('blackhole:command', handleCommand);
+    if (firstWindow) {
+      let claimed = false;
+      window.webContents.ipc.handle('blackhole:launch-visible', async event => {
+        if (claimed || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== page) return false;
+        claimed = true;
+        if (!window.isVisible()) await new Promise(resolve => window.once('show', resolve));
+        return true;
+      });
+    }
     void window.loadURL(page);
   }
 

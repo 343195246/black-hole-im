@@ -19,12 +19,21 @@ class BrandLaunch extends StatefulWidget {
 class _BrandLaunchState extends State<BrandLaunch>
     with SingleTickerProviderStateMixin {
   late final _animation =
-      AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 900),
-      )..addStatusListener((status) {
-        if (status == AnimationStatus.completed) _dismiss();
-      });
+      AnimationController(vsync: this, duration: const Duration(seconds: 2))
+        ..addStatusListener((status) {
+          if (status == AnimationStatus.completed) _dismiss();
+        });
+  late final _coverOpacity = _animation.drive(
+    Tween<double>(begin: 1, end: 0).chain(
+      CurveTween(curve: const Interval(0.81, 1, curve: Curves.easeInOutSine)),
+    ),
+  );
+  late final _wordmark = _animation.drive(
+    CurveTween(curve: const Interval(0.09, 0.525, curve: Curves.easeOutCubic)),
+  );
+  late final _wordmarkSlide = _wordmark.drive(
+    Tween<Offset>(begin: const Offset(0, 0.16), end: Offset.zero),
+  );
   bool _started = false;
   bool _finished = false;
   bool _handedOff = false;
@@ -98,77 +107,64 @@ class _BrandLaunchState extends State<BrandLaunch>
               key: const ValueKey('brand-launch'),
               behavior: HitTestBehavior.opaque,
               onTap: _dismiss,
-              child: AnimatedBuilder(
-                animation: _animation,
-                child: const Image(
-                  image: horizonMark,
-                  width: 112,
-                  height: 112,
-                  excludeFromSemantics: true,
-                ),
-                builder: (context, mark) {
-                  final t = _animation.value;
-                  final wordmark = const Interval(
-                    0.12,
-                    0.58,
-                    curve: Curves.easeOut,
-                  ).transform(t);
-                  return Opacity(
-                    opacity:
-                        1 -
-                        const Interval(
-                          0.78,
-                          1,
-                          curve: Curves.easeIn,
-                        ).transform(t),
-                    child: AnnotatedRegion<SystemUiOverlayStyle>(
-                      value:
-                          (night
-                                  ? SystemUiOverlayStyle.light
-                                  : SystemUiOverlayStyle.dark)
-                              .copyWith(
-                                statusBarColor: Colors.transparent,
-                                systemNavigationBarColor: Colors.transparent,
-                              ),
-                      child: ColoredBox(
-                        color: night
-                            ? const Color(0xff121519)
-                            : const Color(0xfff5f0e8),
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            CustomPaint(
-                              size: const Size(260, 150),
-                              painter: _AccretionLight(t, copper),
-                            ),
-                            mark!,
-                            Transform.translate(
-                              offset: Offset(0, 66 + 4 * (1 - wordmark)),
-                              child: Opacity(
-                                opacity: wordmark,
-                                child: Text(
-                                  'Black Hole IM',
-                                  style: TextStyle(
-                                    fontFamily: 'Roboto',
-                                    fontFamilyFallback: const [
-                                      'Helvetica Neue',
-                                      'sans-serif',
-                                    ],
-                                    fontSize: 21,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.4,
-                                    decoration: TextDecoration.none,
-                                    color: ink,
-                                  ),
+              child: FadeTransition(
+                opacity: _coverOpacity,
+                child: AnnotatedRegion<SystemUiOverlayStyle>(
+                  value:
+                      (night
+                              ? SystemUiOverlayStyle.light
+                              : SystemUiOverlayStyle.dark)
+                          .copyWith(
+                            statusBarColor: Colors.transparent,
+                            systemNavigationBarColor: Colors.transparent,
+                          ),
+                  child: ColoredBox(
+                    color: night
+                        ? const Color(0xff121519)
+                        : const Color(0xfff5f0e8),
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        RepaintBoundary(
+                          child: CustomPaint(
+                            size: const Size(260, 150),
+                            painter: _AccretionLight(_animation, copper),
+                          ),
+                        ),
+                        const Image(
+                          image: horizonMark,
+                          width: 112,
+                          height: 112,
+                          excludeFromSemantics: true,
+                        ),
+                        Transform.translate(
+                          offset: const Offset(0, 66),
+                          child: FadeTransition(
+                            opacity: _wordmark,
+                            child: SlideTransition(
+                              position: _wordmarkSlide,
+                              child: Text(
+                                'Black Hole IM',
+                                style: TextStyle(
+                                  fontFamily: 'Roboto',
+                                  fontFamilyFallback: const [
+                                    'Helvetica Neue',
+                                    'sans-serif',
+                                  ],
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: 0.4,
+                                  decoration: TextDecoration.none,
+                                  color: ink,
                                 ),
                               ),
                             ),
-                          ],
+                          ),
                         ),
-                      ),
+                      ],
                     ),
-                  );
-                },
+                  ),
+                ),
               ),
             ),
           ),
@@ -178,40 +174,37 @@ class _BrandLaunchState extends State<BrandLaunch>
 }
 
 class _AccretionLight extends CustomPainter {
-  const _AccretionLight(this.progress, this.color);
-  final double progress;
+  _AccretionLight(this.progress, this.color) : super(repaint: progress);
+  final Animation<double> progress;
   final Color color;
+  static const _radius = 100.0;
+  static const _orbit = Interval(0, 0.85, curve: Curves.easeInOutSine);
+  // A circular gradient rotates with the brush; the canvas projects it onto
+  // the inclined orbit. The shader and brush live for the whole animation.
+  late final _brush = Paint()
+    ..style = PaintingStyle.stroke
+    ..shader = SweepGradient(
+      colors: [color.withAlpha(0), color.withAlpha(200), color.withAlpha(0)],
+      stops: const [0, 0.62, 1],
+    ).createShader(const Rect.fromLTRB(-_radius, -_radius, _radius, _radius));
 
   @override
   void paint(Canvas canvas, Size size) {
-    final phase = const Interval(
-      0,
-      0.76,
-      curve: Curves.easeOutCubic,
-    ).transform(progress);
+    final phase = _orbit.transform(progress.value);
     final intensity = math.sin(math.pi * phase);
     if (intensity < 0.001) return;
+    final radiusX = 109 - 57 * phase;
+    final radiusY = 33 - 19.5 * phase;
+    _brush
+      ..color = Color.fromRGBO(255, 255, 255, intensity)
+      ..strokeWidth = 2.4 * _radius / radiusX;
+    canvas.save();
     canvas.translate(size.width / 2, size.height / 2);
     canvas.rotate(-0.25);
-    final track = Rect.fromCenter(
-      center: Offset.zero,
-      width: 218 - 114 * phase,
-      height: 66 - 39 * phase,
-    );
-    final brush = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 1.4
-      ..shader = SweepGradient(
-        colors: [
-          color.withValues(alpha: 0),
-          color.withValues(alpha: intensity * 0.78),
-          color.withValues(alpha: 0),
-        ],
-        stops: const [0, 0.62, 1],
-        transform: GradientRotation(math.pi * phase),
-      ).createShader(track);
-    canvas.drawOval(track, brush);
+    canvas.scale(radiusX / _radius, radiusY / _radius);
+    canvas.rotate(math.pi * phase);
+    canvas.drawCircle(Offset.zero, _radius, _brush);
+    canvas.restore();
   }
 
   @override

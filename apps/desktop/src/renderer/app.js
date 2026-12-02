@@ -21,48 +21,6 @@ let directoryNavigation = 0;
 let contactOpenVersion = 0;
 let contactRevision = 0;
 let settingsProfileRevision = 0;
-const launchFinished = playLaunch();
-
-function playLaunch() {
-  const root = document.documentElement;
-  if (!root.hasAttribute('data-starting')) return Promise.resolve();
-  const cover = element('launch-cover');
-  cover.showModal();
-  return new Promise(resolve => {
-    const motion = matchMedia('(prefers-reduced-motion: reduce)');
-    const timer = setTimeout(finish, 980);
-    function finish() {
-      clearTimeout(timer);
-      motion.removeEventListener('change', motionChanged);
-      delete root.dataset.starting;
-      cover.close();
-      resolve();
-    }
-    function motionChanged(event) { if (event.matches) finish(); }
-    motion.addEventListener('change', motionChanged);
-    cover.addEventListener('animationend', event => {
-      if (event.target === cover && cover.open) finish();
-    });
-    cover.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      finish();
-    }, { once: true });
-    cover.addEventListener('keydown', event => {
-      if (event.isComposing) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      const released = e => {
-        if (e.code !== event.code) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        window.removeEventListener('keyup', released, true);
-      };
-      window.addEventListener('keyup', released, true);
-      finish();
-    }, { once: true });
-  });
-}
 
 function syncAppearanceControls() {
   const { skin, theme } = document.documentElement.dataset;
@@ -4982,9 +4940,8 @@ function requestServerKey(url, instanceId, invalid = false) {
   element('server-key').focus();
   feedback('server-feedback', invalid ? '密钥无效，请核对部署者提供的访问密钥。' : '请输入部署者提供的实例访问密钥。', invalid);
 }
-async function chooseServer(requireKey = false) {
-  await launchFinished;
-  const { current, saved } = await call('servers');
+async function chooseServer(requireKey = false, servers) {
+  const { current, saved } = servers ?? await call('servers');
   const list = element('saved-servers');
   list.replaceChildren();
   for (const server of saved) {
@@ -5011,9 +4968,14 @@ async function chooseServer(requireKey = false) {
   serverCandidate = null;
   element('server-open').hidden = true;
   feedback('server-feedback');
+  // Prepare the dialog below the cover so the fade reveals the actual first screen.
+  const cover = element('launch-cover');
+  const covered = cover.open;
+  if (covered) cover.close();
   if (!serverDialog.open) serverDialog.showModal();
   if (requireKey || current.keyChallenge) requestServerKey(current.url, current.instanceId ?? current.keyChallenge);
   else element('server-address').focus();
+  if (covered) cover.showModal();
 }
 element('choose-server').onclick = () => void chooseServer();
 element('server-close').onclick = () => serverDialog.close();
@@ -5061,15 +5023,16 @@ serverDialog.addEventListener('close', () => {
   serverLookup++;
   element('choose-server').focus();
 });
-void call('servers').then(async ({ current, checkingDefault }) => {
+void call('servers').then(async servers => {
+  const { current, checkingDefault } = servers;
   element('choose-server').textContent = current.instanceId ? current.name + ' · ' + new URL(current.url).host : '添加服务器';
   element('choose-server').title = current.url;
   if (!current.instanceId) {
     element('auth').hidden = true;
-    await chooseServer();
+    await chooseServer(false, servers);
     if (checkingDefault) {
       const lookup = serverLookup;
-      const candidate = await call('defaultServer');
+      const [candidate] = await Promise.all([call('defaultServer'), launchFinished]);
       if (!serverDialog.open || lookup !== serverLookup) return;
       if (candidate?.keyChallenge) requestServerKey(current.url, candidate.keyChallenge);
       else if (candidate?.instanceId) await call('openServer', { ...candidate, useDefault: true });
