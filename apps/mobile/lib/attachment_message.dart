@@ -13,9 +13,12 @@ import 'api/fixture_attachment.dart';
 import 'api/fixture_video_source.dart';
 import 'api/im_api.dart';
 import 'timeline_media.dart';
+import 'video_first_frame.dart';
 export 'timeline_media.dart' show InlineVideoPlayback;
 
 part 'media_gallery.dart';
+part 'gallery_replay.dart';
+part 'gallery_video_covers.dart';
 
 ImageProvider _embeddedCover(Uint8List bytes) => ResizeImage(
   MemoryImage(bytes),
@@ -78,6 +81,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   int? _percent;
   String? _failure;
   Uint8List? _image;
+  Uint8List? _firstFrame;
   ui.Image? _sharpCover;
   int _sharpPixels = 0;
   Timer? _dwell;
@@ -97,6 +101,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   bool _viewing = false;
   bool _initializingDecoder = false;
   HttpClient? _galleryImageDownload;
+  int _galleryGeneration = 0;
+  Future<void>? _warmFrameTicket;
   bool _inlineFailed = false;
   bool _playingInline = false;
 
@@ -134,7 +140,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   void initState() {
     super.initState();
-    if (widget._gallery != null) {
+    if (widget._gallery case final gallery?) {
+      gallery._mountedPages.add(this);
       _startGalleryPreview();
       return;
     }
@@ -349,28 +356,6 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     _videoDownload?.close(force: true);
   }
 
-  Future<void> _disposeVideo(
-    VideoPlayerController? video,
-    Directory? directory, [
-    FixtureVideoSource? source,
-  ]) async {
-    try {
-      await video?.dispose();
-    } finally {
-      await source?.close();
-      if (directory != null) {
-        try {
-          for (final file in await directory.list().toList()) {
-            await file.delete();
-          }
-          await directory.delete();
-        } on FileSystemException {
-          // The OS can reclaim temporary files after the application exits.
-        }
-      }
-    }
-  }
-
   void _releasePlayer(
     VideoPlayerController? video,
     Directory? directory,
@@ -393,31 +378,42 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     _timeline?.forget(_videoTile);
     _sharpCover?.dispose();
     _interruptVideoLoad();
-    if (widget._gallery != null) {
+    if (widget._gallery case final gallery?) {
       _retireGalleryPage();
+      gallery._mountedPages.remove(this);
     } else {
       _releasePlayer(_video, _videoDirectory, _videoSource);
     }
     super.dispose();
   }
 
-  void _retireGalleryPage() {
+  void _retireGalleryPage({bool keepVideo = false}) {
+    _firstFrame = null;
+    _warmFrameTicket = null;
     if (!_viewing) return;
     _viewing = false;
+    _galleryGeneration++;
+    _busy = false;
     final gallery = widget._gallery!;
-    if (identical(gallery._activeVideoPage, this))
-      gallery._activeVideoPage = null;
     _galleryImageDownload?.close(force: true);
+    _galleryImageDownload = null;
     _interruptVideoLoad();
-    if (_video != null || _initializingDecoder) {
-      gallery._releasingVideo = Future.wait([
-        _disposeVideo(_video, _videoDirectory, _videoSource),
-        if (_preparingVideo case final pending?) pending,
-      ]).then<void>((_) {}, onError: (Object _) {});
+    if (_video case final player?) {
+      final ready = _ViewedVideo(player, _videoDirectory, _videoSource);
+      if (keepVideo) {
+        gallery._park(widget._galleryIndex!, ready);
+      } else {
+        gallery._retiring(ready.release());
+      }
+    } else if (_initializingDecoder && _preparingVideo != null) {
+      gallery._retiring(_preparingVideo!);
     }
     _video = null;
     _videoDirectory = null;
     _videoSource = null;
+    if (_image != null && !gallery._photos.contains(widget._galleryIndex!)) {
+      unawaited(_galleryPhoto(_image!).evict());
+    }
     _image = null;
   }
 
@@ -494,6 +490,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       );
       await file.writeAsBytes(bytes);
       if (cancel.isCompleted || !_shouldLoadVideo) return;
+      if (widget._gallery != null) _requestFirstFrame(file.uri);
       _initializingDecoder = true;
       controller = VideoPlayerController.file(
         file,
@@ -518,12 +515,42 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   bool get _shouldLoadVideo => mounted && (_viewing || _shouldPlayInline);
 
+  bool get _showingGalleryPage {
+    final gallery = widget._gallery;
+    return gallery != null &&
+        gallery._foreground &&
+        (gallery._index == widget._galleryIndex ||
+            gallery._incomingPage == widget._galleryIndex);
+  }
+
+  void _restoreFirstFrame() {
+    if (!_showingGalleryPage) return;
+    final frame = widget._gallery!._frames.find(widget._galleryIndex!);
+    if (frame != null && !identical(_firstFrame, frame)) {
+      setState(() => _firstFrame = frame);
+    }
+  }
+
+  void _requestFirstFrame(Uri playbackSource) {
+    final gallery = widget._gallery;
+    if (gallery == null || !_showingGalleryPage) return;
+    final index = widget._galleryIndex!;
+    gallery._frames.load(index, () => loadVideoFirstFrame(playbackSource)).then(
+      (_) {
+        if (mounted) _restoreFirstFrame();
+      },
+    );
+  }
+
   Future<void> _loadStreamedVideo(Completer<void> cancel) async {
-    final source = await widget.api.openFixtureVideo(widget.session, _item);
+    final source =
+        await (widget._gallery?._takeOpeningSource(widget._galleryIndex!) ??
+            widget.api.openFixtureVideo(widget.session, _item));
     VideoPlayerController? controller;
     var adopted = false;
     try {
       if (cancel.isCompleted || !_shouldLoadVideo) return;
+      if (widget._gallery != null) _requestFirstFrame(source.url);
       _initializingDecoder = true;
       controller = VideoPlayerController.networkUrl(
         source.url,
@@ -535,18 +562,22 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       await controller.setVolume(0);
       if (cancel.isCompleted || !_shouldLoadVideo) return;
       final player = controller;
-      player.addListener(() {
-        if (mounted && _video == player && !_viewing && player.value.hasError) {
-          setState(() {
-            _inlineFailed = true;
-            _playingInline = false;
-            _video = null;
-            _videoSource = null;
-          });
-          _releasePlayer(player, null, source);
-          _timeline?.viewportChanged();
-        }
-      });
+      if (widget._gallery == null)
+        player.addListener(() {
+          if (mounted &&
+              _video == player &&
+              !_viewing &&
+              player.value.hasError) {
+            setState(() {
+              _inlineFailed = true;
+              _playingInline = false;
+              _video = null;
+              _videoSource = null;
+            });
+            _releasePlayer(player, null, source);
+            _timeline?.viewportChanged();
+          }
+        });
       setState(() {
         _video = player;
         _coverAspect = player.value.aspectRatio;
@@ -563,6 +594,17 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     if (mounted) setState(() => _failure = message);
   }
 
+  void _discardDeniedPreview(ImApiError error) {
+    _retireGalleryPage();
+    if (mounted)
+      setState(() {
+        _viewing = true;
+        _firstFrame = null;
+        _image = null;
+        _failure = error.message;
+      });
+  }
+
   @override
   void didUpdateWidget(AttachmentMessage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -571,28 +613,68 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   void _startGalleryPreview() {
     final gallery = widget._gallery;
-    if (gallery == null || _viewing) return;
+    if (gallery == null || !gallery._foreground || _viewing) return;
     final current = gallery._index == widget._galleryIndex;
+    final index = widget._galleryIndex!;
+    final incoming = gallery._incomingPage == index;
+    final ticket = gallery._checks[index];
+    if ((current || incoming) &&
+        ticket != null &&
+        identical(ticket, gallery._grants[index])) {
+      // The drag may have authorized this item before PageView laid it out.
+      // Paint its existing decoder on this frame without a second async hop.
+      final bytes = _item.isImage ? gallery._photos.use(index) : null;
+      if (bytes != null) {
+        gallery._checks.remove(index);
+        gallery._grants.remove(index);
+        _viewing = true;
+        _failure = null;
+        _image = bytes;
+        return;
+      }
+      if (_item.isVideo) _restoreFirstFrame();
+    }
+    if (!current && _item.isVideo && gallery._incomingPage == index) {
+      if (_item.chunkedVideo &&
+          !gallery._frames.contains(index) &&
+          !gallery._videos.containsKey(index) &&
+          gallery._checks[index] == null) {
+        gallery._warmOpeningFrame(index).then((_) {
+          if (mounted) _restoreFirstFrame();
+        });
+      }
+      final ready = gallery._videos[index];
+      final ticket = gallery._checks[index];
+      if (ticket != null && !identical(ticket, _warmFrameTicket)) {
+        _warmFrameTicket = ticket;
+        ticket.then((_) {
+          if (mounted &&
+              gallery._foreground &&
+              gallery._incomingPage == index) {
+            _restoreFirstFrame();
+            if (ready != null && identical(gallery._videos[index], ready)) {
+              _requestFirstFrame(ready.uri);
+            }
+          }
+        }).ignore();
+      }
+    }
     // Only fetch a neighbour when the gesture reveals it. Large originals and
     // video decoders wait until their page has been selected.
     if (!current &&
         (gallery._incomingPage != widget._galleryIndex ||
             !_item.isImage ||
-            _item.size > _swipePreviewLimit))
+            _item.size > _swipePreviewLimit &&
+                !gallery._photos.contains(widget._galleryIndex!)))
       return;
     _viewing = true;
-    if (_item.isVideo) gallery._activeVideoPage = this;
     unawaited(_loadGalleryPage());
   }
 
   Future<void> _loadGalleryPage() async {
-    // The previous page unmounts at the end of this frame. Let its native
-    // player release the decoder before initializing another one.
     if (_item.isVideo) {
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-      await widget._gallery?._releasingVideo;
-      if (!mounted) return;
+      if (!mounted || !_viewing) return;
     }
     await _load(save: false);
   }
@@ -603,31 +685,88 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     ValueChanged<String>? onFailure,
   }) async {
     if (_busy) return;
+    final generation = _galleryGeneration;
+    bool current() =>
+        mounted &&
+        (widget._gallery == null ||
+            _viewing && generation == _galleryGeneration);
+    HttpClient? previewClient;
     setState(() {
       _busy = true;
       _percent = null;
       if (!save || widget._gallery == null) _failure = null;
     });
     try {
+      final gallery = widget._gallery;
+      final index = widget._galleryIndex;
       if (retry) {
         final unreadableImage = _image != null;
         final video = _video;
         final directory = _videoDirectory;
         final source = _videoSource;
         _image = null;
+        _firstFrame = null;
         _thumbnail = null;
         _video = null;
         _videoDirectory = null;
         _videoSource = null;
+        if (gallery != null && index != null) {
+          gallery._photos.remove(index);
+          gallery._dropVideo(index);
+          gallery._frames.remove(index);
+          gallery._checks.remove(index);
+          gallery._grants.remove(index);
+        }
         if (unreadableImage) {
           await widget.api.removeCachedAttachment(widget.session, _item);
         }
         await _disposeVideo(video, directory, source);
-        if (!mounted || !_viewing) return;
+        if (!current() || !_viewing) return;
+      }
+      if (!save && gallery != null && index != null) {
+        final check = gallery._checks.remove(index);
+        gallery._grants.remove(index);
+        final cachedPhoto = gallery._photos.contains(index);
+        final cachedVideo = gallery._videos.containsKey(index);
+        if (check != null ||
+            cachedPhoto ||
+            cachedVideo ||
+            gallery._frames.contains(index)) {
+          try {
+            await (check ?? gallery._authorize(index));
+            if (!current()) return;
+            if (_item.isVideo) _restoreFirstFrame();
+            if (gallery._photos.use(index) case final bytes?) {
+              setState(() => _image = bytes);
+              return;
+            }
+          } on ImApiError catch (error) {
+            if (error.code != 'NETWORK' || !_item.isImage) rethrow;
+            // Let the account-scoped encrypted offline path decide availability.
+          }
+        }
+        if (!current()) return;
+        if (_item.isVideo) {
+          final video = await gallery._claimVideo(index);
+          if (!current()) {
+            if (video != null) gallery._retiring(video.release());
+            return;
+          }
+          if (video != null) {
+            _requestFirstFrame(video.uri);
+            setState(() {
+              _video = video.player;
+              _videoDirectory = video.directory;
+              _videoSource = video.source;
+              _coverAspect = video.player.value.aspectRatio;
+            });
+            return;
+          }
+        }
       }
       if (!save && _item.isVideo) {
         if (_cancelVideoLoad?.isCompleted == true) await _preparingVideo;
-        if (mounted) await _prepareVideo(userInitiated: true);
+        if (current()) await _prepareVideo(userInitiated: true);
         return;
       }
       final bytes = save
@@ -644,29 +783,35 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                       _item,
                       onProgress: _reportProgress,
                       transport: widget._gallery != null
-                          ? (_galleryImageDownload = HttpClient())
+                          ? (_galleryImageDownload = previewClient =
+                                HttpClient())
                           : null,
                     ));
-      if (!mounted || widget._gallery != null && !_viewing) return;
+      if (!current()) return;
       if (save) {
         final selected = await FilePicker.saveFile(
           fileName: _item.name,
           bytes: bytes,
         );
         if (selected != null) _notice('${_kind}已保存。');
-      } else if (widget._gallery != null) {
+      } else if (gallery != null && index != null) {
+        gallery._photos.record(index, bytes);
         setState(() => _image = bytes);
       } else {
         _showImage(bytes);
       }
     } on ImApiError catch (error) {
-      (onFailure ?? _showFailure)(error.message);
+      if (current()) (onFailure ?? _showFailure)(error.message);
     } on Exception {
-      (onFailure ?? _showFailure)(save ? '无法保存此文件，可重新下载。' : '无法预览，可重试或下载后查看。');
+      if (current())
+        (onFailure ?? _showFailure)(
+          save ? '无法保存此文件，可重新下载。' : '无法预览，可重试或下载后查看。',
+        );
     } finally {
-      _galleryImageDownload?.close(force: true);
-      _galleryImageDownload = null;
-      if (mounted) setState(() => _busy = false);
+      previewClient?.close(force: true);
+      if (identical(previewClient, _galleryImageDownload))
+        _galleryImageDownload = null;
+      if (current()) setState(() => _busy = false);
     }
   }
 
@@ -920,7 +1065,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         name: _item.name,
         image: _image,
         video: _video,
-        poster: _item.poster,
+        poster: _item.isVideo ? _firstFrame : _item.poster,
+        videoCover: _item.isVideo,
         pageIndex: widget._galleryIndex,
         saveEnabled: !_busy,
         save: widget.allowDownload
@@ -1079,6 +1225,7 @@ class _MediaViewer extends StatefulWidget {
     this.saveEnabled = true,
     this.pageIndex,
     this.poster,
+    this.videoCover = false,
     this.gallery,
     this.progress,
     this.loadFailure,
@@ -1088,6 +1235,7 @@ class _MediaViewer extends StatefulWidget {
   final String name;
   final Uint8List? image;
   final Uint8List? poster;
+  final bool videoCover;
   final int? pageIndex;
   final bool saveEnabled;
   final VideoPlayerController? video;
@@ -1110,6 +1258,8 @@ class _MediaViewerState extends State<_MediaViewer> {
   String? _failure;
   String? _renderFailure;
   bool _retrying = false;
+  bool _videoStarted = false;
+  bool _startingPlayback = false;
 
   bool get _allowPrevious =>
       widget.loadFailure == null &&
@@ -1130,17 +1280,29 @@ class _MediaViewerState extends State<_MediaViewer> {
       _renderFailure = null;
     }
     if (widget.video != oldWidget.video && widget.video != null) {
+      _videoStarted = false;
       unawaited(_play(widget.video!));
     }
   }
 
   Future<void> _play(VideoPlayerController video) async {
+    final gallery = widget.gallery;
+    _startingPlayback = true;
     try {
       await video.setVolume(1);
-      if (mounted && widget.video == video) await video.play();
+      if (!mounted || widget.video != video) return;
+      if (gallery != null &&
+          (!gallery._foreground || gallery._index != widget.pageIndex))
+        return;
+      await video.play();
     } on Exception {
+      gallery?._playFailed(video);
       if (mounted && widget.video == video) {
         setState(() => _renderFailure = '视频未能开始播放。');
+      }
+    } finally {
+      if (mounted && widget.video == video) {
+        setState(() => _startingPlayback = false);
       }
     }
   }
@@ -1301,12 +1463,22 @@ class _MediaViewerState extends State<_MediaViewer> {
   }
 
   Widget _loadingIndicator() {
-    final percent = widget.image == null ? widget.progress : 100;
-    return Center(
-      child: CircularProgressIndicator(
-        value: percent == null ? null : percent / 100,
-        color: Colors.white,
-        semanticsLabel: '正在加载媒体',
+    final percent = widget.progress;
+    return IgnorePointer(
+      child: Center(
+        child: CircleAvatar(
+          radius: 22,
+          backgroundColor: Colors.black87,
+          child: SizedBox.square(
+            dimension: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: Colors.white,
+              semanticsLabel: '正在加载媒体',
+              semanticsValue: percent == null ? null : '$percent%',
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1332,29 +1504,20 @@ class _MediaViewerState extends State<_MediaViewer> {
             // decode. Both layers paint into the same viewport.
             if (poster != null)
               Image(
-                image: _embeddedCover(poster),
+                image: widget.videoCover
+                    ? MemoryImage(poster)
+                    : _embeddedCover(poster),
                 fit: BoxFit.contain,
                 excludeFromSemantics: true,
-                errorBuilder: (_, _, _) => image == null
-                    ? _loadingIndicator()
-                    : const SizedBox.shrink(),
-              )
-            else if (image == null)
-              _loadingIndicator(),
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+            if (image == null) _loadingIndicator(),
             if (image != null)
               Image(
-                image: ResizeImage(
-                  MemoryImage(image),
-                  width: 2400,
-                  height: 2400,
-                  policy: ResizeImagePolicy.fit,
-                ),
+                image: _galleryPhoto(image),
                 fit: BoxFit.contain,
                 frameBuilder: (_, child, frame, _) {
-                  if (frame == null)
-                    return poster == null
-                        ? _loadingIndicator()
-                        : const SizedBox.shrink();
+                  if (frame == null) return _loadingIndicator();
                   // Transparent originals must replace the cover as well.
                   return ColoredBox(color: Colors.black, child: child);
                 },
@@ -1447,77 +1610,107 @@ class _MediaViewerState extends State<_MediaViewer> {
       if (value.hasError) {
         return _gestureSurface(_rendererError(video, '无法播放这段视频。'));
       }
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      if (value.position > Duration.zero || value.isCompleted)
+        _videoStarted = true;
+      return Stack(
+        fit: StackFit.expand,
         children: [
-          Expanded(
-            child: _gestureSurface(
-              Center(
-                child: AspectRatio(
-                  aspectRatio: value.aspectRatio,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      child!,
-                      if (value.isBuffering) const _VideoBuffer(),
-                    ],
+          _gestureSurface(
+            Center(
+              child: AspectRatio(
+                aspectRatio: value.aspectRatio,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    child!,
+                    if (!_videoStarted && widget.poster != null)
+                      Image.memory(
+                        widget.poster!,
+                        fit: BoxFit.contain,
+                        excludeFromSemantics: true,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      ),
+                    if (!_videoStarted &&
+                        (_startingPlayback ||
+                            value.isPlaying ||
+                            value.isBuffering))
+                      _loadingIndicator()
+                    else if (value.isBuffering)
+                      const _VideoBuffer(),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: ColoredBox(
+              color: Colors.black87,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Semantics(
+                    slider: true,
+                    label: '视频播放进度',
+                    value:
+                        '${_playbackTime(value.position)} / ${_playbackTime(value.duration)}',
+                    increasedValue: _playbackTime(
+                      Duration(
+                        milliseconds: math.min(
+                          value.duration.inMilliseconds,
+                          value.position.inMilliseconds + 5000,
+                        ),
+                      ),
+                    ),
+                    decreasedValue: _playbackTime(
+                      Duration(
+                        milliseconds: math.max(
+                          0,
+                          value.position.inMilliseconds - 5000,
+                        ),
+                      ),
+                    ),
+                    onIncrease: value.position < value.duration
+                        ? () => _seekBy(video, const Duration(seconds: 5))
+                        : null,
+                    onDecrease: value.position > Duration.zero
+                        ? () => _seekBy(video, const Duration(seconds: -5))
+                        : null,
+                    child: ExcludeSemantics(
+                      child: VideoProgressIndicator(
+                        video,
+                        allowScrubbing: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        colors: const VideoProgressColors(
+                          playedColor: Colors.white,
+                          bufferedColor: Colors.white54,
+                          backgroundColor: Colors.white24,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(foregroundColor: Colors.white),
+                    onPressed: () async {
+                      if (value.isPlaying) {
+                        await video.pause();
+                      } else {
+                        if (value.isCompleted)
+                          await video.seekTo(Duration.zero);
+                        await video.play();
+                      }
+                    },
+                    icon: Icon(
+                      value.isPlaying ? Icons.pause : Icons.play_arrow,
+                    ),
+                    label: Text(value.isPlaying ? '暂停' : '播放'),
+                  ),
+                ],
               ),
             ),
-          ),
-          Semantics(
-            slider: true,
-            label: '视频播放进度',
-            value:
-                '${_playbackTime(value.position)} / ${_playbackTime(value.duration)}',
-            increasedValue: _playbackTime(
-              Duration(
-                milliseconds: math.min(
-                  value.duration.inMilliseconds,
-                  value.position.inMilliseconds + 5000,
-                ),
-              ),
-            ),
-            decreasedValue: _playbackTime(
-              Duration(
-                milliseconds: math.max(0, value.position.inMilliseconds - 5000),
-              ),
-            ),
-            onIncrease: value.position < value.duration
-                ? () => _seekBy(video, const Duration(seconds: 5))
-                : null,
-            onDecrease: value.position > Duration.zero
-                ? () => _seekBy(video, const Duration(seconds: -5))
-                : null,
-            child: ExcludeSemantics(
-              child: VideoProgressIndicator(
-                video,
-                allowScrubbing: true,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                colors: const VideoProgressColors(
-                  playedColor: Colors.white,
-                  bufferedColor: Colors.white54,
-                  backgroundColor: Colors.white24,
-                ),
-              ),
-            ),
-          ),
-          TextButton.icon(
-            style: TextButton.styleFrom(foregroundColor: Colors.white),
-            onPressed: () async {
-              if (value.isPlaying) {
-                await video.pause();
-              } else {
-                if (value.isCompleted) await video.seekTo(Duration.zero);
-                await video.play();
-              }
-            },
-            icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-            label: Text(value.isPlaying ? '暂停' : '播放'),
           ),
         ],
       );

@@ -1931,6 +1931,8 @@ class ImApi {
         fixtureUuid(),
         (start, end) => _videoBytes(session, item, start, end, client),
         close,
+        frameBytes: (start, end) =>
+            _videoBytes(session, item, start, end, client, frameProbe: true),
       );
     } catch (_) {
       close();
@@ -1943,8 +1945,9 @@ class ImApi {
     FixtureAttachment item,
     int start,
     int end,
-    HttpClient client,
-  ) async* {
+    HttpClient client, {
+    bool frameProbe = false,
+  }) async* {
     var index = start ~/ videoChunkSize;
     final last = end ~/ videoChunkSize;
     const stride = videoChunkSize + attachmentTagSize;
@@ -1987,6 +1990,12 @@ class ImApi {
         response.statusCode == HttpStatus.ok &&
         range == null &&
         response.contentLength == total;
+    if (frameProbe && full && (from != 0 || to + 1 != total)) {
+      // A legacy blob server may ignore Range. Do not scan a full object for
+      // a cover. The ordinary player's existing streaming fallback still works.
+      await response.listen(null).cancel();
+      throw const ImApiError('ATTACHMENT_NOT_READY');
+    }
     if (!full &&
         !(response.statusCode == HttpStatus.partialContent &&
             response.contentLength == to - from + 1 &&

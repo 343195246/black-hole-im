@@ -11,6 +11,8 @@ import 'package:file_picker/file_picker.dart' as fp;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/media_viewer.dart';
+
 class _MemoryAppearancePreferences extends AppearancePreferences {
   ThemeMode mode = ThemeMode.system;
   final initialLoad = Completer<ThemeMode>();
@@ -508,6 +510,19 @@ class _SharePolicyApi extends _CloudGroupCallApi {
 }
 
 class _GalleryHistoryApi extends _CloudGroupCallApi {
+  final previewChecks = <String>[];
+
+  @override
+  Future<void> authorizeAttachmentPreview(
+    Session session,
+    FixtureAttachment item,
+  ) async {
+    previewChecks.add(item.id);
+    if (!['first.jpg', 'last.jpg'].contains(item.id)) {
+      throw const ImApiError('RESOURCE_NOT_FOUND', status: 404);
+    }
+  }
+
   @override
   Future<JsonObject> history(
     Session session,
@@ -1882,7 +1897,8 @@ void main() {
   testWidgets(
     'gallery opens on the tapped cell and swipes across eligible messages with their own permissions',
     (tester) async {
-      await openAuth(tester, source: _GalleryHistoryApi());
+      final api = _GalleryHistoryApi();
+      await openAuth(tester, source: api);
       await tester.enterText(
         find.widgetWithText(TextFormField, '手机号'),
         '12345678901',
@@ -1896,19 +1912,20 @@ void main() {
       await tester.tap(find.text('联调群'));
       await tester.pumpAndSettle();
       await tester.tap(find.bySemanticsLabel('查看图片 1/2，last.jpg'));
-      await tester.pumpAndSettle();
+      await waitForViewerPhoto(tester, 'last.jpg');
       final pages = find.byType(PageView).last;
       expect(find.text('2 / 3'), findsOneWidget);
       expect(find.text('last.jpg'), findsOneWidget);
       expect(find.byTooltip('保存媒体'), findsNothing);
       await tester.drag(pages, const Offset(240, 0));
-      await tester.pumpAndSettle();
+      await waitForViewerPhoto(tester, 'first.jpg');
       expect(find.text('1 / 3'), findsOneWidget);
       expect(find.text('first.jpg'), findsOneWidget);
       expect(find.byTooltip('保存媒体'), findsOneWidget);
       await tester.drag(pages, const Offset(-240, 0));
-      await tester.pumpAndSettle();
+      await waitForViewerPhoto(tester, 'last.jpg');
       expect(find.text('2 / 3'), findsOneWidget);
+      expect(api.previewChecks, contains('last.jpg'));
       await tester.drag(pages, const Offset(-240, 0));
       await tester.pumpAndSettle();
       expect(find.text('3 / 3'), findsOneWidget);

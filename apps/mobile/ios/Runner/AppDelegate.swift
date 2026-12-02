@@ -109,14 +109,18 @@ import UserNotifications
       name: "blackhole/video-poster",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
+    let frameQueue = DispatchQueue(label: "blackhole.gallery-first-frame", qos: .utility)
     channel.setMethodCallHandler { call, result in
-      guard ["firstFrame", "imageThumbnail"].contains(call.method), let path = call.arguments as? String else {
+      guard ["firstFrame", "galleryFirstFrame", "imageThumbnail"].contains(call.method),
+            let path = call.arguments as? String else {
         result(FlutterMethodNotImplemented)
         return
       }
-      let video = call.method == "firstFrame"
-      DispatchQueue.global(qos: .userInitiated).async {
-        let jpeg = video ? Self.firstFrame(path: path) : Self.imageThumbnail(path: path)
+      let gallery = call.method == "galleryFirstFrame"
+      let video = gallery || call.method == "firstFrame"
+      let queue = gallery ? frameQueue : DispatchQueue.global(qos: .userInitiated)
+      queue.async {
+        let jpeg = video ? Self.firstFrame(path: path, gallery: gallery) : Self.imageThumbnail(path: path)
         DispatchQueue.main.async {
           result(jpeg.map { FlutterStandardTypedData(bytes: $0) })
         }
@@ -124,17 +128,33 @@ import UserNotifications
     }
   }
 
-  private static func firstFrame(path: String) -> Data? {
-    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+  private static func firstFrame(path: String, gallery: Bool) -> Data? {
+    let url: URL
+    if gallery {
+      guard let source = URL(string: path), source.query == nil, source.fragment == nil,
+            source.user == nil, source.password == nil,
+            (source.isFileURL && (source.host ?? "").isEmpty) ||
+            (source.scheme == "http" && source.host == "127.0.0.1" &&
+             source.port != nil && source.lastPathComponent == "first-frame") else { return nil }
+      url = source
+    } else {
+      url = URL(fileURLWithPath: path)
+    }
+    let asset = AVURLAsset(url: url)
     let generator = AVAssetImageGenerator(asset: asset)
     generator.appliesPreferredTrackTransform = true
-    generator.maximumSize = CGSize(width: 160, height: 160)
+    let edge: CGFloat = gallery ? 1280 : 160
+    generator.maximumSize = CGSize(width: edge, height: edge)
     generator.requestedTimeToleranceBefore = .zero
-    generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 5)
-    guard let frame = try? generator.copyCGImage(at: .zero, actualTime: nil) else {
-      return nil
+    generator.requestedTimeToleranceAfter = .zero
+    var frame = try? generator.copyCGImage(at: .zero, actualTime: nil)
+    // An edit list can place the first video sample after the asset's zero.
+    if frame == nil, let start = asset.tracks(withMediaType: .video).first?.timeRange.start,
+       CMTimeCompare(start, .zero) > 0 {
+      frame = try? generator.copyCGImage(at: start, actualTime: nil)
     }
-    return jpegThumbnail(frame)
+    guard let frame = frame else { return nil }
+    return jpegThumbnail(frame, gallery: gallery)
   }
 
   private static func imageThumbnail(path: String) -> Data? {
@@ -148,10 +168,12 @@ import UserNotifications
     return jpegThumbnail(image)
   }
 
-  private static func jpegThumbnail(_ frame: CGImage) -> Data? {
+  private static func jpegThumbnail(_ frame: CGImage, gallery: Bool = false) -> Data? {
     let image = UIImage(cgImage: frame)
-    for quality in [CGFloat(0.63), 0.45, 0.25, 0.12] {
-      if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= 1800 {
+    let qualities: [CGFloat] = gallery ? [0.84, 0.7, 0.56] : [0.63, 0.45, 0.25, 0.12]
+    let maxBytes = gallery ? 1024 * 1024 : 1800
+    for quality in qualities {
+      if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= maxBytes {
         return jpeg
       }
     }

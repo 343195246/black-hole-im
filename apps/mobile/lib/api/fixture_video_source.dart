@@ -3,6 +3,11 @@ import 'dart:math';
 
 import 'fixture_attachment.dart';
 
+Uri firstFrameProbeUri(Uri playback) =>
+    playback.replace(pathSegments: [...playback.pathSegments, 'first-frame']);
+
+typedef VideoRangeReader = Stream<List<int>> Function(int start, int end);
+
 /// Adapts authenticated plaintext ranges to the native player's HTTP transport.
 class FixtureVideoSource {
   FixtureVideoSource._(this.url, this._server, this._closeUpstream);
@@ -15,16 +20,23 @@ class FixtureVideoSource {
   static Future<FixtureVideoSource> open(
     FixtureAttachment item,
     String token,
-    Stream<List<int>> Function(int start, int end) bytes,
-    void Function() closeUpstream,
-  ) async {
+    VideoRangeReader bytes,
+    void Function() closeUpstream, {
+    VideoRangeReader? frameBytes,
+  }) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final url = Uri.parse('http://127.0.0.1:${server.port}/$token');
+    final framePath = firstFrameProbeUri(url).path;
+    // Charge encrypted chunk boundaries, even for tiny native metadata reads.
+    // Limit each request to 2 MiB so a decoder can still seek to a trailing
+    // MP4 index within its 8 MiB budget. Playback has its own route.
+    var frameChunksLeft = 16;
     server.listen((request) async {
       final response = request.response;
       try {
+        final frame = frameBytes != null && request.uri.path == framePath;
         if (request.headers.value(HttpHeaders.hostHeader) != url.authority ||
-            request.uri.path != url.path ||
+            (!frame && request.uri.path != url.path) ||
             request.uri.hasQuery ||
             !['GET', 'HEAD'].contains(request.method)) {
           response.statusCode = HttpStatus.notFound;
@@ -42,7 +54,22 @@ class FixtureVideoSource {
           );
           return;
         }
-        final (start, end) = bounds;
+        final start = bounds.$1;
+        var end = bounds.$2;
+        if (frame && request.method == 'GET') {
+          if (range == null || frameChunksLeft <= 0) {
+            response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes */${item.size}',
+            );
+            return;
+          }
+          final firstChunk = start ~/ videoChunkSize;
+          final afterLastChunk = firstChunk + min<int>(4, frameChunksLeft);
+          end = min(end, afterLastChunk * videoChunkSize - 1);
+          frameChunksLeft -= end ~/ videoChunkSize - firstChunk + 1;
+        }
         response.headers.set(HttpHeaders.contentTypeHeader, item.type!);
         response.contentLength = end - start + 1;
         response.bufferOutput = false;
@@ -54,7 +81,7 @@ class FixtureVideoSource {
           );
         }
         if (request.method == 'GET')
-          await response.addStream(bytes(start, end));
+          await response.addStream((frame ? frameBytes : bytes)(start, end));
       } on Exception {
         // A canceled, truncated or unauthenticated range ends the response.
       } finally {

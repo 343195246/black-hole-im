@@ -8,6 +8,7 @@
     <application
         android:label="Black Hole IM"
         android:allowBackup="false"
+        android:networkSecurityConfig="@xml/playback_network_security"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round">

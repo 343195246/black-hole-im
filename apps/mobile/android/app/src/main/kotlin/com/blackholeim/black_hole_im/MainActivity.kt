@@ -16,6 +16,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
 
 class MainActivity : FlutterActivity() {
     private var permissionResult: MethodChannel.Result? = null
@@ -83,23 +84,37 @@ class MainActivity : FlutterActivity() {
             when {
                 path == null -> result.notImplemented()
                 call.method == "firstFrame" -> result.success(runCatching { firstFrame(path) }.getOrNull())
+                call.method == "galleryFirstFrame" -> result.success(runCatching { firstFrame(path, gallery = true) }.getOrNull())
                 call.method == "imageThumbnail" -> result.success(runCatching { imageThumbnail(path) }.getOrNull())
                 else -> result.notImplemented()
             }
         }
     }
 
-    private fun firstFrame(path: String): ByteArray? {
+    private fun firstFrame(path: String, gallery: Boolean = false): ByteArray? {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(path)
-            val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            if (!gallery) {
+                retriever.setDataSource(path)
+            } else {
+                val uri = URI(path)
+                if (uri.rawQuery != null || uri.fragment != null || uri.userInfo != null) return null
+                when {
+                    uri.scheme == "file" && uri.authority == null -> retriever.setDataSource(File(uri).path)
+                    uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port > 0 &&
+                        uri.path.endsWith("/first-frame") ->
+                        retriever.setDataSource(path, mapOf("Range" to "bytes=0-"))
+                    else -> return null
+                }
+            }
+            val edge = if (gallery) 1280 else 160
+            val option = MediaMetadataRetriever.OPTION_CLOSEST
             val frame = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(0, option, 160, 160)
+                retriever.getScaledFrameAtTime(0, option, edge, edge)
             } else {
                 retriever.getFrameAtTime(0, option)
             }) ?: return null
-            return jpegThumbnail(frame)
+            return jpegThumbnail(frame, gallery)
         } finally {
             retriever.release()
         }
@@ -126,12 +141,15 @@ class MainActivity : FlutterActivity() {
         while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 320) {
             options.inSampleSize *= 2
         }
-        return BitmapFactory.decodeFile(path, options)?.let(::jpegThumbnail)
+        return BitmapFactory.decodeFile(path, options)?.let { jpegThumbnail(it) }
     }
 
-    private fun jpegThumbnail(frame: Bitmap): ByteArray? {
+    private fun jpegThumbnail(frame: Bitmap, gallery: Boolean = false): ByteArray? {
+        val sizes = if (gallery) intArrayOf(1280) else intArrayOf(160, 112, 80, 56)
+        val qualities = if (gallery) intArrayOf(84, 70, 56) else intArrayOf(63)
+        val maxBytes = if (gallery) 1024 * 1024 else 1800
         try {
-            for (size in listOf(160, 112, 80, 56)) {
+            for (size in sizes) {
                 val scale = minOf(1f, size.toFloat() / maxOf(frame.width, frame.height))
                 val scaled = Bitmap.createScaledBitmap(
                     frame,
@@ -140,9 +158,11 @@ class MainActivity : FlutterActivity() {
                     true
                 )
                 try {
-                    val jpeg = ByteArrayOutputStream()
-                    if (scaled.compress(Bitmap.CompressFormat.JPEG, 63, jpeg) && jpeg.size() <= 1800) {
-                        return jpeg.toByteArray()
+                    for (quality in qualities) {
+                        val jpeg = ByteArrayOutputStream()
+                        if (scaled.compress(Bitmap.CompressFormat.JPEG, quality, jpeg) && jpeg.size() <= maxBytes) {
+                            return jpeg.toByteArray()
+                        }
                     }
                 } finally {
                     if (scaled !== frame) scaled.recycle()

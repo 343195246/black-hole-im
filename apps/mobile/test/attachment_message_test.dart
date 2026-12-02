@@ -10,6 +10,8 @@ import 'package:black_hole_im/media_album.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/media_viewer.dart';
+
 class _PreviewApi extends ImApi {
   _PreviewApi({this.firstFailure})
     : super(baseUri: Uri.parse('https://fixture.invalid'), allowFixture: false);
@@ -89,7 +91,7 @@ void main() {
       await tester.pump();
       expect(api.downloads, ['id0']);
       api.complete.complete(png);
-      await tester.pumpAndSettle();
+      await waitForViewerPhoto(tester, 'a.png');
       expect(find.byType(InteractiveViewer), findsOneWidget);
       expect(find.byTooltip('保存媒体'), findsNothing);
     },
@@ -127,7 +129,7 @@ void main() {
       await tester.pump();
       expect(find.text('下载图片 25%'), findsOneWidget);
       api.complete.complete(png);
-      await tester.pumpAndSettle();
+      await waitForViewerPhoto(tester, 'image.png');
       expect(find.byType(Image), findsOneWidget);
       final viewer = find.byType(InteractiveViewer);
       expect(viewer, findsOneWidget);
