@@ -120,7 +120,7 @@ class DesktopApi {
     this.#mlsFactory = mlsFactory;
   }
 
-  async #request(path, { method = 'GET', body, auth = false, retry = true, includeKey, pin } = {}) {
+  async #request(path, { method = 'GET', body, auth = false, retry = true, includeKey, pin, withServerTime = false } = {}) {
     if (this.#instanceId && (auth || body !== undefined) && !this.#verified) await this.instance();
     const headers = { Accept: 'application/json', ...this.#instanceHeaders(includeKey, pin) };
     const session = this.#session;
@@ -162,7 +162,7 @@ class DesktopApi {
         if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED', 401);
         if (this.#session === session) await this.#refresh(session);
         if (generation !== this.#sessionGeneration || !this.#session) throw new DesktopError('AUTH_REQUIRED', 401);
-        return this.#request(path, { method, body, auth, retry: false });
+        return this.#request(path, { method, body, auth, retry: false, includeKey, pin, withServerTime });
       }
       const header = response.status === 429 ? response.headers.get('Retry-After') : null;
       const retryAfter = header && /^[0-9]+$/.test(header) ? Number(header) : undefined;
@@ -176,7 +176,7 @@ class DesktopApi {
       throw error;
     }
     if (auth && generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED', 401);
-    return shape.data;
+    return withServerTime ? { ...shape.data, server_time: response.headers.get('date') } : shape.data;
   }
 
   get requiresAccessKey() { return this.#requiresKey; }
@@ -680,7 +680,8 @@ class DesktopApi {
 
   calls({ operation, conversation, call, action, user, request, mode, page } = {}) {
     switch (operation) {
-      case 'active': return this.#request(conversation ? '/v1/conversations/' + id(conversation) + '/calls/active' : '/v1/calls/active', { auth: true });
+      case 'active': return this.#request(conversation ? '/v1/conversations/' + id(conversation) + '/calls/active' : '/v1/calls/active',
+        { auth: true, withServerTime: true });
       case 'history': return this.#request('/v1/calls' + (page ? '?page_token=' + encodeURIComponent(page) : ''), { auth: true });
       case 'view': return this.#request('/v1/calls/' + id(call), { auth: true });
       case 'start': return this.#request('/v1/conversations/' + id(conversation) + '/calls', {

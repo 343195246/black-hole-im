@@ -374,6 +374,7 @@ class ImApi {
     JsonObject? body,
     Session? session,
     bool retry = true,
+    void Function(HttpHeaders)? receivedHeaders,
   }) async {
     try {
       final uri = baseUri.replace(path: path, queryParameters: query);
@@ -428,6 +429,7 @@ class ImApi {
             query: query,
             session: session,
             retry: false,
+            receivedHeaders: receivedHeaders,
           );
         }
         throw ImApiError(
@@ -450,6 +452,7 @@ class ImApi {
       }
       final data = decoded['data'];
       if (data is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
+      receivedHeaders?.call(response.headers);
       return data;
     } on ImApiError catch (error) {
       if (session != null && error.code == 'ACCOUNT_DISABLED') {
@@ -834,16 +837,14 @@ class ImApi {
     session: session,
   );
 
+  Future<JsonObject> conversationSummaries(Session session, {String? page}) =>
+      _request('GET', '/v1/conversations', session: session, query: _page(page));
+
   Future<JsonObject> conversations(Session session, {String? page}) async {
     final epoch = _cacheEpoch;
     final result = await _withUsernames(
       session,
-      await _request(
-        'GET',
-        '/v1/conversations',
-        session: session,
-        query: _page(page),
-      ),
+      await conversationSummaries(session, page: page),
       userKey: 'peer_user_id',
       nameKey: 'peer_username',
     );
@@ -862,6 +863,23 @@ class ImApi {
   Future<JsonObject> contacts(Session session, {String? page}) =>
       _request('GET', '/v1/contacts', session: session, query: _page(page));
 
+  DateTime? _callServerTime;
+  final _callClock = Stopwatch();
+
+  DateTime? get callServerTime => _callServerTime?.add(_callClock.elapsed);
+
+  void _recordCallTime(HttpHeaders headers) {
+    final raw = headers.value(HttpHeaders.dateHeader);
+    try {
+      _callServerTime = raw == null ? null : HttpDate.parse(raw);
+    } on HttpException {
+      _callServerTime = null;
+    }
+    _callClock
+      ..reset()
+      ..start();
+  }
+
   Future<JsonObject> activeCall(
     Session session, {
     String? conversation,
@@ -871,6 +889,7 @@ class ImApi {
         ? '/v1/calls/active'
         : '/v1/conversations/${Uri.encodeComponent(conversation)}/calls/active',
     session: session,
+    receivedHeaders: _recordCallTime,
   );
 
   Future<JsonObject> callHistory(Session session, {String? page}) =>

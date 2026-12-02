@@ -8,12 +8,17 @@ import 'api/realtime.dart';
 /// Local to the selected server. The native owner prevents a late stop from a
 /// previous server from silencing the newly selected one.
 class ChatAlerts {
+  ChatAlerts({this.listRooms});
+  final Future<JsonObject> Function(String? page)? listRooms;
   static const _channel = MethodChannel('blackhole/alerts');
   static int _nextOwner = 0;
   final _owner = ++_nextOwner;
-  final _peers = <String, String>{};
+  final _audibleRooms = <String, bool>{};
+  final _waiting = <String, String>{};
+  bool _lookingUp = false;
   final _messageGap = Stopwatch();
   ({String id, String tone})? _ring;
+  String? _expiredOffer;
   Timer? _repeat;
   Timer? _expiry;
   bool _played = false;
@@ -21,30 +26,59 @@ class ChatAlerts {
   void remember(JsonObject room) {
     final id = room['conversation_id'];
     if (id is! String) return;
-    if (room['type'] == 'DIRECT' &&
-        room['muted'] == false &&
-        room['peer_user_id'] is String) {
-      _peers[id] = room['peer_user_id'] as String;
-    } else {
-      _peers.remove(id);
+    if (room['muted'] is! bool) return;
+    final audible = room['muted'] == false && room['banned'] != true;
+    _audibleRooms[id] = audible;
+    if (_waiting.remove(id) != null && audible) _message();
+  }
+
+  Future<void> _readMissingSettings() async {
+    final list = listRooms;
+    if (_lookingUp || list == null) return;
+    _lookingUp = true;
+    try {
+      String? page;
+      do {
+        final result = await list(page);
+        if (_waiting.isEmpty) break;
+        for (final room in resultItems(result)) {
+          if (!_audibleRooms.containsKey(room['conversation_id']))
+            remember(room);
+        }
+        final next = result['next_page_token'];
+        if (next is! String || next == page) break;
+        page = next;
+      } while (_waiting.isNotEmpty);
+    } on ImApiError {
+      // Wait for the next message if this server is no longer reachable.
+    } finally {
+      _waiting.clear();
+      _lookingUp = false;
     }
   }
 
-  void update(
-    RealtimeUpdate update, {
-    required bool audible,
-    String? openChat,
-  }) {
+  void update(RealtimeUpdate update, {required bool audible}) {
     final data = update.data;
     if (update.event == 'snapshot' && data['conversations'] is List) {
-      _peers.clear();
+      _audibleRooms.clear();
       (data['conversations'] as List).whereType<JsonObject>().forEach(remember);
     }
     if (update.event == 'conversation.updated') {
       if (data['visible'] == false) {
-        _peers.remove(data['conversation_id']);
+        if (data['conversation_id'] case final String id) {
+          _audibleRooms[id] = false;
+          _waiting.remove(id);
+        }
       } else if (data['conversation'] case final JsonObject room) {
         remember(room);
+      } else if (data['visible'] == true) {
+        _audibleRooms.remove(data['conversation_id']);
+      }
+    }
+    if (update.event == 'message.recall' ||
+        update.event == 'message.view_deleted') {
+      if (_waiting[data['conversation_id']] == data['message_id']) {
+        _waiting.remove(data['conversation_id']);
       }
     }
     if (!audible ||
@@ -55,11 +89,18 @@ class ChatAlerts {
         data['content_state'] != 'AVAILABLE')
       return;
     final conversation = data['conversation_id'];
-    final peer = _peers[conversation];
-    if (peer == null ||
-        peer != data['sender_user_id'] ||
-        conversation == openChat)
-      return;
+    if (conversation is! String) return;
+    if (_audibleRooms[conversation] == true) {
+      _message();
+    } else if (!_audibleRooms.containsKey(conversation) &&
+        listRooms != null &&
+        data['message_id'] is String) {
+      _waiting[conversation] = data['message_id'] as String;
+      unawaited(_readMissingSettings());
+    }
+  }
+
+  void _message() {
     if (_messageGap.isRunning && _messageGap.elapsedMilliseconds < 750) return;
     _messageGap
       ..reset()
@@ -85,7 +126,7 @@ class ChatAlerts {
     unawaited(_command('play', tone));
   }
 
-  void ringing(JsonObject? call) {
+  void ringing(JsonObject? call, {DateTime? serverTime}) {
     final id = call?['id'];
     if (id is! String ||
         call?['state'] != 'RINGING' ||
@@ -94,9 +135,11 @@ class ChatAlerts {
       if (_ring != null || call != null) stop();
       return;
     }
+    if (_expiredOffer == id) return;
     final deadline = DateTime.tryParse(call?['deadline_at'] as String? ?? '');
+    const maxDuration = Duration(seconds: 35);
     final remaining =
-        deadline?.difference(DateTime.now()) ?? const Duration(seconds: 35);
+        deadline?.difference(serverTime ?? DateTime.now()) ?? maxDuration;
     if (remaining <= Duration.zero) {
       stop();
       return;
@@ -112,10 +155,14 @@ class ChatAlerts {
       Duration(milliseconds: video ? 3800 : 4000),
       (_) => _play(ring.tone),
     );
-    _expiry = Timer(remaining, stop);
+    _expiry = Timer(remaining < maxDuration ? remaining : maxDuration, () {
+      _expiredOffer = id;
+      stop();
+    });
   }
 
   void stop() {
+    _waiting.clear();
     _ring = null;
     _repeat?.cancel();
     _expiry?.cancel();

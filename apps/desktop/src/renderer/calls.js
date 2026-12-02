@@ -9,6 +9,7 @@ let alertAudio;
 let ringingOffer;
 let ringDeadline;
 let answeringOffer;
+let foreground = !document.hidden && document.hasFocus();
 
 function stopAlertSound() {
   clearTimeout(ringDeadline);
@@ -24,13 +25,30 @@ function playAlertSound(name, offer) {
   ringingOffer = offer;
   audio.loop = Boolean(offer);
   const release = () => { if (alertAudio === audio) stopAlertSound(); };
-  audio.onended = audio.onerror = release;
-  void audio.play().catch(release);
+  const failed = reason => {
+    if (alertAudio !== audio) return;
+    console.warn('[Audio] Could not play ' + name + ': ' + reason);
+    release();
+  };
+  audio.onended = release;
+  audio.onerror = () => failed('media error ' + (audio.error?.code ?? 'unknown'));
+  void audio.play().catch(error => failed(error.name));
+}
+
+function incomingOfferExpiry(offer, serverTime, previous) {
+  const end = Date.parse(offer.deadline_at);
+  const server = Date.parse(serverTime);
+  const start = Date.parse(offer.created_at);
+  // The service enforces a 35s direct-call invitation. An older proxy may omit Date.
+  const duration = end - (Number.isFinite(server) ? server : start);
+  const remaining = Number.isFinite(duration) ? Math.max(0, Math.min(35000, duration)) : 35000;
+  const last = previous?.id === offer.id ? previous.ringUntil : undefined;
+  return Math.min(last ?? Infinity, performance.now() + remaining);
 }
 
 function updateRingSound(offer) {
-  const remaining = Date.parse(offer?.deadline_at) - Date.now();
-  if (!offer || remaining <= 0 || !document.hasFocus() || document.hidden) {
+  const remaining = offer?.ringUntil - performance.now();
+  if (!offer || remaining <= 0 || !foreground) {
     if (ringingOffer) stopAlertSound();
     return;
   }
@@ -117,6 +135,7 @@ async function refreshCalls() {
     if (version !== callRefresh || account !== state.account) return;
     const previous = currentCall;
     currentCall = active.call;
+    if (currentCall?.state === 'RINGING') currentCall.ringUntil = incomingOfferExpiry(currentCall, active.server_time, previous);
     groupCall = group?.call;
     callsEnabled = active.enabled;
     if (previous?.is_this_device || currentCall?.is_this_device) {
@@ -315,16 +334,17 @@ element('call-history-more').onclick = () => void loadCallHistory(false);
 
 window.blackhole?.onCallRefresh?.(refreshCalls);
 window.blackhole?.onRealtime?.(({ events, snapshot, reset, ready, messageAlert }) => {
-  if (messageAlert && state.account?.device_status === 'ACTIVE' && document.hasFocus() &&
-      !document.hidden && !alertAudio && !currentCall?.is_this_device) playAlertSound('message');
+  if (messageAlert && state.account?.device_status === 'ACTIVE' && !alertAudio &&
+      !currentCall?.is_this_device) playAlertSound('message');
   if (snapshot || reset || ready || events?.some(event => ['call.updated', 'group.updated', 'block.updated', 'contact.updated'].includes(event.event))) {
     void refreshCalls();
   }
 });
 window.addEventListener('blackhole:call-context', refreshCalls);
 window.addEventListener('blackhole:call-profile', paintProfileCalls);
-window.addEventListener('focus', paintCallEntry);
-window.addEventListener('blur', stopAlertSound);
-document.addEventListener('visibilitychange', () => { if (document.hidden) stopAlertSound(); else paintCallEntry(); });
+window.blackhole?.onForeground?.(focused => {
+  foreground = focused;
+  if (focused) paintCallEntry(); else stopAlertSound();
+});
 window.addEventListener('pagehide', stopAlertSound);
 setInterval(() => { if (state.account && callsEnabled) void refreshCalls(); }, 2500);

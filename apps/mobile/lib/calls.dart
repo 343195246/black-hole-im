@@ -57,8 +57,10 @@ class _Calls extends ChangeNotifier {
     _poll?.cancel();
     if (value) {
       unawaited(refresh());
-      _poll = Timer.periodic(const Duration(seconds: 3), (_) {
-        if (enabled) unawaited(refresh());
+      _poll = Timer.periodic(const Duration(seconds: 3), (tick) {
+        // A failed initial lookup (or a node enabling calls later) must not
+        // disable the fallback when WebSocket wakeups are unavailable.
+        if (enabled || tick.tick % 4 == 0) unawaited(refresh());
       });
     } else if (_choices.camera) {
       _choices = (camera: false, microphone: _choices.microphone);
@@ -99,7 +101,9 @@ class _Calls extends ChangeNotifier {
             state['participation'] == 'LEFT'
         ? null
         : state;
-    if (_foreground) alerts.ringing(enabled ? active : null);
+    if (_foreground) {
+      alerts.ringing(enabled ? active : null, serverTime: api.callServerTime);
+    }
     if (_foreground &&
         enabled &&
         active?['state'] == 'RINGING' &&

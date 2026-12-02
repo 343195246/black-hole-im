@@ -1097,8 +1097,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _realtimeRefresh;
   _Calls? _calls;
-  final _alerts = ChatAlerts();
-  final _chatRoutes = <Route<void>, String>{};
+  late final _alerts = ChatAlerts(
+    listRooms: (page) => api.conversationSummaries(session, page: page),
+  );
   DevicePush? _push;
   OverlayEntry? _callOverlay;
 
@@ -1157,8 +1158,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   void _onRealtimeUpdate(RealtimeUpdate update) {
     _alerts.update(
       update,
-      audible: _selectedWorkspace && _appResumed && _calls?.active == null,
-      openChat: _chatRoutes.values.lastOrNull,
+      audible: _selectedWorkspace && _appResumed && _calls?.onDevice != true,
     );
     if (update.data['conversation'] case final JsonObject summary
         when update.event == 'conversation.updated') {
@@ -1461,12 +1461,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         calls: _calls,
       ),
     );
-    _chatRoutes[route] = id;
-    try {
-      await Navigator.of(context).push<void>(route);
-    } finally {
-      _chatRoutes.remove(route);
-    }
+    await Navigator.of(context).push<void>(route);
     if (mounted && _tab == 0) await _reload();
   }
 

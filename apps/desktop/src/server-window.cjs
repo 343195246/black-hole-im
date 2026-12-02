@@ -151,6 +151,13 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       },
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const syncForeground = () => {
+      if (window && !window.webContents.isDestroyed()) window.webContents.send('blackhole:foreground', isForeground());
+    };
+    for (const event of ['show', 'hide', 'focus', 'blur', 'minimize', 'restore']) window.on(event, syncForeground);
+    window.webContents.on('devtools-focused', syncForeground);
+    window.webContents.on('devtools-closed', syncForeground);
+    window.webContents.ipc.handle('blackhole:foreground', () => isForeground());
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.on('will-attach-webview', event => event.preventDefault());
     window.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
@@ -219,6 +226,10 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       }
     } });
   const notificationSettings = new Map();
+  function isForeground() {
+    return Boolean(window && !window.isDestroyed() && !window.isMinimized() &&
+      (window.isFocused() || window.webContents.isDevToolsFocused()));
+  }
   let ringNotice;
   let notifiedOffer;
   let ringRevision = 0;
@@ -231,7 +242,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
       ringNotice?.close();
       return;
     }
-    if (notifiedOffer === call.id || window.isFocused()) return;
+    if (notifiedOffer === call.id || isForeground()) return;
     notifiedOffer = call.id;
     ringNotice?.close();
     ringNotice = new Notification({
@@ -284,7 +295,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     }
     if (!window) return;
     const messageAlert = hasLiveMessageAlert(update, notificationSettings);
-    const focused = window.isFocused();
+    const focused = isForeground();
     const contents = window.webContents;
     if (!contents.isDestroyed()) contents.send('blackhole:realtime',
       messageAlert && focused ? { ...update, messageAlert: true } : update);

@@ -22,7 +22,9 @@ function hasLiveMessageAlert({ events, liveEventIds }, conversations) {
     if (event !== 'message.receive' || !live.has(event_id) || data.is_own !== false ||
         data.content_state === 'RECALLED' || removed.has(data.message_id)) return false;
     const conversation = conversations.get(data.conversation_id);
-    return Boolean(conversation?.peer_user_id && conversation.peer_user_id === data.sender_user_id && conversation.muted === false);
+    if (conversation?.muted !== false || conversation.banned || conversation.visible === false) return false;
+    return conversation.type === 'GROUP' || conversation.type === 'CHANNEL' ||
+      Boolean(conversation.peer_user_id && conversation.peer_user_id === data.sender_user_id);
   });
 }
 
@@ -116,7 +118,7 @@ class Realtime {
             this.sendDeliveries(run);
           }
         } else if (frame.syncRequired || frame.eventId) {
-          if (frame.eventId && run.caughtUp) {
+          if (frame.eventId && run.caughtUp && !run.seen.has(frame.eventId)) {
             run.liveHints.add(frame.eventId);
             if (run.liveHints.size > 2048) run.liveHints.delete(run.liveHints.values().next().value);
           }
@@ -237,6 +239,9 @@ class Realtime {
         }
         let more;
         do {
+          // A socket hint and the matching REST page can arrive in either order.
+          // Baseline/reconnect catch-up stays silent; later cursor advances are live.
+          const livePage = run.caughtUp;
           const page = await this.api.syncPage(run.cursor);
           if (this.run !== run) return;
           if (!page.next_cursor || (page.has_more && run.cursor === page.next_cursor)) throw new Error('Invalid sync page');
@@ -273,7 +278,7 @@ class Realtime {
           }
           if (events.length) this.publish({
             events,
-            liveEventIds: events.filter(item => run.liveHints.delete(item.event_id)).map(item => item.event_id),
+            liveEventIds: events.filter(item => run.liveHints.delete(item.event_id) || (livePage && run.caughtUp)).map(item => item.event_id),
           });
           run.cursor = page.next_cursor;
           run.lastEvents = events;

@@ -43,6 +43,7 @@ class RealtimeSession {
   bool _connecting = false;
   bool _authenticated = false;
   bool _caughtUp = false;
+  int _foregroundEpoch = 0;
   bool _draining = false;
   bool _dirty = false;
   int _attempt = 0;
@@ -68,7 +69,9 @@ class RealtimeSession {
   void setForeground(bool value) {
     if (_closed || (value && _invalidSession) || value == _foreground) return;
     _foreground = value;
+    _foregroundEpoch++;
     if (!value) {
+      _caughtUp = false;
       _reconnect?.cancel();
       _syncTimer?.cancel();
       _syncTimer = null;
@@ -189,7 +192,9 @@ class RealtimeSession {
       } else if (_authenticated &&
           event != null &&
           ((event >= 13 && event <= 26) || event == 29)) {
-        if (event == 13 && _caughtUp && eventId != null) {
+        // The gateway starts its stream at the position captured when this
+        // socket authenticated, even if REST is still restoring older pages.
+        if (event == 13 && eventId != null) {
           _liveMessages.add(eventId);
           if (_liveMessages.length > 2048)
             _liveMessages.remove(_liveMessages.first);
@@ -263,7 +268,6 @@ class RealtimeSession {
     final socket = _socket;
     _socket = null;
     _authenticated = false;
-    _caughtUp = false;
     _liveMessages.clear();
     _deliveryRequests.clear();
     _authDeadline?.cancel();
@@ -302,6 +306,7 @@ class RealtimeSession {
   Future<void> _drain() async {
     if (!_foreground || _closed || _draining) return;
     _draining = true;
+    final epoch = _foregroundEpoch;
     var retryDelay = const Duration(seconds: 15);
     try {
       if (!_loadedCheckpoint) {
@@ -389,7 +394,14 @@ class RealtimeSession {
         for (final item in items) {
           if (!_foreground || _closed) return;
           final id = item['event_id'] as String;
-          final live = _liveMessages.remove(id);
+          // Once REST has reached the end of the stream in this foreground
+          // session, the next append is new even when its WS frame arrives
+          // later or the socket is unavailable.
+          final hinted = _liveMessages.remove(id);
+          final live =
+              item['event'] == 'message.receive' &&
+              epoch == _foregroundEpoch &&
+              (hinted || _caughtUp);
           if (!_seen.add(id)) continue;
           if (_seen.length > 2048) _seen.remove(_seen.first);
           final data = item['data'] as JsonObject;
@@ -408,7 +420,7 @@ class RealtimeSession {
         _lastEvents = items;
         _sendDeliveries();
         if (!hasMore) {
-          _caughtUp = _authenticated;
+          if (epoch == _foregroundEpoch) _caughtUp = true;
           break;
         }
       }

@@ -107,6 +107,7 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
     event_id: id, event: 'message.receive', data: { message_id: id, is_own: false, content_state: 'AVAILABLE' },
   });
 
+  nextEvents.push({ ...event('backlog'), data: { ...event('backlog').data, receipt_pending: false } });
   realtime.start();
   assert.equal(sockets[0].url, 'ws://127.0.0.1:8080/v1/ws');
   sockets[0].open();
@@ -117,16 +118,25 @@ test('binary realtime authenticates, resumes through REST, deduplicates and rese
   assert.deepEqual(requests.slice(0, 3), [
     ['snapshot', undefined], ['snapshot', 'next-page'], ['sync', 'baseline-1'],
   ]);
+  assert.deepEqual(updates.find(update => update.events?.some(item => item.event_id === 'backlog')).liveEventIds, []);
 
   nextEvents.push(event('message-one'), event('message-one'));
   sockets[0].emit({ eventId: 'message-one' });
-  await until(() => updates.some(update => update.events?.length));
-  assert.deepEqual(updates.find(update => update.events).liveEventIds, ['message-one']);
-  assert.deepEqual(updates.find(update => update.events).events, [event('message-one')]);
+  const live = () => updates.find(update => update.events?.some(item => item.event_id === 'message-one'));
+  await until(live);
+  assert.deepEqual(live().liveEventIds, ['message-one']);
+  assert.deepEqual(live().events, [event('message-one')]);
   const delivery = sockets[0].commands.find(command => command.messageDelivered);
   assert.equal(delivery.messageDelivered.messageId, 'message-one');
   assert.deepEqual(checkpoint.deliveries, ['message-one']);
   sockets[0].emit({ requestId: delivery.requestId, commandOk: {} });
+  nextEvents.push({ ...event('page-first'), data: { ...event('page-first').data, receipt_pending: false } });
+  sockets[0].emit({ syncRequired: { reason: 'DURABLE_EVENTS_AVAILABLE' } });
+  await until(() => updates.some(update => update.liveEventIds?.includes('page-first')));
+  sockets[0].emit({ eventId: 'page-first' });
+  await until(() => !realtime.run.draining);
+  assert.equal(updates.filter(update => update.liveEventIds?.includes('page-first')).length, 1);
+  assert.equal(realtime.run.liveHints.has('page-first'), false);
   failHistorySave = true;
   const historyRow = { message_id: 'history-one', receipt_pending: true, is_own: false, content_state: 'AVAILABLE' };
   realtime.recordHistory([historyRow, historyRow, { ...historyRow, message_id: 'own', is_own: true }]);

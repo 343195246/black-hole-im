@@ -35,4 +35,14 @@ contextBridge.exposeInMainWorld('blackhole', {
   onCallRefresh: callback => {
     ipcRenderer.on('blackhole:call-refresh', () => callback());
   },
+  onForeground: callback => {
+    let received = false;
+    ipcRenderer.on('blackhole:foreground', (_event, focused) => {
+      received = true;
+      callback(focused);
+    });
+    void ipcRenderer.invoke('blackhole:foreground').then(focused => {
+      if (!received) callback(focused);
+    }).catch(() => {});
+  },
 });

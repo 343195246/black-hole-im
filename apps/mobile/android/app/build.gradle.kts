@@ -117,6 +117,7 @@ gradle.taskGraph.whenReady {
 
 dependencies {
     implementation("com.google.firebase:firebase-messaging:26.0.2")
+    testImplementation("junit:junit:4.13.2")
 }
 
 kotlin {

@@ -11,6 +11,8 @@
 
 推送本身不产生送达回执。消息由客户端实际持久化后才可产生设备送达。免打扰抑制该会话的用户可见提示，消息、同步进度和未读状态照常更新。
 
+前台同步就绪后，其他成员在单聊、群组或频道中发来的新消息可以触发提示音，包括当前打开的会话。同一事件只提醒一次。登录或重连补拉的历史、本人发送的消息和免打扰会话保持安静。Android 前台播放遵循响铃、勿扰和消息渠道静音设置；后台投递需另行取得通知权限。
+
 后台新消息由系统播放应用内置的消息提示音。iOS 使用普通通知的声音权限。Android 8 及以上沿用现有消息通知渠道，首建渠道时使用内置提示音，升级时保留该渠道原有的声音、重要程度和静音设置。语音与视频来电在客户端收到实时来电状态时使用各自的铃声。后台 APNs 和 FCM 任务仅投递新消息。[Apple 通知声音](https://developer.apple.com/documentation/usernotifications/unnotificationsound) · [Android 通知渠道](https://developer.android.com/develop/ui/compose/notifications/channels)
 
 ## 移动设备登记

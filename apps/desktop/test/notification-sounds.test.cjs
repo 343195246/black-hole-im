@@ -5,14 +5,21 @@ const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { hasLiveMessageAlert } = require('../src/realtime.cjs');
 
-test('only a live incoming direct message from an unmuted peer produces a message alert', () => {
-  const conversations = new Map([['dm', { peer_user_id: 'peer', muted: false }]]);
+test('live incoming messages in permitted direct, group and channel chats produce one alert', () => {
+  const conversations = new Map([['dm', { peer_user_id: 'peer', muted: false }],
+    ['group', { type: 'GROUP', muted: false }], ['channel', { type: 'CHANNEL', muted: false }]]);
   const data = { message_id: 'msg', conversation_id: 'dm', sender_user_id: 'peer', is_own: false, content_state: 'AVAILABLE' };
   const receive = { event_id: 'live', event: 'message.receive', data };
   const eligible = (events, liveEventIds = ['live']) => hasLiveMessageAlert({ events, liveEventIds }, conversations);
   assert.equal(eligible([receive]), true);
   assert.equal(eligible([receive], []), false);
-  for (const patch of [{ is_own: true }, { sender_user_id: 'other' }, { conversation_id: 'group' }, { content_state: 'RECALLED' }]) {
+  for (const id of ['group', 'channel']) {
+    const message = { ...receive, data: { ...data, conversation_id: id, sender_user_id: 'member' } };
+    assert.equal(eligible([message]), true);
+    conversations.get(id).banned = true;
+    assert.equal(eligible([message]), false);
+  }
+  for (const patch of [{ is_own: true }, { sender_user_id: 'other' }, { conversation_id: 'unknown' }, { content_state: 'RECALLED' }]) {
     assert.equal(eligible([{ ...receive, data: { ...data, ...patch } }]), false);
   }
   for (const event of ['message.view_deleted', 'message.recall']) {
@@ -25,10 +32,9 @@ test('only a live incoming direct message from an unmuted peer produces a messag
 test('the focused renderer plays a message once and rings once per offer until it loses focus or the call ends', async () => {
   const source = readFileSync(join(__dirname, '../src/renderer/calls.js'), 'utf8');
   const window = new EventTarget();
-  let receive;
-  window.blackhole = { onRealtime: callback => { receive = callback; } };
-  let focused = true;
-  const document = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => focused });
+  let receive, setForeground;
+  window.blackhole = { onRealtime: callback => { receive = callback; }, onForeground: callback => { setForeground = callback; } };
+  const document = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => false });
   const played = [];
   class Audio {
     constructor(path) { this.path = path; }
@@ -40,16 +46,17 @@ test('the focused renderer plays a message once and rings once per offer until i
     if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), { dataset: {} }));
     return elements.get(id);
   };
-  const context = { window, document, Audio, element, state: { account: { device_status: 'ACTIVE' } },
+  const context = { window, document, Audio, element, performance, state: { account: { device_status: 'ACTIVE' } },
     setInterval() {}, setTimeout, clearTimeout, profileView: null, setAvatar() {} };
   const code = body => runInNewContext(body, context);
   code(source);
-  const message = () => receive({ messageAlert: true });
+  setForeground(true);
+  const message = (messageAlert = true) => receive({ messageAlert });
   const offer = media => ({ id: media, direction: 'INCOMING', state: 'RINGING', media_mode: media });
   function update(call, enabled = true) {
     context.offer = call;
     context.enabled = enabled;
-    code('callsEnabled = enabled; currentCall = offer; paintCallEntry();');
+    code('callsEnabled = enabled; if (offer?.deadline_at) offer.ringUntil = incomingOfferExpiry(offer, new Date().toUTCString(), currentCall); currentCall = offer; paintCallEntry();');
   }
   message();
   message();
@@ -74,12 +81,12 @@ test('the focused renderer plays a message once and rings once per offer until i
   update(offer('VIDEO'), false);
   assert.equal(played.length, 3);
   update(offer('VIDEO'));
-  focused = false;
-  window.dispatchEvent(new Event('blur'));
-  message();
+  setForeground(false);
+  message(false);
   assert.equal(played[3].stopped, true);
   assert.equal(played.length, 4);
-  focused = true;
+  update(null);
+  setForeground(true);
   const action = Promise.withResolvers();
   context.crypto = { randomUUID: () => 'request' };
   context.call = (_, args) => args.operation === 'action' ? action.promise : Promise.resolve({ enabled: true, call: null });
@@ -91,4 +98,10 @@ test('the focused renderer plays a message once and rings once per offer until i
   action.resolve({ state: 'ENDED' });
   await declining;
   assert.equal(played.length, 5);
+  // An active offer from a node two minutes behind the client still has 20s left.
+  const remoteTime = Date.now() - 120000;
+  context.serverTime = new Date(remoteTime).toISOString();
+  context.offer = { ...offer('VIDEO'), deadline_at: new Date(remoteTime + 20000).toISOString() };
+  const remaining = code('incomingOfferExpiry(offer, serverTime) - performance.now()');
+  assert.ok(remaining > 19900 && remaining <= 20000);
 });

@@ -161,6 +161,11 @@ void main() {
                     'data': {'message_id': 'live-message'},
                   },
                   {
+                    'event_id': 'rest-first',
+                    'event': 'message.receive',
+                    'data': {'message_id': 'rest-first-message'},
+                  },
+                  {
                     'event_id': 'recall-id',
                     'event': 'message.receive',
                     'data': {'message_id': 'gone'},
@@ -244,8 +249,7 @@ void main() {
       );
       expect(persisted?['deliveries'], ['history-message']);
       callPending = true;
-      // Only this matching WS event and REST record may notify. The initial
-      // duplicate REST messages above are catch-up, not audible deliveries.
+      // One new message already appears in REST before any matching socket hint.
       for (final id in ['live-id', 'recall-id', 'muted-id']) {
         sockets.first.add([8, 1, 26, id.length, ...utf8.encode(id), 106, 0]);
       }
@@ -270,12 +274,13 @@ void main() {
         'message.receive',
         'message.receive',
         'message.receive',
+        'message.receive',
         'message.recall',
         'conversation.updated',
         'snapshot',
         'message.view_deleted',
       ]);
-      expect(liveMessages, ['live-message']);
+      expect(liveMessages, ['live-message', 'rest-first-message']);
       realtime.close();
       cursors.clear();
       final restarted = RealtimeSession(

@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/api/realtime.dart';
 import 'package:black_hole_im/chat_alerts.dart';
 import 'package:flutter/services.dart';
@@ -26,7 +29,7 @@ void main() {
   });
 
   testWidgets(
-    'only a live, unmuted direct message outside the open chat plays',
+    'muted, inactive, own, recalled and history messages stay silent',
     (tester) async {
       const peer = {
         'type': 'DIRECT',
@@ -53,10 +56,8 @@ void main() {
         audible: true,
       );
       sounds.update(incoming, audible: false);
-      sounds.update(incoming, audible: true, openChat: 'c');
       for (final override in [
         {'is_own': true},
-        {'sender_user_id': 'me'},
         {'content_state': 'RECALLED'},
       ]) {
         sounds.update(
@@ -80,6 +81,81 @@ void main() {
       expect(played, ['message']);
     },
   );
+
+  for (final type in ['DIRECT', 'GROUP', 'CHANNEL']) {
+    testWidgets('a live $type message sounds while reading the chat', (
+      tester,
+    ) async {
+      sounds.remember({
+        'type': type,
+        'conversation_id': 'room',
+        'muted': false,
+      });
+      sounds.update(
+        RealtimeUpdate('message.receive', {
+          'message_id': 'msg',
+          'sender_user_id': type == 'CHANNEL' ? 'room' : 'sender',
+          'conversation_id': 'room',
+          'is_own': false,
+          'content_state': 'AVAILABLE',
+        }, live: true),
+        audible: true,
+      );
+      await tester.pump();
+      expect(played, ['message']);
+    });
+  }
+
+  for (final disposition in ['audible', 'muted', 'recalled', 'background']) {
+    testWidgets('first message in a new room checks settings: $disposition', (
+      tester,
+    ) async {
+      final reply = Completer<JsonObject>();
+      final pages = <String?>[];
+      sounds = ChatAlerts(
+        listRooms: (page) async {
+          pages.add(page);
+          return page == null
+              ? {'items': [], 'next_page_token': 'second'}
+              : reply.future;
+        },
+      );
+      const message = {
+        'conversation_id': 'new-room',
+        'message_id': 'msg',
+        'is_own': false,
+        'content_state': 'AVAILABLE',
+      };
+      sounds.update(
+        const RealtimeUpdate('conversation.updated', {
+          'conversation_id': 'new-room',
+          'visible': true,
+          'version': '1',
+        }),
+        audible: true,
+      );
+      sounds.update(
+        const RealtimeUpdate('message.receive', message, live: true),
+        audible: true,
+      );
+      await tester.pump();
+      expect(pages, [null, 'second']);
+      if (disposition == 'recalled') {
+        sounds.update(
+          const RealtimeUpdate('message.recall', message),
+          audible: true,
+        );
+      }
+      if (disposition == 'background') sounds.stop();
+      reply.complete({
+        'items': [
+          {'conversation_id': 'new-room', 'muted': disposition == 'muted'},
+        ],
+      });
+      await tester.pump();
+      expect(played, disposition == 'audible' ? ['message'] : isEmpty);
+    });
+  }
 
   testWidgets(
     'polling keeps one ring and accepting or leaving the foreground stops repeats',
@@ -112,18 +188,24 @@ void main() {
   testWidgets('an unanswered call falls silent at its deadline while offline', (
     tester,
   ) async {
+    final nodeTime = DateTime.utc(2000);
     final call = {
       'id': 'offer',
       'direction': 'INCOMING',
       'state': 'RINGING',
-      'deadline_at': DateTime.now()
-          .add(const Duration(seconds: 2))
-          .toIso8601String(),
+      'deadline_at': nodeTime.add(const Duration(seconds: 2)).toIso8601String(),
     };
-    sounds.ringing(call);
-    await tester.pump(const Duration(seconds: 5));
+    sounds.ringing(call, serverTime: nodeTime);
+    await tester.pump(const Duration(seconds: 1));
+    sounds.ringing(call, serverTime: nodeTime);
+    await tester.pump(const Duration(seconds: 1));
     expect(played, ['voice-call', 'stop']);
-    sounds.ringing({...call, 'deadline_at': '2000-01-01T00:00:00Z'});
+    sounds.ringing(call, serverTime: nodeTime);
+    sounds.ringing({
+      ...call,
+      'id': 'another',
+      'deadline_at': '2000-01-01T00:00:00Z',
+    }, serverTime: nodeTime);
     await tester.pump();
     expect(played, hasLength(2));
   });
