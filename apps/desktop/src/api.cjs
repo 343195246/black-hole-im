@@ -8,11 +8,14 @@ const ids = /^[A-Za-z0-9_-]{1,128}$/;
 const sequence = /^\d{1,19}$/;
 const phoneNumber = /^\+[1-9][0-9]{1,14}$/;
 
+const keyPattern = /^[A-Za-z0-9_-]{43}$/;
+const uuidPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
 function traceRoute(path) {
   return path.split('?', 1)[0]
     .replace(/^(\/v1\/groups\/[^/]+\/members\/)[^/]+/, '$1:id')
     .replace(
-      /^(\/v1\/(?:calls|devices|conversations|contacts|blocks|messages|friend-requests|groups|group-invites|reports|media\/uploads|media\/attachments)\/)[^/]+/,
+      /^(\/v1\/(?:calls|devices|conversations|contacts|blocks|messages|friend-requests|groups|group-invites|room-links|reports|media\/uploads|media\/attachments)\/)[^/]+/,
       '$1:id',
     );
 }
@@ -76,6 +79,8 @@ async function* uploadChunks(bytes, progress) {
 class DesktopApi {
   #origin;
   #instanceId;
+  #accessKey;
+  #requiresKey = false;
   #verified = false;
   #storageScope;
   #mlsFactory;
@@ -100,9 +105,10 @@ class DesktopApi {
   #attachments = new Map();
   #videoChunks = new Map();
 
-  constructor({ url, fixtures, instanceId, legacyStorage = false, deviceStore, localState, cache, trace, mlsFactory }) {
+  constructor({ url, fixtures, instanceId, accessKey, legacyStorage = false, deviceStore, localState, cache, trace, mlsFactory }) {
     this.#origin = endpoint(url, fixtures);
     this.#instanceId = instanceId;
+    this.#accessKey = accessKey;
     this.#storageScope = instanceId && !legacyStorage ? this.#origin + '|' + instanceId : this.#origin;
     this.#fixtures = fixtures;
     this.#deviceStore = deviceStore;
@@ -112,9 +118,9 @@ class DesktopApi {
     this.#mlsFactory = mlsFactory;
   }
 
-  async #request(path, { method = 'GET', body, auth = false, retry = true } = {}) {
+  async #request(path, { method = 'GET', body, auth = false, retry = true, includeKey, pin } = {}) {
     if (this.#instanceId && (auth || body !== undefined) && !this.#verified) await this.instance();
-    const headers = { Accept: 'application/json', ...this.#instanceHeaders() };
+    const headers = { Accept: 'application/json', ...this.#instanceHeaders(includeKey, pin) };
     const session = this.#session;
     if (auth) {
       if (!session) throw new DesktopError('AUTH_REQUIRED', 401);
@@ -152,14 +158,28 @@ class DesktopApi {
       }
       const header = response.status === 429 ? response.headers.get('Retry-After') : null;
       const retryAfter = header && /^[0-9]+$/.test(header) ? Number(header) : undefined;
-      throw new DesktopError(typeof code === 'string' && /^[A-Z_]+$/.test(code) ? code : 'REQUEST_FAILED',
+      const error = new DesktopError(typeof code === 'string' && /^[A-Z_]+$/.test(code) ? code : 'REQUEST_FAILED',
         response.status, Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined);
+      if (code === 'INSTANCE_KEY_REQUIRED') {
+        if (includeKey !== false) this.#verified = false;
+        const advertised = response.headers.get('X-IM-Instance');
+        if (uuidPattern.test(advertised)) error.instanceId = advertised;
+      }
+      throw error;
     }
     return shape.data;
   }
 
-  #instanceHeaders() {
-    return this.#instanceId ? { 'X-IM-Instance': this.#instanceId } : {};
+  get requiresAccessKey() { return this.#requiresKey; }
+
+  #instanceHeaders(includeKey = this.#requiresKey && this.#verified, pin = this.#instanceId) {
+    const headers = pin ? { 'X-IM-Instance': pin } : {};
+    if (includeKey) {
+      const key = this.#accessKey?.();
+      if (!this.#origin.startsWith('https://') || !keyPattern.test(key ?? '')) throw new DesktopError('INSTANCE_KEY_REQUIRED');
+      headers['X-IM-Access-Key'] = key;
+    }
+    return headers;
   }
 
   async #deviceEndpoint() {
@@ -222,17 +242,31 @@ class DesktopApi {
 
   async mode() {
     try {
+      const signedDevices = !this.#fixtures && (await this.#deviceEndpoint()).device_proof === 'ED25519_V1';
       const health = await this.#request('/healthz');
       const fixtures = this.#fixtures && health?.fixture_mode === true;
-      const signedDevices = !this.#fixtures && (await this.#deviceEndpoint()).device_proof === 'ED25519_V1';
       return { fixtures, signedDevices, mls: this.#serverMls, connected: true };
-    } catch {
-      return { fixtures: false, connected: false };
+    } catch (error) {
+      return { fixtures: false, connected: false, accessKeyRequired: error.code === 'INSTANCE_KEY_REQUIRED' };
     }
   }
 
   async instance() {
-    const instance = await this.#request('/v1/instance');
+    let instance;
+    try {
+      instance = await this.#request('/v1/instance', { includeKey: false });
+      this.#requiresKey = false;
+    } catch (error) {
+      if (error.code !== 'INSTANCE_KEY_REQUIRED') throw error;
+      if (this.#instanceId && this.#instanceId !== error.instanceId) {
+        this.#verified = false;
+        throw new DesktopError('INSTANCE_CHANGED');
+      }
+      if (!uuidPattern.test(error.instanceId ?? '') || !this.#accessKey?.()) throw error;
+      instance = await this.#request('/v1/instance', { includeKey: true, pin: error.instanceId });
+      if (instance?.instance_id !== error.instanceId) throw new DesktopError('INSTANCE_CHANGED');
+      this.#requiresKey = true;
+    }
     if (this.#instanceId && instance?.instance_id !== this.#instanceId) {
       this.#verified = false;
       throw new DesktopError('INSTANCE_CHANGED');
@@ -530,6 +564,16 @@ class DesktopApi {
     }) };
   }
 
+  #forgetMedia(conversation, message) {
+    const prefix = conversation + '|' + (message ? message + '|' : '');
+    for (const [id, entry] of this.#attachments) {
+      if (entry.cacheKey?.startsWith(prefix)) {
+        this.#attachments.delete(id);
+        for (const key of this.#videoChunks.keys()) if (key.startsWith(id + ':')) this.#videoChunks.delete(key);
+      }
+    }
+  }
+
   #cacheMessage(row) {
     const attachment = row.fixture_attachment && this.#attachments.get(row.fixture_attachment.id);
     return { ...row, ...(attachment && { cached_attachment: attachment }) };
@@ -649,6 +693,7 @@ class DesktopApi {
       { method: recall ? 'POST' : 'DELETE', auth: true });
     if (conversation && generation === this.#sessionGeneration) {
       this.#cacheEpoch++;
+      this.#forgetMedia(conversation, messageId);
       this.#cacheForSession((cache, owner) => cache.removeMessage(owner, conversation, messageId, recall));
     }
     return result;
@@ -726,8 +771,16 @@ class DesktopApi {
     });
   }
 
-  removeGroupMember({ groupId, userId }) {
-    return this.#request('/v1/groups/' + id(groupId) + '/members/' + id(userId), { method: 'DELETE', auth: true });
+  async removeGroupMember({ groupId, userId, leavingConversation }) {
+    const generation = this.#sessionGeneration;
+    const result = await this.#request('/v1/groups/' + id(groupId) + '/members/' + id(userId), { method: 'DELETE', auth: true });
+    if (leavingConversation && generation === this.#sessionGeneration) {
+      const room = id(leavingConversation);
+      this.#cacheEpoch++;
+      this.#forgetMedia(room);
+      this.#cacheForSession((cache, owner) => cache.invalidate(owner, room));
+    }
+    return result;
   }
 
   setGroupRole({ groupId, userId, role }) {
@@ -792,6 +845,7 @@ class DesktopApi {
     const page = await this.#request(path, { auth: true }).catch(error => {
       if (generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
         this.#cacheEpoch++;
+        this.#forgetMedia(conversation);
         this.#cacheForSession((cache, owner) => cache.invalidate(owner, conversation));
       }
       throw error;
@@ -800,7 +854,7 @@ class DesktopApi {
     const items = await Promise.all(page.items.map(row => this.#projectMessage(row, conversation)));
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
     if (epoch === this.#cacheEpoch && !before && !topicId && !replyTo &&
-        (items.length ? items.every(row => row.encryption_mode === 'CLOUD') :
+        (items.length ? items.every(row => row.encryption_mode === 'CLOUD' || row.encryption_mode === 'E2EE' && row.protocol_version === 2) :
           this.#cacheForSession((cache, owner) => cache.history(owner, conversation)))) {
       this.#cacheForSession((cache, owner) => cache.saveHistory(owner, conversation, { items: items.map(row => this.#cacheMessage(row)) }));
     }
@@ -828,6 +882,14 @@ class DesktopApi {
   }
 
   saveSyncCheckpoint(state, reset = false) {
+    if (reset) {
+      this.#attachments.clear();
+      this.#videoChunks.clear();
+    }
+    for (const { event, data } of state.events) {
+      if (event === 'conversation.updated' && data.visible === false) this.#forgetMedia(data.conversation_id);
+      else if (event === 'message.recall' || event === 'message.view_deleted') this.#forgetMedia(data.conversation_id, data.message_id);
+    }
     if (this.#cache) {
       if (reset || state.events.length) this.#cacheEpoch++;
       return this.#cacheForSession((cache, owner) => cache.sync(owner, {
@@ -844,7 +906,7 @@ class DesktopApi {
     const url = new URL('/v1/ws', this.#origin);
     if (this.#instanceId) url.searchParams.set('instance_id', this.#instanceId);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return { url: url.href, token: this.#session.access_token, device: this.#session.device_id };
+    return { url: url.href, headers: this.#instanceHeaders(), token: this.#session.access_token, device: this.#session.device_id };
   }
 
   async #projectMessage({ envelope, cloud_content, fixture_text: _remoteText, fixture_attachment: _remoteAttachment, ...row },
@@ -876,7 +938,7 @@ class DesktopApi {
     }
     const attachment = parseAttachment(fixture_text, row.attachment_ids);
     if (attachment) {
-      if (row.encryption_mode === 'CLOUD') attachment.cacheKey = [conversation, row.message_id, attachment.id].join('|');
+      if (row.encryption_mode === 'CLOUD' || row.protocol_version === 2) attachment.cacheKey = [conversation, row.message_id, attachment.id].join('|');
       this.#attachments.set(attachment.id, attachment);
       return { ...row, fixture_attachment: {
         id: attachment.id, name: attachment.name, size: attachment.size,

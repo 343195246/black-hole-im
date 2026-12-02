@@ -4,6 +4,10 @@ const mediaBudget = 128 * 1024 * 1024;
 const mediaLifetime = 7 * 86400000;
 const mediaEntryLimit = 4 * 1024 * 1024 + 16;
 
+const cachedConversation = row => row.encryption_mode === 'CLOUD' || row.crypto_protocol === 'MLS_1';
+const cachedMessage = row => row.encryption_mode === 'CLOUD' ||
+  row.encryption_mode === 'E2EE' && row.protocol_version === 2;
+
 function chatCache(filename, storage) {
   const db = new DatabaseSync(filename);
   db.exec(`
@@ -92,7 +96,7 @@ function chatCache(filename, storage) {
       put(owner, 'contacts', '', rows.map(row => ({ user_id: row.user_id, name: row.display_name || row.username })));
     },
     saveConversations(owner, page) {
-      put(owner, 'list', '', { items: page.items.filter(row => row.encryption_mode === 'CLOUD'), next_page_token: null });
+      put(owner, 'list', '', { items: page.items.filter(cachedConversation), next_page_token: null });
     },
     history: (owner, conversationId) => get(owner, 'history', conversationId),
     saveHistory(owner, conversationId, page) {
@@ -125,9 +129,9 @@ function chatCache(filename, storage) {
         }
         const list = get(owner, 'list', '')?.items ?? [];
         const labels = new Map(list.map(row => [row.conversation_id, row.peer_username]));
-        const cloud = state.conversations.filter(row => row.encryption_mode === 'CLOUD').slice(0, 500);
+        const retained = state.conversations.filter(cachedConversation).slice(0, 500);
         if (reset || state.events.some(item => item.event === 'conversation.updated')) {
-          put(owner, 'list', '', { items: cloud.map(row => ({
+          put(owner, 'list', '', { items: retained.map(row => ({
             ...row, peer_username: row.peer_username ?? labels.get(row.conversation_id),
           })), next_page_token: null });
         }
@@ -144,14 +148,14 @@ function chatCache(filename, storage) {
             const page = get(owner, 'history', conversation);
             if (!page) continue;
             const rows = page.items.filter(row => row.message_id !== data.message_id);
-            if (data.encryption_mode === 'CLOUD' && ['message.receive', 'message.edited'].includes(event)) rows.push(data);
+            if (cachedMessage(data)) rows.push(data);
             // Keep the newest bounded history window even when pages replay.
             rows.sort((a, b) => BigInt(a.seq) < BigInt(b.seq) ? 1 : -1);
             storeHistory(owner, conversation, rows);
           }
         }
-        // The cloud rows already contain the applied changes.
-        put(owner, 'sync', '', { ...state, conversations: cloud, events: [] });
+        // The encrypted history pages already contain the applied changes.
+        put(owner, 'sync', '', { ...state, conversations: retained, events: [] });
       });
     },
     media(owner, key) {

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import Ajv2020 from 'ajv/dist/2020.js';
+import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
@@ -9,8 +11,13 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import worker from '../../apps/desktop/src/mls-worker.cjs';
+import { addOfflineDevices } from './mls-roster-fixture.mjs';
 
-test('native MLS clients exchange messages through the HTTP relay', { timeout: 180000 }, async (t) => {
+const { components } = JSON.parse(readFileSync(new URL('../../contracts/openapi/v1.json', import.meta.url), 'utf8'));
+const validConversation = new Ajv2020({ strict: false, validateFormats: false })
+  .compile({ components, $ref: '#/components/schemas/Conversation' });
+
+test('native MLS clients exchange messages through the HTTP relay', { timeout: 360000 }, async (t) => {
   assert.ok(
     process.env.IM_DATABASE_URL &&
       ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.IM_DATABASE_URL).hostname)
@@ -56,7 +63,7 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 1
   const { instance_id: instanceId } = await api('GET', '/v1/instance');
   const temp = await mkdtemp(join(tmpdir(), 'bh-mls-test-'));
   const clients = [];
-  let lostAck, invalidateEpoch;
+  let lostAck, invalidateEpoch, receiveBob, observeClaim;
   t.after(async () => {
     for (const c of clients) {
       try {
@@ -125,7 +132,11 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 1
         await invalidate();
       }
       const value = await api(method, path, body, token);
-      if (path === '/v1/keys/bundles/claim') assert.deepEqual(await api(method, path, body, token), value);
+      if (path === '/v1/keys/bundles/claim') {
+        assert.deepEqual(await api(method, path, body, token), value);
+        observeClaim?.(body);
+      }
+      if (username === 'Bob' && receiveBob && path.includes('/mls/updates?')) receiveBob(value);
       if (lostAck && body?.request_id === lostAck && path.endsWith('/mls/messages')) {
         lostAck = null;
         throw Object.assign(new Error('Synthetic lost ACK'), { code: 'NETWORK' });
@@ -173,6 +184,13 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 1
       type === 'DIRECT' ? { ...mode, peer_user_id: bob.userId } : { ...mode, name: 'Test ' + type }
     );
     const id = room.conversation_id;
+    const page = await alice.request('GET', '/v1/conversations');
+    const summary = page.items.find(item => item.conversation_id === id);
+    assert.ok(validConversation(summary), JSON.stringify(validConversation.errors));
+    if (type === 'CHANNEL') {
+      assert.ok(validConversation({ ...summary, encryption_mode: 'CLOUD', crypto_protocol: null }));
+      assert.equal(validConversation({ ...summary, crypto_protocol: null }), false);
+    }
     if (type !== 'DIRECT') {
       const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', {
         user_id: bob.userId,
@@ -206,14 +224,66 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 1
     const message = feed.items.find((e) => e.request_id === clientId);
     assert.ok(message);
     assert.equal(Buffer.from(message.ciphertext, 'base64').includes(Buffer.from(msg)), false);
+    if (type === 'GROUP') {
+      // A rejected membership transition must be rechecked before any later application message.
+      receiveBob = (value) => {
+        value.items.find((row) => row.kind === 'COMMIT').signature = Buffer.alloc(64).toString('base64');
+      };
+      await assert.rejects(bob.run('readText', { conversationId: id, message }), { code: 'MLS_INVALID' });
+      receiveBob = null;
+    }
     assert.equal(await bob.run('readText', { conversationId: id, message }), msg);
     const history = '/v1/conversations/' + id + '/messages';
-    const received = (await bob.request('GET', history)).items.find(row => row.message_id === ack.message_id);
+    const received = (await bob.request('GET', history)).items.find(
+      (row) => row.message_id === ack.message_id
+    );
     assert.equal(received.receipt_pending, type !== 'CHANNEL');
     if (type === 'DIRECT') {
       await bob.request('PUT', '/v1/conversations/' + id + '/read-cursor', { read_through_seq: ack.seq });
-      const sent = (await alice.request('GET', history)).items.find(row => row.message_id === ack.message_id);
+      const sent = (await alice.request('GET', history)).items.find(
+        (row) => row.message_id === ack.message_id
+      );
       assert.equal(sent.read_by_peer, true);
+      const ids = [];
+      for (const text of ['damaged', 'wrong sender', 'valid successor']) {
+        const request = randomUUID();
+        await alice.run('sendText', { conversationId: id, message: text, clientId: request });
+        ids.push(request);
+      }
+      const after = await bob.request(
+        'GET',
+        '/v1/conversations/' + id + '/mls/updates?after=' + ack.position
+      );
+      const [damaged, wrong, valid] = ids.map((request) =>
+        after.items.find((row) => row.request_id === request)
+      );
+      receiveBob = () => {
+        throw Object.assign(new Error('Synthetic interrupted read'), { code: 'NETWORK' });
+      };
+      await assert.rejects(bob.run('prepare', { conversationId: id }), { code: 'NETWORK' });
+      receiveBob = (value) => {
+        // Only the local test's copy of these downloads is damaged.
+        for (const row of value.items) {
+          if (row.request_id === damaged.request_id) {
+            const bytes = Buffer.from(row.ciphertext, 'base64');
+            bytes[bytes.length - 1] ^= 1;
+            row.ciphertext = bytes.toString('base64');
+          }
+          if (row.request_id === wrong.request_id) row.sender_device_id = 'unknown-test-device';
+        }
+      };
+      assert.equal(await bob.run('readText', { conversationId: id, message: valid }), 'valid successor');
+      receiveBob = null;
+      await bob.reopen();
+      for (const rejected of [damaged, wrong]) {
+        await assert.rejects(bob.run('readText', { conversationId: id, message: rejected }), {
+          code: 'MLS_INVALID',
+        });
+      }
+      assert.equal(await bob.run('readText', { conversationId: id, message: valid }), 'valid successor');
+      assert.ok(
+        await bob.run('sendText', { conversationId: id, message: 'acknowledged', clientId: randomUUID() })
+      );
     }
     await assert.rejects(
       bob.run('readText', { conversationId: id, message: { ...message, sender_user_id: 'wrong' } }),
@@ -275,4 +345,54 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 1
       );
     }
   }
+  await t.test('201 offline additions use two durable claims and one MLS transition', async () => {
+    const { conversation_id: id, group_id: groupId } = await alice.request('POST', '/v1/groups', {
+      type: 'GROUP',
+      name: 'Large roster',
+      encryption_mode: 'E2EE',
+      crypto_protocol: 'MLS_1',
+    });
+    await alice.run('prepare', { conversationId: id });
+    const invite = await alice.request('POST', '/v1/groups/' + groupId + '/members', { user_id: bob.userId });
+    await bob.request('POST', '/v1/group-invites/' + invite.invite_id + '/decision', { decision: 'ACCEPT' });
+    const devices = await addOfflineDevices({
+      app,
+      groupId,
+      instanceId,
+      libraryPath: process.env.IM_TEST_MLS_LIBRARY || join(bundle, 'lib', 'openmls_frb.dll'),
+    });
+    function peer({ userId, deviceId, fingerprint }) {
+      return { userId, deviceId, fingerprint };
+    }
+    await alice.run('trust', { conversationId: id, reviewed: [peer(bob), ...devices] });
+    await bob.run('trust', { conversationId: id, reviewed: [peer(alice), ...devices] });
+    const claims = [];
+    observeClaim = (body) => {
+      claims.push({ count: body.target_device_ids.length, id: body.claim_id });
+      if (claims.length === 2)
+        throw Object.assign(new Error('Synthetic lost batch ACK'), { code: 'NETWORK' });
+    };
+    await assert.rejects(alice.run('prepare', { conversationId: id }), { code: 'NETWORK' });
+    const base = '/v1/conversations/' + id + '/mls/';
+    assert.equal((await alice.request('GET', base + 'state')).epoch, 0);
+    await alice.reopen();
+    const request = randomUUID();
+    const ack = await alice.run('sendText', {
+      conversationId: id,
+      message: 'full roster',
+      clientId: request,
+    });
+    observeClaim = null;
+    assert.equal(ack.epoch, 1);
+    assert.deepEqual(
+      claims.map((v) => v.count),
+      [200, 1, 1]
+    );
+    assert.equal(claims[1].id, claims[2].id);
+    const state = await alice.request('GET', base + 'state');
+    assert.equal(state.committed_devices.length, 202);
+    const events = await bob.request('GET', base + 'updates?after=0');
+    const message = events.items.find((m) => m.request_id === request);
+    assert.equal(await bob.run('readText', { conversationId: id, message }), 'full roster');
+  });
 });

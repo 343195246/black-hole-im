@@ -1,5 +1,27 @@
 part of '../black_hole_mls.dart';
 
+// openmls 4.0.0 exposes native validation failures as strings. Unknown
+// failures (including DB, session and engine failures) must remain retryable.
+const _consumedGeneration =
+    'Failed to process message: The requested secret was deleted to preserve forward secrecy.';
+const _invalidWireErrors = {
+  'Failed to process message: An error occurred during AEAD decryption.',
+  'Failed to process message: The content is malformed.',
+  'Failed to process message: Verifying the signature failed.',
+  'Failed to process message: Membership tag is invalid.',
+  "Failed to process message: Message group ID differs from the group's group ID.",
+  "Failed to process message: Message epoch differs from the group's epoch.",
+  'Failed to process message: Wrong wire format.',
+  'Failed to process message: The PublicMessage contains an application message but was not encrypted.',
+  'Failed to process message: Sender is not part of the group.',
+  'Failed to process message: An application message was sent from an external sender.',
+  _consumedGeneration,
+};
+
+class _RejectedApplicationMessage implements Exception {
+  const _RejectedApplicationMessage();
+}
+
 extension _Groups on MlsClient {
   Uint8List _gid(String room) => utf8.encode('$instanceId/$room');
   MlsGroupConfig get _cfg => MlsGroupConfig.defaultConfig(ciphersuite: _suite);
@@ -104,7 +126,25 @@ extension _Groups on MlsClient {
           if (event['kind'] == 'COMMIT') {
             snapshot = await _applyCommit(room, state['kind'], event, snapshot);
           } else if (event['kind'] == 'MESSAGE' && snapshot != null) {
-            await _applyMessage(room, state['kind'], snapshot, event);
+            if (event['epoch'] != snapshot['epoch']) {
+              throw const MlsException('MLS_PENDING');
+            }
+            final key = 'rejected:$room:${event['position']}';
+            final rejected = await _store.read(key);
+            // A crash may have saved the rejection but not the cursor.
+            if (rejected != null) {
+              if (rejected != _rejectionDigest(event))
+                throw const MlsException('MLS_INVALID');
+            } else {
+              try {
+                await _applyMessage(room, state['kind'], snapshot, event);
+              } on _RejectedApplicationMessage {
+                final epoch = await _db.groupEpoch(groupIdBytes: _gid(room));
+                if (epoch.toInt() != snapshot['epoch'])
+                  throw const MlsException('MLS_PENDING');
+                await _store.write(key, _rejectionDigest(event));
+              }
+            }
           } else {
             throw const MlsException('MLS_INVALID');
           }
@@ -154,9 +194,116 @@ extension _Groups on MlsClient {
       }
       submit ??= await _makeCommit(room, state, target, haveIds);
       await _store.write('commit:$room', submit);
+      await _store.remove('claims:$room');
       await _request('POST', '${_base(room)}/commits', submit);
     }
     throw const MlsException('MLS_PENDING');
+  }
+
+  String _rejectionDigest(Json event) => _hash(
+    _bytes([
+      event['epoch'],
+      event['request_id'],
+      event['sender_user_id'],
+      event['sender_device_id'],
+      event['attachment_ids'],
+      event['ciphertext'],
+    ]),
+  );
+
+  Future<List<Uint8List>> _claimAdditions(
+    String room,
+    Json state,
+    List<Json> target,
+    List<String> add,
+  ) async {
+    if (add.isEmpty) return [];
+    const batchSize = 200;
+    final name = 'claims:$room';
+    final peers = {
+      for (final peer in target) peer['device_id'] as String: peer,
+    };
+    final scope = _hash(_bytes([state['epoch'], state['roster_version'], add]));
+    var journal = await _store.read(name) as Json?;
+    if (journal == null || journal['scope'] != scope) {
+      journal = {'scope': scope, 'batches': <dynamic>[]};
+    }
+    final batches = journal['batches'] as List;
+    final result = <Uint8List>[];
+    for (var start = 0; start < add.length; start += batchSize) {
+      final ids = add.sublist(start, min(start + batchSize, add.length));
+      final index = start ~/ batchSize;
+      if (index == batches.length) batches.add(<String, dynamic>{});
+      final batch = batches[index] as Json;
+      if (batch['expires'] != null &&
+          !DateTime.parse(batch['expires']).isAfter(DateTime.now())) {
+        batch.clear();
+      }
+      if (batch['packages'] == null) {
+        batch['id'] ??= _uuid();
+        // A lost response is retried with the same ID, even after reopening the client.
+        await _store.write(name, journal);
+        Json claimed;
+        try {
+          claimed = await _request('POST', '/v1/keys/bundles/claim', {
+            'package_kind': 'MLS_KEY_PACKAGE',
+            'conversation_id': room,
+            'claim_id': batch['id'],
+            'target_device_ids': ids,
+          });
+        } on MlsException catch (e) {
+          if (e.code == 'DEVICE_SET_STALE') {
+            batch.clear();
+            await _store.write(name, journal);
+          }
+          rethrow;
+        }
+        final remaining = ids.toSet();
+        final packages = <String>[];
+        DateTime? earliest;
+        for (final b in _rows(claimed, 'bundles')) {
+          final id = b['device_id'];
+          final peer = peers[id];
+          if (!remaining.remove(id) ||
+              peer == null ||
+              b['public_identity'] != peer['public_identity'] ||
+              b['user_id'] != peer['user_id']) {
+            throw const MlsException('MLS_INVALID');
+          }
+          final pkg = _rows(b, 'packages').single;
+          final expires = DateTime.parse(pkg['expires_at']);
+          if (pkg['kind'] != 'MLS_KEY_PACKAGE' ||
+              pkg['package_id'] != _hash(base64Decode(pkg['public_payload'])) ||
+              !expires.isAfter(DateTime.now()))
+            throw const MlsException('MLS_INVALID');
+          await _verifySig(
+            _bytes([
+              'blackhole-key-package-v1',
+              instanceId,
+              b['user_id'],
+              id,
+              1,
+              pkg['kind'],
+              pkg['package_id'],
+              pkg['expires_at'],
+            ]),
+            pkg['device_signature'],
+            peer['public_identity'],
+          );
+          packages.add(pkg['public_payload']);
+          if (earliest == null || expires.isBefore(earliest))
+            earliest = expires;
+        }
+        if (remaining.isNotEmpty) throw const MlsException('MLS_INVALID');
+        batch['packages'] = packages;
+        batch['expires'] = earliest!.toIso8601String();
+        await _store.write(name, journal);
+      }
+      result.addAll(
+        (batch['packages'] as List).cast<String>().map(base64Decode),
+      );
+    }
+    return result;
   }
 
   Future<Json> _makeCommit(
@@ -192,48 +339,7 @@ extension _Groups on MlsClient {
       }
       await _exactTree(room, next);
     } else {
-      final packages = <Uint8List>[];
-      if (add.isNotEmpty) {
-        final claimed = await _request('POST', '/v1/keys/bundles/claim', {
-          'package_kind': 'MLS_KEY_PACKAGE',
-          'conversation_id': room,
-          'claim_id': _uuid(),
-          'target_device_ids': add,
-        });
-        final seen = <String>{};
-        for (final b in _rows(claimed, 'bundles')) {
-          final peer = target.singleWhere(
-            (r) => r['device_id'] == b['device_id'],
-          );
-          if (!add.contains(b['device_id']) ||
-              !seen.add(b['device_id']) ||
-              b['public_identity'] != peer['public_identity'] ||
-              b['user_id'] != peer['user_id'])
-            throw const MlsException('MLS_INVALID');
-          final pkg = _rows(b, 'packages').single;
-          final payload = base64Decode(pkg['public_payload']);
-          if (pkg['kind'] != 'MLS_KEY_PACKAGE' ||
-              pkg['package_id'] != _hash(payload) ||
-              !DateTime.parse(pkg['expires_at']).isAfter(DateTime.now()))
-            throw const MlsException('MLS_INVALID');
-          await _verifySig(
-            _bytes([
-              'blackhole-key-package-v1',
-              instanceId,
-              b['user_id'],
-              b['device_id'],
-              1,
-              pkg['kind'],
-              pkg['package_id'],
-              pkg['expires_at'],
-            ]),
-            pkg['device_signature'],
-            peer['public_identity'],
-          );
-          packages.add(payload);
-        }
-        if (seen.length != add.length) throw const MlsException('MLS_INVALID');
-      }
+      final packages = await _claimAdditions(room, state, target, add);
       final prev = await _store.read('snapshot:$room') as Json;
       final old = _rows(prev, 'roster');
       final remove = <int>[];
@@ -395,47 +501,81 @@ extension _Groups on MlsClient {
     Json snapshot,
     Json event,
   ) async {
-    final id = event['request_id'] as String;
-    final author = event['sender_device_id'] as String;
+    final id = event['request_id'];
+    final author = event['sender_device_id'];
+    final ciphertext = event['ciphertext'];
+    final attachments = event['attachment_ids'] ?? [];
+    if (id is! String ||
+        id.isEmpty ||
+        author is! String ||
+        ciphertext is! String ||
+        attachments is! List ||
+        attachments.any((v) => v is! String)) {
+      throw const _RejectedApplicationMessage();
+    }
     final epoch = event['epoch'] as int;
-    if (snapshot['epoch'] != epoch) throw const MlsException('MLS_INVALID');
     final roster = _rows(snapshot, 'roster');
-    final sender = roster.singleWhere((r) => r['device_id'] == author);
-    if (sender['user_id'] != event['sender_user_id'] ||
+    final sender = roster.where((r) => r['device_id'] == author).singleOrNull;
+    if (sender == null ||
+        sender['user_id'] != event['sender_user_id'] ||
         !_manager(kind, sender) &&
             (kind == 'CHANNEL' || snapshot['members_can_send'] != true))
-      throw const MlsException('MLS_INVALID');
+      throw const _RejectedApplicationMessage();
     if (author == deviceId) return;
-    final payload = base64Decode(event['ciphertext']);
+    final Uint8List payload;
+    try {
+      payload = base64Decode(ciphertext);
+    } on FormatException {
+      throw const _RejectedApplicationMessage();
+    }
     final gid = _gid(room);
     final name = 'text:$room:$author:$id';
     final cached = await _store.read(name) as Json?;
     if (cached != null) {
       if (cached['cipherHash'] != _hash(payload) ||
-          cached['position'] != event['position']) {
-        throw const MlsException('MLS_INVALID');
+          cached['position'] != event['position'] ||
+          cached['user'] != sender['user_id'] ||
+          jsonEncode(cached['attachments']) != jsonEncode(attachments)) {
+        throw const _RejectedApplicationMessage();
       }
       // Complete a read interrupted between plaintext persistence and ratchet advancement.
       try {
         await _db.processMessage(groupIdBytes: gid, messageBytes: payload);
-      } catch (_) {}
+      } on String catch (error) {
+        if (error != _consumedGeneration) rethrow;
+      }
       return;
     }
-    final inspect = await _db.inspectMessage(
-      groupIdBytes: gid,
-      messageBytes: payload,
-    );
+    final ProcessedMessageInspectResult inspect;
+    try {
+      inspect = await _db.inspectMessage(
+        groupIdBytes: gid,
+        messageBytes: payload,
+      );
+    } on String catch (error) {
+      if (error.startsWith('Failed to deserialize message: ') ||
+          error.startsWith('Not a protocol message: ') ||
+          _invalidWireErrors.contains(error)) {
+        throw const _RejectedApplicationMessage();
+      }
+      throw const MlsException('MLS_PENDING');
+    }
     if (inspect.messageType != ProcessedMessageType.application ||
         inspect.epoch.toInt() != epoch ||
         inspect.senderIndex == null)
-      throw const MlsException('MLS_INVALID');
+      throw const _RejectedApplicationMessage();
     final leaf = await _db.groupMemberAt(
       groupIdBytes: gid,
       leafIndex: inspect.senderIndex!,
     );
     if (leaf == null || _checkLeaf(leaf, roster) != author)
-      throw const MlsException('MLS_INVALID');
-    final clear = jsonDecode(utf8.decode(inspect.applicationMessage!));
+      throw const _RejectedApplicationMessage();
+    final dynamic clear;
+    try {
+      clear = jsonDecode(utf8.decode(inspect.applicationMessage!));
+    } on FormatException {
+      throw const _RejectedApplicationMessage();
+    }
     final expected = [
       'blackhole-mls-text-v1',
       instanceId,
@@ -450,7 +590,7 @@ extension _Groups on MlsClient {
         clear.length != 2 ||
         jsonEncode(clear.first) != jsonEncode(expected) ||
         clear.last is! String)
-      throw const MlsException('MLS_INVALID');
+      throw const _RejectedApplicationMessage();
     await _store.write(name, {
       'text': clear.last,
       'device': author,

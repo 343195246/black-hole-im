@@ -1,1 +1,3 @@
 #include "Generated.xcconfig"
+IM_IOS_BUNDLE_IDENTIFIER = com.blackholeim.blackHoleIm
+#include? "Signing.local.xcconfig"

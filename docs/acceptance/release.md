@@ -52,4 +52,14 @@
 
 ## 安全验收证据
 
+本机回归可用以下入口复现。集成环境文件应显式指向已迁移的独立回环 PostgreSQL 测试库。
+
+| 检查 | 验证范围 |
+| --- | --- |
+| [私有实例与账号](../../tests/integration/self-hosted.test.mjs) | 公开、持钥连接和邀请码，REST、WebSocket、已批准设备和媒体入口 |
+| [MLS 跨设备回归](../../tests/integration/mls.test.mjs) | 三类会话与 OpenAPI 响应、单条消息损坏、成员提交验证、分批领取和重启恢复 |
+| [Flutter 与桌面端互通](../../apps/mobile/test/hosted_chat_live.dart) | 本机 HTTPS、设备指纹、MLS 双向收发及对端已读状态 |
+| [通知投递](../../tests/integration/push-delivery.test.mjs) | PostgreSQL 持久任务、免打扰、重试、并行领取和令牌轮换，供应商传输单测使用模拟服务 |
+| [部署与恢复](../../tests/integration/compose-recovery.mjs) | 两套独立容器和卷，验证测试 CA、实例身份、账号登录、邀请和本地附件卷 |
+
 上线前保留第三方或独立团队审计结果、修复复验、跨端加密向量结果、租户隔离和撤销测试、服务端明文扫描、恢复演练结果。影响密钥、明文隔离或应用空间权限的高危问题须通过复验。各项证据由发布负责人汇总，产品、研发、测试、安全确认发布版本和目标环境。

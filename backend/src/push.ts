@@ -3,16 +3,19 @@ import { createHash } from 'node:crypto';
 import { Database, FixtureConfig, fail, first, invalid, required, type Principal } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { sealText, sealedTextKey } from './sealed-text.js';
+import { PushDelivery } from './push-delivery.js';
+import { ServiceConfigModule } from './service-config.js';
 
 @Injectable()
 export class PushRegistration {
-  private readonly environment = process.env.IM_PUSH_ENVIRONMENT || 'fixture';
+  private readonly environment: string;
   private readonly androidProviders = new Set((process.env.IM_ANDROID_PUSH_PROVIDERS || 'FCM').split(',').map(entry => entry.trim()));
   private readonly key: Buffer;
 
   constructor(
     private readonly db: Database, private readonly config: FixtureConfig, private readonly identity: Identity,
   ) {
+    this.environment = config.pushEnvironment;
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(this.environment) ||
         [...this.androidProviders].some(provider => !/^[A-Z][A-Z0-9_]{1,31}$/.test(provider) || provider === 'APNS')) {
       throw new Error('Invalid mobile push registration configuration.');
@@ -66,5 +69,5 @@ export class PushRegistration {
   }
 }
 
-@Module({ imports: [IdentityModule], providers: [PushRegistration], exports: [PushRegistration] })
+@Module({ imports: [IdentityModule, ServiceConfigModule], providers: [PushRegistration, PushDelivery], exports: [PushRegistration] })
 export class PushModule {}

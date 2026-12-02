@@ -2,9 +2,7 @@
 
 ## 选型工作
 
-单聊验证 Signal 协议族实现，群聊验证 MLS。候选组件须通过 Flutter Android/iOS 真机及 Electron Windows 安装包测试。首轮原型优先跑离线单聊、在线设备撤销和群成员移除，再测试丢失群更新后的补拉。评审记录包括组件与锁定版本、发布与许可、平台绑定、持久化方式、跨端互操作、升级迁移、安全审计与维护责任。
-
-单聊将 libsignal 纳入原型。它的上游说明 Signal 之外的使用不受支持。群聊将 OpenMLS 纳入原型，其上游对 Android/iOS 目标仅构建而未执行测试。两者须经过项目许可审查和首发端实测后才决定是否采用。[libsignal 项目说明](https://github.com/signalapp/libsignal) · [OpenMLS 平台说明](https://github.com/openmls/openmls#supported-platforms)
+自托管单聊、群组和频道共用 OpenMLS 实现。验证范围包括异常密文、离线补收、设备撤销、移除成员、成员更新和跨实例状态隔离。发布评审还需检查 Android/iOS 真机、Windows 安装包、许可、升级和独立安全审计。下节保留早期单聊候选组件的对照实验。[已采用的协议与客户端](e2ee.md)
 
 ## Windows 候选组件探针
 

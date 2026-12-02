@@ -2,15 +2,18 @@ import { Module, OnModuleDestroy, type INestApplication } from '@nestjs/common';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { OnGatewayConnection, WebSocketGateway } from '@nestjs/websockets';
 import { WebSocket, type RawData, type ServerOptions } from 'ws';
-import { ApiError, Database, identifier, invalid, payloadLimit, type Principal } from './core.js';
+import { ApiError, Database, FixtureConfig, identifier, invalid, payloadLimit, type Principal } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { Messages, MessagesModule } from './messages.js';
 import { Outbox, OutboxModule } from './outbox.js';
 import { Sync, SyncModule } from './sync.js';
 import { ackFrame, decodeCommand, directFromWire, errorFrame, eventFrame, frame } from './wire.js';
 
-function verifyClient(db: Database): NonNullable<ServerOptions['verifyClient']> {
+function verifyClient(db: Database, config: FixtureConfig): NonNullable<ServerOptions['verifyClient']> {
   return (info, done) => {
+    if (!config.acceptsAccessKey(info.req.headers['x-im-access-key'])) {
+      return done(false, 401, 'INSTANCE_KEY_REQUIRED', { 'X-IM-Instance': db.instanceId, 'Cache-Control': 'no-store' });
+    }
     const pins = new URLSearchParams((info.req.url ?? '').split('?')[1]).getAll('instance_id');
     const header = info.req.headers['x-im-instance'];
     if ((header !== undefined && header !== db.instanceId) || pins.some(pin => pin !== db.instanceId)) {
@@ -28,9 +31,9 @@ function verifyClient(db: Database): NonNullable<ServerOptions['verifyClient']> 
 
 // The gateway consumes ordered binary commands directly from each connection.
 export class BinaryWsAdapter extends WsAdapter {
-  constructor(app: INestApplication, private readonly db: Database) { super(app); }
+  constructor(app: INestApplication, private readonly db: Database, private readonly config: FixtureConfig) { super(app); }
   override create(port: number, options?: Parameters<WsAdapter['create']>[1]) {
-    return super.create(port, { ...options, verifyClient: verifyClient(this.db) });
+    return super.create(port, { ...options, verifyClient: verifyClient(this.db, this.config) });
   }
   override bindMessageHandlers() {}
 }

@@ -73,7 +73,13 @@ class Session {
 }
 
 class ImApiError implements Exception {
-  const ImApiError(this.code, {this.status, this.retryAfter});
+  const ImApiError(
+    this.code, {
+    this.status,
+    this.retryAfter,
+    this.challengedInstance,
+  });
+  final String? challengedInstance;
 
   final String code;
   final int? status;
@@ -100,6 +106,7 @@ class ImApiError implements Exception {
     'RETRY_PREVIOUS_MESSAGE' => '请先重试上一条待发消息。',
     'DEVICE_KEY_MISSING' => '找不到此设备的身份密钥，请重新授权设备。',
     'INVITE_WRONG_SERVER' => '此邀请属于另一台服务器，请先切换服务器。',
+    'INSTANCE_KEY_REQUIRED' => '此服务器需要有效的访问密钥。请在服务器列表中输入地址并更新密钥。',
     'INSTANCE_CHANGED' => '此地址的服务器身份已更改，连接已停止。',
     'MLS_UNAVAILABLE' => '当前端或服务器无法建立加密会话。',
     'MLS_ADMIN_REQUIRED' => '请先将接任者设为管理员，打开加密会话并完成成员密钥同步后，再转让所有权。',
@@ -124,6 +131,7 @@ class ImApi {
     this.enableOfflineCache = false,
     this.localState,
     this.instanceId,
+    String? accessKey,
     this.signedDevices = false,
     this.supportsMls = false,
     this.legacyFixtureStorage = false,
@@ -144,6 +152,7 @@ class ImApi {
         (allowFixture || baseUri.scheme != 'https' || instanceId == null)) {
       throw const ImApiError('CONFIGURATION');
     }
+    updateAccessKey(accessKey);
     _client.connectionTimeout = const Duration(seconds: 8);
   }
 
@@ -151,6 +160,16 @@ class ImApi {
   static const _timeout = Duration(seconds: 12);
   final Uri baseUri;
   final String? instanceId;
+  String? _accessKey;
+  void updateAccessKey(String? key) {
+    if (key != null &&
+        (instanceId == null ||
+            baseUri.scheme != 'https' ||
+            !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(key)))
+      throw const ImApiError('CONFIGURATION');
+    _accessKey = key;
+  }
+
   final bool signedDevices;
   final bool supportsMls;
   final _mls = <String, Future<MlsClient>>{};
@@ -180,7 +199,10 @@ class ImApi {
       (await _identity(id)).fingerprint;
 
   Future<JsonObject> discover() => _request('GET', '/v1/instance');
-  void _pin(HttpClientRequest request) {
+  void _pin(HttpClientRequest request, Uri target) {
+    if (target.origin != baseUri.origin)
+      throw const ImApiError('INVALID_RESPONSE');
+    if (_accessKey case final key?) request.headers.set('X-IM-Access-Key', key);
     if (instanceId != null) request.headers.set('X-IM-Instance', instanceId!);
   }
 
@@ -340,7 +362,7 @@ class ImApi {
     try {
       final uri = baseUri.replace(path: path, queryParameters: query);
       final request = await _client.openUrl(method, uri).timeout(_timeout);
-      _pin(request);
+      _pin(request, uri);
       final bearer = session == null ? null : realtimeToken(session);
       request.followRedirects = false;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -392,6 +414,12 @@ class ImApi {
               ? error['code'] as String
               : 'REQUEST_FAILED',
           status: response.statusCode,
+          challengedInstance:
+              response.statusCode == 401 &&
+                  error is JsonObject &&
+                  error['code'] == 'INSTANCE_KEY_REQUIRED'
+              ? response.headers.value('X-IM-Instance')?.toLowerCase()
+              : null,
           retryAfter: response.statusCode == HttpStatus.tooManyRequests
               ? int.tryParse(
                   response.headers.value(HttpHeaders.retryAfterHeader) ?? '',
@@ -524,6 +552,30 @@ class ImApi {
       rethrow;
     }
   }
+
+  Future<void> registerPush(
+    Session session, {
+    required String platform,
+    required String token,
+  }) async {
+    if (!signedDevices || session.status != DeviceStatus.active)
+      throw const ImApiError('DEVICE_NOT_VERIFIED');
+    await _request(
+      'PUT',
+      '/v1/devices/me/push-registration',
+      session: session,
+      body: {
+        'platform': platform,
+        'provider': platform == 'IOS' ? 'APNS' : 'FCM',
+        'token': token,
+      },
+    );
+  }
+
+  Future<void> unregisterPush(Session session) =>
+      _request('DELETE', '/v1/devices/me/push-registration', session: session);
+  String pushPreferenceKey(Session session) =>
+      _secureKey('push-notifications', session.deviceId);
 
   Future<void> logout(Session session) async {
     await _closeMls(session.accessToken);
@@ -1367,8 +1419,9 @@ class ImApi {
   Future<WebSocket> connectRealtime() async {
     final random = Random.secure();
     final key = base64Encode(List.generate(16, (_) => random.nextInt(256)));
-    final request = await _client.getUrl(baseUri.replace(path: '/v1/ws'));
-    _pin(request);
+    final target = baseUri.replace(path: '/v1/ws');
+    final request = await _client.getUrl(target);
+    _pin(request, target);
     request.followRedirects = false;
     request.headers
       ..set(HttpHeaders.connectionHeader, 'Upgrade')
@@ -1509,7 +1562,7 @@ class ImApi {
       final request = await (client ?? _client)
           .openUrl(method, url)
           .timeout(_timeout);
-      _pin(request);
+      _pin(request, url);
       request.followRedirects = false;
       if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
       if (bytes != null) {

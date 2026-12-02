@@ -25,6 +25,7 @@
       <form id="discover-server">
         <label for="server-address">服务器地址</label>
         <input type="url" id="server-address" placeholder="https://chat.example.org" autocomplete="url" required>
+        <label id="server-key-field" hidden>实例访问密钥<input type="password" id="server-key" autocomplete="off" spellcheck="false" maxlength="43"></label>
         <button type="submit">查找服务器</button>
       </form>
       <p id="server-feedback" class="feedback" role="status"></p>

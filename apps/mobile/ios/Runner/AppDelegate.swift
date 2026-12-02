@@ -1,9 +1,70 @@
 import AVFoundation
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var pushChannel: FlutterMethodChannel?
+  private var pushToken: String?
+  private var waitingForToken = [FlutterResult]()
+  private var registrationAttempt = 0
+
+  private func obtainToken(_ result: @escaping FlutterResult) {
+    if let token = pushToken {
+      result(["state": "ready", "token": token])
+      // APNs can rotate a token while the app is installed.
+      UIApplication.shared.registerForRemoteNotifications()
+      return
+    }
+    waitingForToken.append(result)
+    if waitingForToken.count > 1 { return }
+    registrationAttempt += 1
+    let attempt = registrationAttempt
+    UIApplication.shared.registerForRemoteNotifications()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+      if let self, self.registrationAttempt == attempt { self.finishPush(["state": "unavailable"]) }
+    }
+  }
+
+  private func finishPush(_ reply: [String: String]) {
+    let callbacks = waitingForToken
+    waitingForToken.removeAll()
+    for callback in callbacks { callback(reply) }
+  }
+
+  override func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+    super.application(application, didRegisterForRemoteNotificationsWithDeviceToken: deviceToken)
+    let value = deviceToken.map { String(format: "%02x", $0) }.joined()
+    let previous = pushToken
+    pushToken = value
+    finishPush(["state": "ready", "token": value])
+    if previous != value { pushChannel?.invokeMethod("tokenChanged", arguments: nil) }
+  }
+
+  override func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
+    pushToken = nil
+    finishPush(["state": "unavailable"])
+  }
+
+  private func readPushToken(prompt: Bool, result: @escaping FlutterResult) {
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional || settings.authorizationStatus == .ephemeral {
+        DispatchQueue.main.async { self.obtainToken(result) }
+      } else if prompt && settings.authorizationStatus == .notDetermined {
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+          DispatchQueue.main.async {
+            if granted { self.obtainToken(result) } else { result(["state": "denied"]) }
+          }
+        }
+      } else {
+        DispatchQueue.main.async { result(["state": "denied"]) }
+      }
+    }
+  }
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -13,6 +74,13 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let push = FlutterMethodChannel(name: "blackhole/push", binaryMessenger: engineBridge.applicationRegistrar.messenger())
+    pushChannel = push
+    push.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "token" else { result(FlutterMethodNotImplemented); return }
+      guard let self else { result(["state": "unavailable"]); return }
+      self.readPushToken(prompt: call.arguments as? Bool == true, result: result)
+    }
     let localState = FlutterMethodChannel(
       name: "blackhole/local-state",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()

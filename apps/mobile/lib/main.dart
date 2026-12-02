@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'api/im_api.dart';
+import 'api/push_notifications.dart';
 import 'api/device_identity.dart' show deviceStorage;
 
 import 'package:crypto/crypto.dart' show sha256;
@@ -936,6 +937,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _realtimeRefresh;
   _Calls? _calls;
+  DevicePush? _push;
   OverlayEntry? _callOverlay;
 
   ImApi get api => widget.api;
@@ -947,6 +949,11 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     if (api.supportsMls)
       unawaited(api.replenishPackages(session).catchError((Object _) {}));
     if (!api.enableRealtime) return;
+    if (api.signedDevices && (Platform.isAndroid || Platform.isIOS)) {
+      _push = DevicePush(api, session);
+      final state = WidgetsBinding.instance.lifecycleState;
+      _push!.setForeground(state == null || state == AppLifecycleState.resumed);
+    }
     WidgetsBinding.instance.addObserver(this);
     final calls = _calls = _Calls(api, session);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -978,6 +985,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appResumed = state == AppLifecycleState.resumed;
+    _push?.setForeground(_appResumed);
     if (_appResumed && api.supportsMls)
       unawaited(api.replenishPackages(session).catchError((Object _) {}));
     _realtime?.setForeground(state == AppLifecycleState.resumed);
@@ -1085,6 +1093,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     _realtimeRefresh?.cancel();
     unawaited(_realtimeSubscription?.cancel());
     _realtime?.close();
+    _push?.dispose();
     _callOverlay?.remove();
     _callOverlay?.dispose();
     _calls?.dispose();
@@ -1977,6 +1986,16 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       _chooseAppearance,
       detail: _themeModeLabel(widget.themeMode),
     ),
+    if (_push case final push?)
+      ListenableBuilder(
+        listenable: push,
+        builder: (context, _) => SwitchListTile(
+          title: const Text('此服务器的系统通知'),
+          subtitle: Text(push.status),
+          value: push.enabled,
+          onChanged: push.busy ? null : (v) => push.refresh(enable: v),
+        ),
+      ),
     _sectionTitle('账号与安全'),
     _settingsTile(Icons.devices_outlined, '登录设备', () {
       unawaited(

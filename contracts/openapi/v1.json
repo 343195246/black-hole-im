@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {"title":"Black Hole IM REST API","version":"0.4.0-draft","description":"V0.1–V0.2 联调契约。密码学负载外层可联调，载荷语义随 V0.3 冻结。"},
   "servers": [{"url":"/","description":"当前服务地址"}],
-  "security": [{"bearerAuth":[]}],
+  "security": [{"bearerAuth":[]},{"bearerAuth":[],"instanceAccessKey":[]}],
   "paths": {
     "/v1/conversations/{id}/mls/state": {
       "get": {"operationId":"getMlsRoomState","summary":"读取 MLS 目标成员和已提交代次","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsState"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
@@ -11,7 +11,7 @@
       "get": {"operationId":"listMlsRoomUpdates","summary":"按位置读取有权访问的更新和密文","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}},{"name":"after","in":"query","schema":{"$ref":"#/components/schemas/Counter"}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200}}],"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsPage"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
     },
     "/v1/conversations/{id}/mls/commits": {
-      "post": {"operationId":"commitMlsEpoch","summary":"提交签名的 MLS 成员代次","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MlsCommit"}}}},"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsAck"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
+      "post": {"operationId":"commitMlsEpoch","summary":"提交签名的 MLS 成员代次","description":"单次请求体最多 4 MiB。包含整个目标设备集合，新增设备的密钥包可分批领取。","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MlsCommit"}}}},"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsAck"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"413":{"$ref":"#/components/responses/TooLarge"},"503":{"$ref":"#/components/responses/Unavailable"}}}
     },
     "/v1/conversations/{id}/mls/messages": {
       "post": {"operationId":"sendMlsMessage","summary":"写入当前代次的 MLS 应用密文","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MlsApplicationMessage"}}}},"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsAck"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
@@ -293,18 +293,19 @@
     "/v1/instance": {
       "get": {
         "operationId": "getInstance",
-        "summary": "读取实例身份和注册准入方式",
-        "security": [],
+        "summary": "读取实例身份、连接和注册准入方式",
+        "security": [{},{"instanceAccessKey":[]}],
         "responses": {
           "200": {
             "description": "实例公开资料",
             "content": {"application/json":{"schema":{
               "type":"object","required":["data"],"properties":{"data":{
                 "type":"object","required":["instance_id","name","access_mode"],
-                "properties":{"instance_id":{"type":"string","format":"uuid"},"name":{"type":"string"},"access_mode":{"enum":["PUBLIC","INVITE"]},"encryption_protocols":{"type":"array","items":{"enum":["MLS_1"]}},"device_proof":{"enum":["ED25519_V1"],"description":"自托管服务要求带上下文的设备签名。"}}
+                "properties":{"instance_id":{"type":"string","format":"uuid"},"name":{"type":"string"},"access_mode":{"enum":["PUBLIC","INVITE"]},"connection_mode":{"enum":["PUBLIC","KEY"]},"encryption_protocols":{"type":"array","items":{"enum":["MLS_1"]}},"device_proof":{"enum":["ED25519_V1"],"description":"自托管服务要求带上下文的设备签名。"}}
               }}
             }}}
           },
+          "401": {"description":"私有实例缺少有效访问密钥。返回 INSTANCE_KEY_REQUIRED。","headers":{"X-IM-Instance":{"schema":{"type":"string","format":"uuid"}}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
           "503": {"$ref":"#/components/responses/Unavailable"}
         }
       }
@@ -314,7 +315,7 @@
         "operationId": "requestSmsVerification",
         "summary": "发起手机号注册短信验证",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -361,7 +362,7 @@
         "operationId": "createDeviceChallenge",
         "summary": "申请单次设备证明挑战",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -416,7 +417,7 @@
         "operationId": "registerAccount",
         "summary": "注册账户",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -470,7 +471,7 @@
         "operationId": "login",
         "summary": "使用手机号和密码登录",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -517,7 +518,7 @@
         "operationId": "refresh",
         "summary": "轮换会话令牌",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -949,7 +950,7 @@
         "operationId": "requestPasswordReset",
         "summary": "发起密码重置验证",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -995,7 +996,7 @@
         "operationId": "confirmPasswordReset",
         "summary": "消费邮件验证码并重置密码",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -1026,7 +1027,7 @@
         "operationId": "requestAccountRecovery",
         "summary": "发起设备身份恢复",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -1072,7 +1073,7 @@
         "operationId": "confirmAccountRecovery",
         "summary": "恢复账号并登记新的加密设备身份",
         "tags": ["账户与设备"],
-        "security": [],
+        "security": [{},{"instanceAccessKey":[]}],
         "requestBody": {
           "required": true,
           "content": {
@@ -3218,6 +3219,7 @@
   "components": {
     "securitySchemes": {
       "bearerAuth": {"type":"http","scheme":"bearer"},
+      "instanceAccessKey": {"type":"apiKey","in":"header","name":"X-IM-Access-Key","description":"私有实例的客户端接口与 WebSocket 握手需要此密钥。公开实例可省略。"},
       "adminSession": {"type":"apiKey","in":"cookie","name":"__Host-im_admin","description":"OIDC 登录后由同源后台签发的会话 Cookie。"},
       "serviceConfigSession": {"type":"apiKey","in":"cookie","name":"im_service_config_session","description":"独立服务配置管理员会话。"}
     },
@@ -3573,7 +3575,7 @@
         "oneOf": [
           {"properties":{"type":{"type":"string","enum":["DIRECT"]}},"required":["peer_user_id"],"not":{"anyOf":[{"required":["group_id"]},{"required":["group_name"]}]}},
           {"properties":{"type":{"const":"GROUP"}},"required":["group_id"],"not":{"required":["peer_user_id"]}},
-          {"properties":{"type":{"const":"CHANNEL"},"encryption_mode":{"const":"CLOUD"}},"required":["group_id"],"not":{"required":["peer_user_id"]}}
+          {"properties":{"type":{"const":"CHANNEL"}},"required":["group_id"],"not":{"required":["peer_user_id"]},"oneOf":[{"properties":{"encryption_mode":{"const":"CLOUD"},"crypto_protocol":{"type":"null"}}},{"properties":{"encryption_mode":{"const":"E2EE"},"crypto_protocol":{"const":"MLS_1"}},"required":["crypto_protocol"]}]}
         ]
       },
       "Settings": {

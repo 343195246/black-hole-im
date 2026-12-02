@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const { join } = require('node:path');
 const protobuf = require('protobufjs');
+const { WebSocket } = require('undici');
 
 function loadFrames() {
   const shipped = process.resourcesPath && join(process.resourcesPath, 'protobuf/blackhole/im/v1/ws.proto');
@@ -51,7 +52,7 @@ class Realtime {
     try {
       this.frames ??= loadFrames();
       credentials = this.api.realtimeCredentials();
-      socket = new this.WebSocketType(credentials.url);
+      socket = new this.WebSocketType(credentials.url, { headers: credentials.headers });
     } catch {
       this.retry(run);
       return;

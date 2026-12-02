@@ -3,6 +3,8 @@ import http2 from 'node:http2';
 import { invalid, nowSeconds } from './core.js';
 
 const notification = { title: 'Black Hole IM', body: '这是一条消息推送测试。' };
+export const newMessageAlert = { title: 'Black Hole IM', body: '你有新消息' };
+export class PushTokenExpired extends Error {}
 const tokenEndpoint = 'https://oauth2.googleapis.com/token';
 const messagingScope = 'https://www.googleapis.com/auth/firebase.messaging';
 
@@ -20,7 +22,7 @@ function signedToken(header: object, claims: object, key: KeyObject) {
   return text + '.' + signature.toString('base64url');
 }
 
-function sendApns(origin: string, headers: http2.OutgoingHttpHeaders) {
+function sendApns(origin: string, headers: http2.OutgoingHttpHeaders, alert: typeof notification) {
   return new Promise<void>((resolve, reject) => {
     const connection = http2.connect(origin, { minVersion: 'TLSv1.2' });
     let finished = false;
@@ -42,16 +44,17 @@ function sendApns(origin: string, headers: http2.OutgoingHttpHeaders) {
       request.once('response', received => { status = Number(received[':status']); });
       request.once('error', complete);
       request.once('aborted', () => complete(new Error('APNs request was aborted.')));
-      request.once('end', () => complete(status === 200 ? undefined : new Error('APNs rejected the test.')));
+      request.once('end', () => complete(status === 200 ? undefined : status === 410
+        ? new PushTokenExpired() : new Error('APNs rejected the test or delivery.')));
       request.resume();
-      request.end(JSON.stringify({ aps: { alert: notification } }));
+      request.end(JSON.stringify({ aps: { alert } }));
     } catch {
       complete(new Error('APNs request failed.'));
     }
   });
 }
 
-export function prepareApnsProbe(values: Record<string, string>, credential: string, recipient: string) {
+export function prepareApnsProbe(values: Record<string, string>, credential: string, recipient: string, alert = notification, ttlSeconds?: number) {
   if (!/^[A-Z0-9]{10}$/.test(values.team_id) || !/^[A-Z0-9]{10}$/.test(values.key_id) ||
       !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(values.bundle_id) || values.bundle_id.length > 255 ||
       !['sandbox', 'production'].includes(values.environment) ||
@@ -68,11 +71,11 @@ export function prepareApnsProbe(values: Record<string, string>, credential: str
       { iss: values.team_id, iat: nowSeconds() }, key),
     'apns-topic': values.bundle_id,
     'apns-push-type': 'alert',
-    'apns-expiration': '0',
-  });
+    'apns-expiration': ttlSeconds === undefined ? '0' : String(nowSeconds() + ttlSeconds),
+  }, alert);
 }
 
-export function prepareFcmProbe(values: Record<string, string>, credential: string, recipient: string) {
+export function prepareFcmProbe(values: Record<string, string>, credential: string, recipient: string, alert = notification, ttlSeconds?: number) {
   if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(values.project_id) ||
       !/^[\x21-\x7e]{1,4096}$/.test(recipient)) throw invalid();
   let account: unknown;
@@ -102,9 +105,15 @@ export function prepareFcmProbe(values: Record<string, string>, credential: stri
     const response = await fetch('https://fcm.googleapis.com/v1/projects/' + values.project_id + '/messages:send', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + access },
-      body: JSON.stringify({ message: { token: recipient, notification } }),
+      body: JSON.stringify({ message: { token: recipient, notification: alert, ...(ttlSeconds !== undefined && { android: { ttl: ttlSeconds + 's' } }) } }),
     });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (response.status === 404 && Array.isArray(body?.error?.details) && body.error.details.some(
+        (e: Record<string, unknown>) => e?.['@type'] === 'type.googleapis.com/google.firebase.fcm.v1.FcmError' &&
+          e.errorCode === 'UNREGISTERED')) throw new PushTokenExpired();
+      throw new Error('FCM rejected the delivery.');
+    }
     await response.body?.cancel();
-    if (!response.ok) throw new Error('FCM rejected the test.');
   };
 }

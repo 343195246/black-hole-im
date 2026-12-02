@@ -23,6 +23,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
   let callContext;
   let cameraPreviewUntil = 0;
   let pickedAttachment;
+  let serverCandidate;
   const inlineTransfers = new Map();
   const activeVideos = new Map();
 
@@ -179,6 +180,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     } catch (error) { worker.stop(); throw error; }
   }
   const api = profile.instanceId && new DesktopApi({ url: profile.url, fixtures, instanceId: profile.instanceId, legacyStorage: profile.legacyStorage,
+    accessKey: () => directory.accessKey(profile),
     deviceStore: localDevices(), localState: localOutbox(), cache, trace, mlsFactory });
   const notificationSettings = new Map();
   let ringNotice;
@@ -293,9 +295,18 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     }
     try {
       if (command === 'servers') return { ok: true, data: { current: profile, saved: directory.list() } };
-      if (command === 'discoverServer') return { ok: true, data: await directory.discover(args) };
+      if (command === 'discoverServer') {
+        const { url, instanceId, accessKey } = typeof args === 'string' ? { url: args } : args;
+        serverCandidate = undefined;
+        const found = await directory.discover(url, instanceId, accessKey);
+        serverCandidate = { url: found.url, instanceId: found.instanceId, accessKey };
+        return { ok: true, data: found };
+      }
       if (command === 'openServer') {
-        await openServer(args);
+        const key = serverCandidate?.url === args.url && serverCandidate.instanceId === args.instanceId
+          ? serverCandidate.accessKey : undefined;
+        serverCandidate = undefined;
+        await openServer(args, key);
         if (!profile.instanceId) setImmediate(() => window?.close());
         return { ok: true };
       }
@@ -435,7 +446,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
       return { ok: true, data: await api[command](args) };
     } catch (error) {
       if (!(error instanceof DesktopError)) return { ok: false, error: 'REQUEST_FAILED' };
-      return { ok: false, error: error.code, retryAfter: error.retryAfter };
+      return { ok: false, error: error.code, retryAfter: error.retryAfter, instanceId: error.instanceId };
     }
   }
   createWindow();

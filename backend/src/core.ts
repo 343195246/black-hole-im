@@ -1,5 +1,5 @@
 import { Global, Injectable, Module, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import pg, { type PoolClient, type QueryResultRow } from 'pg';
 import { developmentOptions, isDevelopmentCommand, isLoopbackIp, parseFixtureAddress } from './local-config.js';
@@ -84,8 +84,18 @@ const databaseTypes: NonNullable<pg.PoolConfig['types']> = {
 @Injectable()
 export class FixtureConfig {
   readonly production = process.argv[2] === '--production';
+  readonly pushEnvironment = process.env.IM_PUSH_ENVIRONMENT || (this.production ? 'production' : 'fixture');
   readonly smsHourlyLimit = Number(process.env.IM_SMS_HOURLY_LIMIT || 60);
   readonly initialAccessMode = process.env.IM_INITIAL_ACCESS_MODE || 'PUBLIC';
+  private readonly accessKeyHash = process.env.IM_INSTANCE_ACCESS_KEY_SHA256 || '';
+  readonly connectionMode = this.accessKeyHash ? 'KEY' : 'PUBLIC';
+
+  acceptsAccessKey(value: string | string[] | undefined): boolean {
+    if (!this.accessKeyHash) return true;
+    if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) return false;
+    const digest = createHash('sha256').update(value, 'ascii').digest();
+    return timingSafeEqual(digest, Buffer.from(this.accessKeyHash, 'hex'));
+  }
   readonly app = process.env.IM_APP_ID || 'local';
   readonly database = process.env.IM_DATABASE_URL || '';
   readonly sms = process.env.IM_DEV_SMS_CODE || '012345';
@@ -100,6 +110,9 @@ export class FixtureConfig {
   constructor() {
     const mode = process.argv[2];
     const development = isDevelopmentCommand(mode);
+    if (this.accessKeyHash && (!this.production || !/^[0-9a-f]{64}$/i.test(this.accessKeyHash))) {
+      throw new Error('IM_INSTANCE_ACCESS_KEY_SHA256 requires a self-hosted instance and a 64-character hexadecimal digest.');
+    }
     if (!['INVITE', 'PUBLIC'].includes(this.initialAccessMode)) throw new Error('Invalid IM_INITIAL_ACCESS_MODE.');
     if (this.production) {
       if (!Number.isSafeInteger(this.smsHourlyLimit) || this.smsHourlyLimit < 1 || this.smsHourlyLimit > 10000) {

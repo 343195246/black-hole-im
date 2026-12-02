@@ -19,7 +19,7 @@ async function start() {
   const root = app.getPath('userData');
   await mkdir(root, { recursive: true });
   if (!app.requestSingleInstanceLock()) return app.quit();
-  const directory = serverDirectory(join(root, 'servers.json'), config.fixtures);
+  const directory = serverDirectory(join(root, 'servers.json'), config.fixtures, safeStorage);
   await directory.load();
   let cache;
   if (safeStorage.isEncryptionAvailable()) {
@@ -40,12 +40,14 @@ async function start() {
     surface.show();
     surface.focus();
   }
-  async function openServer(selected) {
-    const current = await directory.discover(selected?.url);
+  async function openServer(selected, accessKey) {
+    const current = await directory.discover(selected?.url, selected?.instanceId, accessKey);
     if (current.instanceId !== selected?.instanceId) throw new DesktopError('INSTANCE_CHANGED');
     const previous = directory.list().find(p => p.url === current.url && p.instanceId === current.instanceId);
     if (previous?.legacyStorage) current.legacyStorage = true;
-    await directory.save(current);
+    const changed = accessKey !== undefined && accessKey !== directory.accessKey(current);
+    await directory.save(current, accessKey);
+    if (changed) windows.get(current.url + '|' + current.instanceId)?.reload();
     show(current);
   }
   app.on('second-instance', () => {
@@ -58,8 +60,9 @@ async function start() {
       initial = await directory.discover(config.url);
       if (directory.fixtures(initial.url)) initial.legacyStorage = true;
       await directory.save(initial);
-    } catch {
-      initial = { url: config.url, name: '选择服务器' };
+    } catch (error) {
+      initial = { url: config.url, name: '选择服务器',
+        ...(error.code === 'INSTANCE_KEY_REQUIRED' && { keyChallenge: error.instanceId }) };
     }
   }
   show(initial);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
@@ -12,17 +12,22 @@ import { fileURLToPath } from 'node:url';
 import { Database, Tokens } from '../../../backend/dist/core.js';
 import { Identity } from '../../../backend/dist/identity.js';
 import { DesktopApi } from '../src/api.cjs';
-import { startMlsWorker } from '../src/mls-worker.cjs';
+import { WebSocket } from 'undici';
+import { loadFrames } from '../src/realtime.cjs';
+import { chatCache } from '../src/chat-cache.cjs';
+import { desktopPeerOptions } from './peer-mls.mjs';
 
 const database = process.env.IM_DATABASE_URL;
 assert.ok(database && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname), 'Set a migrated local test database.');
 const testRoot = await mkdtemp(join(tmpdir(), 'desktop-mls-smoke-'));
 const target = new URL('../../../backend/', import.meta.url);
-const bundle = fileURLToPath(new URL('../out/mls/bundle/', import.meta.url));
+const accessKey = randomBytes(32).toString('base64url');
 let upstream;
+let offline = false;
 const proxy = createServer({
   cert: await readFile(process.env.IM_TEST_TLS_CERT), key: await readFile(process.env.IM_TEST_TLS_KEY),
 }, (req, res) => {
+  if (offline) return req.socket.destroy();
   const forward = request(new URL(req.url, upstream), { method: req.method, headers: req.headers }, result => {
     res.writeHead(result.statusCode, result.headers);
     result.pipe(res);
@@ -30,42 +35,72 @@ const proxy = createServer({
   forward.on('error', () => res.destroy());
   req.pipe(forward);
 });
+proxy.on('upgrade', (req, client, head) => {
+  assert.ok(req.headers['x-im-access-key'] === accessKey);
+  assert.ok(!req.url.includes(accessKey));
+  const forward = request(new URL(req.url, upstream), { headers: req.headers });
+  forward.on('upgrade', (response, peer, buffer) => {
+    client.write('HTTP/1.1 101 Switching Protocols\r\n');
+    for (let i = 0; i < response.rawHeaders.length; i += 2) client.write(response.rawHeaders[i] + ': ' + response.rawHeaders[i + 1] + '\r\n');
+    client.write('\r\n');
+    if (buffer.length) client.write(buffer);
+    if (head.length) peer.write(head);
+    client.pipe(peer).pipe(client);
+    client.on('error', () => peer.destroy());
+    peer.on('error', () => client.destroy());
+  });
+  forward.on('error', () => client.destroy());
+  forward.on('response', () => client.destroy());
+  forward.end();
+});
 proxy.listen(0, '127.0.0.1');
 await once(proxy, 'listening');
 const url = 'https://127.0.0.1:' + proxy.address().port;
 const config = { app: 'desktop-' + randomUUID(), database, signingKey: randomUUID(), production: true,
   initialAccessMode: 'PUBLIC', profile: 'strict', smsHourlyLimit: 60 };
 const env = { ...process.env, NODE_ENV: 'production', IM_APP_ID: config.app, IM_SIGNING_KEY: config.signingKey,
+  IM_INSTANCE_ACCESS_KEY_SHA256: createHash('sha256').update(accessKey).digest('hex'),
   IM_CLOUD_CONTENT_KEY: randomBytes(32).toString('hex'), IM_MEDIA_ORIGIN: url, IM_ADDR: '127.0.0.1:0' };
 for (const key of ['IM_DEV_FIXTURES', 'IM_DEV_SMS_CODE', 'IM_DEV_RECOVERY_MAIL_CODE']) delete env[key];
 const server = spawn(process.execPath, ['dist/main.js', '--production'], { cwd: fileURLToPath(target), env });
 const exited = once(server, 'exit');
 const db = new Database(config);
 const clients = [];
+const caches = [];
+const storageKey = randomBytes(32);
+const protectedStorage = {
+  encryptString(value) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', storageKey, nonce);
+    return Buffer.concat([nonce, cipher.update(value), cipher.final(), cipher.getAuthTag()]);
+  },
+  decryptString(bytes) {
+    const decipher = createDecipheriv('aes-256-gcm', storageKey, bytes.subarray(0, 12));
+    decipher.setAuthTag(bytes.subarray(-16));
+    return Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString();
+  },
+};
 try {
   for await (const line of createInterface({ input: server.stdout })) {
     upstream = line.match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     if (upstream) break;
   }
   assert.ok(upstream, 'Could not start production test server.');
-  const { data: instance } = await (await fetch(url + '/v1/instance')).json();
+  const denied = await fetch(url + '/v1/instance');
+  assert.equal(denied.status, 401);
+  assert.equal((await denied.json()).error.code, 'INSTANCE_KEY_REQUIRED');
+  const instanceId = denied.headers.get('x-im-instance');
+  const { data: instance } = await (await fetch(url + '/v1/instance', { headers: {
+    'X-IM-Instance': instanceId, 'X-IM-Access-Key': accessKey,
+  } })).json();
+  assert.equal(instance.instance_id, instanceId);
   assert.ok(instance.encryption_protocols?.includes('MLS_1'));
 
   async function enroll(phone, username) {
-    const keys = new Map();
-    const devices = new Map();
-    const api = new DesktopApi({ url, instanceId: instance.instance_id, fixtures: false, deviceStore: {
-      get: k => devices.get(k), set: (k, v) => devices.set(k, v), signer(k, create) {
-        if (!keys.has(k) && create) keys.set(k, generateKeyPairSync('ed25519').privateKey);
-        return keys.get(k);
-      },
-    }, async mlsFactory(owner, args, http) {
-      const worker = startMlsWorker(join(bundle, 'bin', 'worker.exe'), http);
-      try {
-        await worker.run('open', { ...args, directory: join(testRoot, owner), libraryPath: join(bundle, 'lib', 'openmls_frb.dll') });
-        return worker;
-      } catch (error) { worker.stop(); throw error; }
-    } });
+    const cache = chatCache(join(testRoot, username + '.sqlite'), protectedStorage);
+    caches.push(cache);
+    const options = desktopPeerOptions({ url, instanceId, accessKey, cache, directory: testRoot });
+    const api = new DesktopApi(options);
     clients.push(api);
     let otp;
     const identity = new Identity(db, config, new Tokens(config), { async deliverCode(_kind, dest, code) {
@@ -78,10 +113,22 @@ try {
     await api.login({ phone, password });
     const { fingerprint, device_id: deviceId } = await api.activate();
     await api.replenishKeys();
-    return { api, userId, deviceId, fingerprint };
+    return { api, userId, deviceId, fingerprint, options };
   }
   const a = await enroll('+12025550101', 'Alpha');
   const b = await enroll('+12025550102', 'Beta');
+  const connection = a.api.realtimeCredentials();
+  const frames = loadFrames();
+  const socket = new WebSocket(connection.url, { headers: connection.headers });
+  try {
+    socket.binaryType = 'arraybuffer';
+    await once(socket, 'open', { signal: AbortSignal.timeout(10000) });
+    const packet = once(socket, 'message', { signal: AbortSignal.timeout(10000) });
+    socket.send(frames.client.encode({ version: 1, requestId: randomUUID(), connectionAuth: { accessToken: connection.token } }).finish());
+    const [message] = await packet;
+    assert.equal(frames.server.decode(new Uint8Array(message.data)).connectionAuthenticated.deviceId, a.deviceId);
+  } finally { socket.close(); }
+  const checked = [];
   const friend = await a.api.requestFriend(b.userId);
   await b.api.decide({ requestId: friend.request_id, decision: 'ACCEPT' });
 
@@ -120,6 +167,7 @@ try {
     await verify(a, b, room.conversation_id);
     await verify(b, a, room.conversation_id);
     await sendAndRead(a, b, room.conversation_id, 'synthetic sealed ' + type);
+    checked.push([room, type]);
     if (type === 'CHANNEL') {
       await assert.rejects(b.api.send({ conversationId: room.conversation_id, encryptionMode: 'E2EE', message: 'forbidden' }),
         error => ['FORBIDDEN','MLS_INVALID'].includes(error.code));
@@ -138,7 +186,46 @@ try {
     }
     console.log('Verified signed enrollment, mutual trust, MLS delivery and ciphertext persistence for ' + type);
   }
+  await b.api.list('conversations');
+  b.api.stopEncryption();
+  offline = true;
+  const resumed = new DesktopApi(b.options);
+  assert.equal((await resumed.restoreSession()).device_status, 'ACTIVE');
+  for (const [room, type] of checked) {
+    assert.ok(resumed.cachedConversations().items.some(row => row.conversation_id === room.conversation_id));
+    assert.ok(resumed.cachedHistory({ conversationId: room.conversation_id }).items.some(row => row.fixture_text === 'synthetic sealed ' + type));
+  }
+  const other = new DesktopApi({ ...b.options, instanceId: randomUUID() });
+  assert.equal(await other.restoreSession(), null);
+  assert.equal(other.cachedConversations(), undefined);
+  offline = false;
+  const [[direct], [group], [channel]] = checked;
+  const directId = direct.conversation_id;
+  const recalled = resumed.cachedHistory({ conversationId: directId }).items.find(row => row.fixture_text === 'synthetic sealed DIRECT');
+  let cursor = (await b.api.syncSnapshot()).sync_cursor;
+  await a.api.recallMessage({ messageId: recalled.message_id, conversationId: directId });
+  await b.api.removeGroupMember({ groupId: group.group_id, userId: b.userId, leavingConversation: group.conversation_id });
+  const conversations = (await b.api.list('conversations')).items;
+  let more;
+  do {
+    const page = await b.api.syncPage(cursor);
+    cursor = page.next_cursor;
+    more = page.has_more;
+    b.api.saveSyncCheckpoint({ conversations, cursor, events: page.items, deliveries: [] });
+  } while (more);
+  offline = true;
+  const final = new DesktopApi(b.options);
+  await final.restoreSession();
+  const tombstone = final.cachedHistory({ conversationId: directId }).items.find(row => row.message_id === recalled.message_id);
+  assert.equal(tombstone.content_state, 'RECALLED');
+  assert.equal(tombstone.fixture_text, undefined);
+  assert.equal(final.cachedHistory({ conversationId: group.conversation_id }), null);
+  assert.ok(!final.cachedConversations().items.some(row => row.conversation_id === group.conversation_id));
+  assert.ok(final.cachedHistory({ conversationId: channel.conversation_id }).items.length);
+  console.log('Verified recall and leaving an MLS room remain effective in the offline cache.');
+  console.log('Verified shared-key WSS authentication and isolated offline MLS history after restart.');
 } finally {
+  for (const cache of caches) cache.close();
   for (const client of clients) client.stopEncryption();
   server.kill();
   proxy.closeAllConnections();

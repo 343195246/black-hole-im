@@ -24,7 +24,7 @@
 
 在 HTTPS 反向代理后运行时，设置 `IM_MEDIA_ORIGIN` 为 API 的完整 HTTPS 来源，代理需允许不超过附件传输上限的请求及足够的传输时间。
 
-「消息推送」内的 APNs 与 FCM 分别保存、测试和启用版本。密钥文件仅用于保存或替换凭证，读取接口只返回是否已设置。测试设备令牌仅用于当次请求，通知内容固定为通用测试提示。测试通过表示供应商已接受请求。是否在设备上显示仍需真机确认。启用目前只保存已验证的部署配置，普通消息产生的自动投递和移动端令牌采集仍待接入。Windows 本地通知沿用客户端实时事件。 [APNs 请求](https://developer.apple.com/documentation/UserNotifications/sending-notification-requests-to-apns) · [FCM HTTP v1 授权](https://firebase.google.com/docs/cloud-messaging/auth-server)
+「消息推送」内的 APNs 与 FCM 分别保存、测试和启用版本。密钥文件仅用于保存或替换凭证，读取接口只返回是否已设置。测试设备令牌仅用于当次请求，通知内容固定为通用测试提示。测试通过表示供应商已接受请求。是否在设备上显示仍需真机确认。自托管服务使用当前启用的配置投递通用新消息提醒。设备须先允许通知并登记有效令牌。Windows 本地通知沿用客户端实时事件。 [APNs 请求](https://developer.apple.com/documentation/UserNotifications/sending-notification-requests-to-apns) · [FCM HTTP v1 授权](https://firebase.google.com/docs/cloud-messaging/auth-server)
 
 ## 开发环境设置
 

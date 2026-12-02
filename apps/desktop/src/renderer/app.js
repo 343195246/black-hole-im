@@ -67,6 +67,8 @@ const errors = {
   SERVER_REQUIRED: '请先打开服务器。',
   MLS_WORKER_UNAVAILABLE: '本机加密组件无法启动。请检查客户端安装。',
   MLS_TRUST_REQUIRED: '请在会话中核验参与设备的指纹。',
+  INSTANCE_KEY_REQUIRED: '此服务器需要有效的实例访问密钥。',
+  SECURE_STORAGE_UNAVAILABLE: '无法使用系统安全存储保存实例访问密钥。',
   WRONG_INVITE_SERVER: '此邀请属于另一个服务器，请切换到对应服务器后重试。',
   MLS_ADMIN_REQUIRED: '请先将该成员提升为管理员，在会话中核验设备并完成密钥更新后再转让。',
   MLS_PENDING: '正在等待获授权的设备更新会话密钥。',
@@ -131,7 +133,7 @@ function feedback(id, value = '', error = false) {
 async function call(method, args) {
   if (!window.blackhole) throw new Error('NETWORK_UNAVAILABLE');
   const response = await window.blackhole[method](args);
-  if (!response.ok) throw Object.assign(new Error(response.error), { retryAfter: response.retryAfter });
+  if (!response.ok) throw Object.assign(new Error(response.error), { retryAfter: response.retryAfter, instanceId: response.instanceId });
   return response.data;
 }
 
@@ -1622,7 +1624,7 @@ async function loadGroupDetails(view) {
       const label = channel ? '取消订阅' : '退出群聊';
       exit.append(groupButton(view, label, 'leave', async current => {
         if (!await confirmAction(channel ? '取消订阅此频道？' : '退出此群聊？', { label, destructive: true }) || !current()) return;
-        await call('removeGroupMember', { groupId: view.id, userId: detail.self_user_id });
+        await call('removeGroupMember', { groupId: view.id, userId: detail.self_user_id, leavingConversation: detail.conversation_id });
         if (state.account !== view.account) return;
         if (state.selected?.group_id === view.id) leaveRoomThread();
         if (groupCurrent(view)) groupDialog.close();
@@ -2079,7 +2081,7 @@ async function loadHistory(older, background) {
   const conversationId = state.selected.conversation_id;
   const before = older ? state.before : null;
   try {
-    if (!older && !state.messages.size && state.selected.encryption_mode === 'CLOUD') {
+    if (!older && !state.messages.size && (state.selected.encryption_mode === 'CLOUD' || state.selected.crypto_protocol === 'MLS_1')) {
       const cached = await call('cachedHistory', { conversationId, topicId: state.selected.topic_id, replyTo: state.selected.reply_to })
         .catch(() => null);
       if (generation !== state.historyView) return;
@@ -3099,6 +3101,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
         state.latestRead = data.read_through_seq;
       }
     } else if (item.event === 'conversation.updated') {
+      if (data.visible === false && selected) leaveRoomThread();
       applyConversationSettings(data.conversation ?? data);
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
     } else if (item.event === 'group.updated' || item.event === 'group_invite.updated') {
@@ -3432,7 +3435,7 @@ async function logoutAccount() {
   }
 }
 click('logout', 'directory-feedback', async () => {
-  if (await confirmAction('退出登录？', { detail: '退出后将清除此设备保存的登录状态和云聊天缓存。', label: '退出', destructive: true })) {
+  if (await confirmAction('退出登录？', { detail: '退出后将清除此账号保存在本机的登录状态和离线会话缓存。', label: '退出', destructive: true })) {
     await logoutAccount();
   }
 });
@@ -4777,7 +4780,18 @@ submit('trust-form', 'trust-feedback', async () => {
 });
 let serverCandidate;
 let serverLookup = 0;
-async function chooseServer() {
+let keyServerId;
+function requestServerKey(url, instanceId, invalid = false) {
+  keyServerId = instanceId;
+  serverCandidate = null;
+  element('server-open').hidden = true;
+  element('server-address').value = url;
+  element('server-key-field').hidden = false;
+  element('server-key').value = '';
+  element('server-key').focus();
+  feedback('server-feedback', invalid ? '密钥无效，请核对部署者提供的访问密钥。' : '请输入部署者提供的实例访问密钥。', invalid);
+}
+async function chooseServer(requireKey = false) {
   const { current, saved } = await call('servers');
   const list = element('saved-servers');
   list.replaceChildren();
@@ -4785,23 +4799,36 @@ async function chooseServer() {
     const selected = current.url === server.url && current.instanceId === server.instanceId;
     const button = node('button', 'directory-link', server.name + ' · ' + server.url);
     button.type = 'button';
-    button.disabled = selected;
+    button.disabled = selected && !server.requiresAccessKey;
     button.addEventListener('click', () => void action(button, 'server-feedback', async () => {
-      await call('openServer', { url: server.url, instanceId: server.instanceId });
-      serverDialog.close();
+      if (selected) return requestServerKey(server.url, server.instanceId);
+      try {
+        await call('openServer', { url: server.url, instanceId: server.instanceId });
+        serverDialog.close();
+      } catch (error) {
+        if (error.message !== 'INSTANCE_KEY_REQUIRED') throw error;
+        requestServerKey(server.url, server.instanceId);
+      }
     }));
     list.append(button);
   }
+  keyServerId = undefined;
+  element('server-key-field').hidden = true;
+  element('server-key').value = '';
   element('server-address').value = current.instanceId ? '' : current.url;
   serverCandidate = null;
   element('server-open').hidden = true;
   feedback('server-feedback');
-  serverDialog.showModal();
-  element('server-address').focus();
+  if (!serverDialog.open) serverDialog.showModal();
+  if (requireKey || current.keyChallenge) requestServerKey(current.url, current.instanceId ?? current.keyChallenge);
+  else element('server-address').focus();
 }
 element('choose-server').onclick = () => void chooseServer();
 element('server-close').onclick = () => serverDialog.close();
 element('server-address').addEventListener('input', () => {
+  keyServerId = undefined;
+  element('server-key-field').hidden = true;
+  element('server-key').value = '';
   serverLookup++;
   serverCandidate = null;
   element('server-open').hidden = true;
@@ -4814,14 +4841,20 @@ element('discover-server').addEventListener('submit', async event => {
   element('server-open').hidden = true;
   feedback('server-feedback', '正在读取服务器资料…');
   try {
-    const server = await call('discoverServer', element('server-address').value.trim());
+    const url = element('server-address').value.trim();
+    const accessKey = element('server-key-field').hidden ? undefined : element('server-key').value.trim();
+    const server = await call('discoverServer', { url, instanceId: keyServerId, accessKey });
     if (lookup !== serverLookup || !serverDialog.open) return;
     serverCandidate = server;
+    element('server-key').value = '';
+    element('server-key-field').hidden = true;
     feedback('server-feedback', [server.name, server.url, server.accessMode === 'INVITE' ? '邀请注册' : '公开注册',
       server.instanceId].join(' · '));
     element('server-open').hidden = false;
   } catch (error) {
-    if (lookup === serverLookup) feedback('server-feedback', operationError(error, '未找到服务器。'), true);
+    if (lookup !== serverLookup || !serverDialog.open) return;
+    if (error.message === 'INSTANCE_KEY_REQUIRED') requestServerKey(element('server-address').value.trim(), error.instanceId ?? keyServerId, !element('server-key-field').hidden);
+    else feedback('server-feedback', operationError(error, '未找到服务器。'), true);
   }
 });
 click('server-open', 'server-feedback', async () => {
@@ -4831,6 +4864,8 @@ click('server-open', 'server-feedback', async () => {
   }
 });
 serverDialog.addEventListener('close', () => {
+  element('server-key').value = '';
+  keyServerId = undefined;
   serverLookup++;
   element('choose-server').focus();
 });
@@ -4853,6 +4888,7 @@ void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(
   element('connection').textContent = mode.connected ? '服务已连接' : '服务未连接';
   element('connection').dataset.connected = mode.connected;
   if (session && !state.account) showAccount(session);
+  if (mode.accessKeyRequired) void chooseServer(true);
 }).catch(() => { element('connection').textContent = '服务未连接'; });
 setInterval(() => {
   if (!realtimeReady && state.account?.device_status === 'ACTIVE' && state.selected) void refreshHistory(false, true);

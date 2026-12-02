@@ -114,16 +114,62 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
   bool _fixtureUri(Uri uri) =>
       widget.allowLocalFixtures && uri.scheme == 'http';
 
-  Future<(_ServerProfile, bool, bool)> _inspect(
+  String _keySlot(Uri uri, String id) =>
+      'blackhole-access-${sha256.convert(utf8.encode('${uri.origin}|$id'))}';
+
+  Future<(_ServerProfile, bool, bool, String?)> _inspect(
     String value, {
     bool legacy = false,
+    String? expected,
+    String? suppliedKey,
   }) async {
     final uri = Uri.tryParse(value.trim());
     if (uri == null || !uri.hasAuthority)
       throw const ImApiError('CONFIGURATION');
-    final api = ImApi(baseUri: uri, allowFixture: _fixtureUri(uri));
+    final pinned =
+        expected ??
+        profiles.where((s) => s.origin == uri.origin).firstOrNull?.id;
+    var api = ImApi(
+      baseUri: uri,
+      allowFixture: _fixtureUri(uri),
+      instanceId: pinned,
+    );
+    String? key;
     try {
-      final meta = await api.discover();
+      late final JsonObject meta;
+      try {
+        meta = await api.discover();
+      } on ImApiError catch (error) {
+        if (error.code != 'INSTANCE_KEY_REQUIRED' || error.status != 401)
+          rethrow;
+        if (uri.scheme != 'https') throw const ImApiError('CONFIGURATION');
+        final challenged = error.challengedInstance;
+        if (challenged == null ||
+            !RegExp(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+                .hasMatch(challenged))
+          throw const ImApiError('INVALID_RESPONSE');
+        if (pinned != null && challenged != pinned)
+          throw const ImApiError('INSTANCE_CHANGED');
+        key =
+            suppliedKey ??
+            (pinned == null
+                ? null
+                : await deviceStorage.read(key: _keySlot(uri, pinned)));
+        if (key == null || !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(key))
+          rethrow;
+        api.close();
+        api = ImApi(
+          baseUri: uri,
+          allowFixture: false,
+          instanceId: challenged,
+          accessKey: key,
+        );
+        meta = await api.discover();
+        if (meta['instance_id'] != challenged)
+          throw const ImApiError('INSTANCE_CHANGED');
+      }
+      if (pinned != null && meta['instance_id'] != pinned)
+        throw const ImApiError('INSTANCE_CHANGED');
       final signed = meta['device_proof'] == 'ED25519_V1';
       if (!signed && !_fixtureUri(uri)) {
         throw const ImApiError('UNSUPPORTED_SERVER');
@@ -141,6 +187,7 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
         signed &&
             meta['encryption_protocols'] is List &&
             (meta['encryption_protocols'] as List).contains('MLS_1'),
+        key,
       );
     } finally {
       api.close();
@@ -154,7 +201,10 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
     if (!connecting.add(profile.id)) return;
     if (mounted) setState(() => failures.remove(profile.id));
     try {
-      final (current, signed, supportsMls) = await _inspect(profile.origin);
+      final (current, signed, supportsMls, key) = await _inspect(
+        profile.origin,
+        expected: profile.id,
+      );
       if (current.id != profile.id) throw const ImApiError('INSTANCE_CHANGED');
       if (!mounted) return;
       final uri = Uri.parse(profile.origin);
@@ -165,6 +215,7 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
         baseUri: uri,
         allowFixture: _fixtureUri(uri),
         instanceId: profile.id,
+        accessKey: key,
         signedDevices: signed,
         supportsMls: supportsMls,
         enableRealtime: true,
@@ -205,7 +256,11 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
         }),
       );
 
-  Future<void> _choose(_ServerProfile server) async {
+  Future<void> _choose(
+    _ServerProfile server, {
+    String? discoveredKey,
+    bool verified = false,
+  }) async {
     if (saving) return;
     saving = true;
     try {
@@ -217,6 +272,15 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
       }
       final added = !profiles.any((p) => p.id == server.id);
       final next = [...profiles, if (added) server];
+      if (verified) {
+        final slot = _keySlot(Uri.parse(server.origin), server.id);
+        if (discoveredKey != null) {
+          await deviceStorage.write(key: slot, value: discoveredKey);
+        } else {
+          await deviceStorage.delete(key: slot);
+        }
+        clients[server.id]?.updateAccessKey(discoveredKey);
+      }
       await _save(next, server.id);
       if (!mounted) return;
       setState(() {
@@ -402,6 +466,9 @@ class _ServerPickerState extends State<_ServerPicker> {
   late final address = TextEditingController(
     text: widget.host.profiles.isEmpty ? widget.host.widget.initial : '',
   );
+  final keyInput = TextEditingController();
+  String? challenged;
+  String? discoveredKey;
   _ServerProfile? discovered;
   String? error;
   bool busy = false;
@@ -409,6 +476,7 @@ class _ServerPickerState extends State<_ServerPicker> {
   @override
   void dispose() {
     address.dispose();
+    keyInput.dispose();
     super.dispose();
   }
 
@@ -421,14 +489,23 @@ class _ServerPickerState extends State<_ServerPicker> {
     try {
       await work();
     } catch (e) {
-      if (mounted) setState(() => error = widget.host._serverError(e));
+      if (mounted)
+        setState(() {
+          error = widget.host._serverError(e);
+          if (e is ImApiError && e.code == 'INSTANCE_KEY_REQUIRED')
+            challenged = e.challengedInstance;
+        });
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
   Future<void> _select(_ServerProfile server) => _run(() async {
-    await widget.host._choose(server);
+    await widget.host._choose(
+      server,
+      verified: identical(discovered, server),
+      discoveredKey: discoveredKey,
+    );
     if (mounted && widget.closeOnChoice) Navigator.of(context).pop();
   });
 
@@ -469,9 +546,21 @@ class _ServerPickerState extends State<_ServerPicker> {
               ),
               onChanged: (_) => setState(() {
                 discovered = null;
+                discoveredKey = null;
+                challenged = null;
+                keyInput.clear();
                 error = null;
               }),
             ),
+            if (challenged != null && discovered == null)
+              TextField(
+                controller: keyInput,
+                enabled: !busy,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: const InputDecoration(labelText: '服务器访问密钥'),
+              ),
             const SizedBox(height: 12),
             if (discovered case final server?) ...[
               ListTile(title: Text(server.name), subtitle: Text(server.origin)),
@@ -484,8 +573,20 @@ class _ServerPickerState extends State<_ServerPicker> {
                 onPressed: busy
                     ? null
                     : () => _run(() async {
-                        final s = await host._probe(address.text);
-                        if (mounted) setState(() => discovered = s);
+                        final (server, _, _, key) = await host._inspect(
+                          address.text,
+                          expected: challenged,
+                          suppliedKey:
+                              challenged == null || keyInput.text.isEmpty
+                              ? null
+                              : keyInput.text.trim(),
+                        );
+                        if (mounted)
+                          setState(() {
+                            discovered = server;
+                            discoveredKey = key;
+                            keyInput.clear();
+                          });
                       }),
                 child: Text(busy ? '正在连接…' : '查找服务器'),
               ),

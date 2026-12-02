@@ -31,6 +31,7 @@ services:
       IM_DATABASE_URL: *database
       IM_APP_ID: ${IM_APP_ID:-community}
       IM_INITIAL_ACCESS_MODE: ${IM_INITIAL_ACCESS_MODE:-INVITE}
+      IM_INSTANCE_ACCESS_KEY_SHA256: ${IM_INSTANCE_ACCESS_KEY_SHA256:-}
       IM_SIGNING_KEY: ${IM_SIGNING_KEY:?set a random signing key}
       IM_CLOUD_CONTENT_KEY: ${IM_CLOUD_CONTENT_KEY:?set a random 32-byte hex key}
       IM_MEDIA_ORIGIN: https://${IM_DOMAIN:?set the public hostname}
@@ -40,7 +41,7 @@ services:
       IM_SERVICE_CONFIG_KEY: ${IM_SERVICE_CONFIG_KEY:?set a 32-byte Base64 key}
       IM_SMS_HOURLY_LIMIT: ${IM_SMS_HOURLY_LIMIT:-60}
       IM_SERVICE_CONFIG_TEST_DESTINATIONS: ${IM_SERVICE_CONFIG_TEST_DESTINATIONS:-}
-      IM_PUSH_ENVIRONMENT: production
+      IM_PUSH_ENVIRONMENT: ${IM_PUSH_ENVIRONMENT:-production}
     volumes:
       - attachments:/app/backend/build/local-media
     depends_on:

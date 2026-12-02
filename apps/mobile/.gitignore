@@ -5,3 +5,4 @@
 .metadata
 build/
 android/local.properties
+ios/Flutter/Signing.local.xcconfig

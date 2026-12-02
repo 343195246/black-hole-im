@@ -166,8 +166,13 @@ export class Messages {
           throw fail(403, 'FORBIDDEN', 'Only an authorized MLS committer may claim key packages.');
         }
         const targets = [...targetDevices].sort();
-        const peers = targets.map(id => state.roster.find(row => row.device_id === id));
-        if (peers.some(row => !row) || targets.some(id => state.committed_devices.includes(id))) throw invalid();
+        const roster = new Map(state.roster.map(peer => [peer.device_id, peer]));
+        const committed = new Set(state.committed_devices);
+        const peers = targets.map(id => {
+          const peer = roster.get(id);
+          if (!peer || committed.has(id)) throw invalid();
+          return peer;
+        });
         const fresh = await tx.query(`INSERT INTO im.key_bundle_claims
           (app_id,requester_device_id,claim_id,conversation_id,device_set_version,expires_at,package_kind,target_devices)
           VALUES($1,$2,$3,$4,0,now()+interval '15 minutes',$5,$6) ON CONFLICT DO NOTHING`,
@@ -179,8 +184,8 @@ export class Messages {
         }
         const packages = await claimPackages(tx, app, p.device_id, claim, targets, !!fresh.rowCount);
         return { device_set_version: '0', bundles: peers.map(row => ({
-          device_id: row!.device_id, user_id: row!.user_id, public_identity: row!.public_identity,
-          fingerprint: row!.fingerprint, protocol_version: 1, packages: [packages.get(row!.device_id)!],
+          device_id: row.device_id, user_id: row.user_id, public_identity: row.public_identity,
+          fingerprint: row.fingerprint, protocol_version: 1, packages: [packages.get(row.device_id)!],
         })) };
       }
       const d = await this.direct(tx, p.user_id, conversation);

@@ -308,9 +308,14 @@ class MlsClient {
         throw const MlsException('MLS_INVALID');
       Future<Json?> cached() async =>
           await _store.read('text:$conversationId:$author:$id') as Json?;
+      final position = message['mls_position'] ?? message['position'];
+      Future<bool> rejected() async =>
+          await _store.read('rejected:$conversationId:$position') != null;
+      if (await rejected()) throw const MlsException('MLS_INVALID');
       var row = await cached();
       if (row == null) {
         await _prepare(conversationId);
+        if (await rejected()) throw const MlsException('MLS_INVALID');
         row = await cached();
       }
       if (row == null) throw const MlsException('MLS_PENDING');

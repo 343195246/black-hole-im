@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import http2 from 'node:http2';
 import { test } from 'node:test';
 import { prepareProbe } from '../dist/service-probes.js';
+import { newMessageAlert, prepareApnsProbe, prepareFcmProbe, PushTokenExpired } from '../dist/push-probes.js';
 
 function decodeToken(jwt) {
   const [header, claims, signature] = jwt.split('.');
@@ -44,6 +45,10 @@ test('APNs test signs a sandbox request for the configured bundle and explicit d
         const parsed = JSON.parse(body);
         assert.deepEqual(Object.keys(parsed), ['aps']);
         assert.deepEqual(Object.keys(parsed.aps), ['alert']);
+        if (responseStatus === 410) {
+          assert.deepEqual(parsed.aps.alert, { title: 'Black Hole IM', body: '你有新消息' });
+          assert.ok(Number(headers['apns-expiration']) > Date.now() / 1000);
+        }
         assert.equal(body.includes(recipient), false);
         queueMicrotask(() => {
           stream.emit('response', { ':status': responseStatus });
@@ -59,7 +64,9 @@ test('APNs test signs a sandbox request for the configured bundle and explicit d
   await prepareProbe('apns', settings, key, recipient)();
   responseStatus = 403;
   await assert.rejects(prepareProbe('apns', settings, key, recipient)(), /APNs rejected the test/);
-  assert.equal(destroyed, 2);
+  responseStatus = 410;
+  await assert.rejects(prepareApnsProbe(settings, key, recipient, newMessageAlert, 90)(), PushTokenExpired);
+  assert.equal(destroyed, 3);
 });
 
 test('FCM test exchanges a signed assertion at the fixed Google issuer and targets one device', async t => {
@@ -72,6 +79,7 @@ test('FCM test exchanges a signed assertion at the fixed Google issuer and targe
   const project = { project_id: 'black-hole-test' };
   const recipient = 'test-device:Fcm_token';
   let authorized = true;
+  let unregistered = false;
   const request = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.redirect, 'error');
     if (url === 'https://oauth2.googleapis.com/token') {
@@ -89,6 +97,10 @@ test('FCM test exchanges a signed assertion at the fixed Google issuer and targe
     const { message } = JSON.parse(options.body);
     assert.equal(message.token, recipient);
     assert.equal(message.notification.title, 'Black Hole IM');
+    if (unregistered) {
+      assert.deepEqual(message, { token: recipient, notification: newMessageAlert, android: { ttl: '90s' } });
+      return Response.json({ error: { details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } }, { status: 404 });
+    }
     assert.deepEqual(Object.keys(message).sort(), ['notification', 'token']);
     return Response.json({ name: 'projects/black-hole-test/messages/test' });
   });
@@ -99,4 +111,7 @@ test('FCM test exchanges a signed assertion at the fixed Google issuer and targe
   authorized = false;
   await assert.rejects(prepareProbe('fcm', project, JSON.stringify(account), recipient)(), /Google rejected the credentials/);
   assert.equal(request.mock.callCount(), 3);
+  authorized = true;
+  unregistered = true;
+  await assert.rejects(prepareFcmProbe(project, JSON.stringify(account), recipient, newMessageAlert, 90)(), PushTokenExpired);
 });

@@ -164,6 +164,8 @@ export class Outbox implements OnApplicationBootstrap, OnModuleDestroy {
         DELETE FROM im.sync_stream_items i USING advanced a
         WHERE i.app_id=$1 AND i.user_id=a.user_id AND i.position<=a.min_resume_position`, [app]);
 
+      await tx.query(`DELETE FROM im.notification_deliveries WHERE ctid IN (SELECT ctid FROM im.notification_deliveries
+        WHERE app_id=$1 AND status<>'PENDING' AND expires_at<now()-interval '7 days' LIMIT 1000)`, [app]);
       const { rows } = await tx.query<{ event_id: string }>(`
         SELECT e.event_id FROM im.message_events e
         JOIN im.outbox_events o ON o.app_id=e.app_id AND o.event_id=e.event_id

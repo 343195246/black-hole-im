@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:black_hole_im/api/fixture_attachment.dart';
 
 import 'package:black_hole_im/main.dart';
 import 'package:black_hole_im/api/im_api.dart';
@@ -14,6 +17,10 @@ const secondId = '22345678-1234-1234-1234-123456789abc';
 class _DiscoveryHttp extends HttpOverrides {
   final headers = <(int, String?)>[];
   String secondIdValue = secondId;
+  String? requiredKey;
+  final sentKeys = <String?>[];
+  final urls = <Uri>[];
+  Uint8List? blob;
   JsonObject Function(Uri url, JsonObject body)? handle;
   @override
   HttpClient createHttpClient(SecurityContext? context) => _Client(this);
@@ -40,6 +47,8 @@ class _Headers implements HttpHeaders {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
+  @override
+  String? value(String name) => values[name.toLowerCase()] as String?;
 }
 
 class _Request implements HttpClientRequest {
@@ -54,6 +63,19 @@ class _Request implements HttpClientRequest {
   @override
   Future<HttpClientResponse> close() async {
     owner.headers.add((url.port, headers.values['x-im-instance'] as String?));
+    final access = headers.value('X-IM-Access-Key');
+    owner.sentKeys.add(access);
+    owner.urls.add(url);
+    if (url.path.startsWith('/v1/media/blob/') && owner.blob != null)
+      return _Response.binary(owner.blob!);
+    if (owner.requiredKey != null && access != owner.requiredKey)
+      return _Response(
+        jsonEncode({
+          'error': {'code': 'INSTANCE_KEY_REQUIRED'},
+        }),
+        401,
+        owner.secondIdValue,
+      );
     if (owner.handle case final respond?) {
       final body = _buffer.isEmpty
           ? <String, dynamic>{}
@@ -67,6 +89,7 @@ class _Request implements HttpClientRequest {
           'instance_id': first ? firstId : owner.secondIdValue,
           'name': first ? '社区 A' : '社区 B',
           'access_mode': 'PUBLIC',
+          if (owner.requiredKey != null) 'device_proof': 'ED25519_V1',
         },
       }),
     );
@@ -77,17 +100,23 @@ class _Request implements HttpClientRequest {
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
-  _Response(this.json);
-  final String json;
+  _Response(String json, [this.statusCode = 200, String? id])
+    : bytes = utf8.encode(json) {
+    if (id != null) headers.set('X-IM-Instance', id);
+  }
+  _Response.binary(this.bytes) : statusCode = 200;
+  final List<int> bytes;
   @override
-  int get statusCode => 200;
+  final int statusCode;
+  @override
+  final _Headers headers = _Headers();
   @override
   StreamSubscription<List<int>> listen(
     void Function(List<int>)? onData, {
     Function? onError,
     void Function()? onDone,
     bool? cancelOnError,
-  }) => Stream.value(utf8.encode(json)).listen(
+  }) => Stream.value(bytes).listen(
     onData,
     onError: onError,
     onDone: onDone,
@@ -98,6 +127,83 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
 }
 
 void main() {
+  test('private media requests use the bound origin and reject foreign download links before connecting', () async {
+    final http = _DiscoveryHttp();
+    final key = 'K' * 43;
+    final api = ImApi(
+      baseUri: Uri.parse('https://example.test'),
+      allowFixture: false,
+      signedDevices: true,
+      instanceId: firstId,
+      accessKey: key,
+      client: _Client(http),
+    );
+    addTearDown(api.close);
+    final contents = Uint8List.fromList([4, 5, 6]);
+    final sealed = await sealFixtureAttachment(contents, 'test.bin');
+    final descriptor = FixtureAttachment.fromPayload(
+      attachmentMarker + jsonEncode({...sealed.metadata, 'id': 'blob'}),
+      ['blob'],
+    )!;
+    var link = 'https://example.test/v1/media/blob/download/test';
+    http.blob = sealed.bytes;
+    http.handle = (url, body) => {'download_url': link};
+    const session = Session('t', 'd', DeviceStatus.active);
+    expect(await api.downloadFixtureAttachment(session, descriptor), contents);
+    expect(http.sentKeys, [key, key]);
+    http.urls.clear();
+    link = 'https://other.test/v1/media/blob/download/test';
+    await expectLater(
+      api.downloadFixtureAttachment(session, descriptor),
+      throwsA(
+        isA<ImApiError>().having((e) => e.code, 'code', 'INVALID_RESPONSE'),
+      ),
+    );
+    expect(http.urls.single.host, 'example.test');
+  });
+
+  testWidgets(
+    'private instance key follows a verified challenge and stays on its stored identity',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final prior = HttpOverrides.current;
+      final api = _DiscoveryHttp()..requiredKey = 'K' * 43;
+      HttpOverrides.global = api;
+      addTearDown(() => HttpOverrides.global = prior);
+      const app = BlackHoleApp();
+      await tester.pumpWidget(app);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '服务器地址'),
+        'https://community.test:9012',
+      );
+      await tester.tap(find.text('查找服务器'));
+      await tester.pumpAndSettle();
+      expect(api.sentKeys, [null]);
+      await tester.enterText(
+        find.widgetWithText(TextField, '服务器访问密钥'),
+        api.requiredKey!,
+      );
+      await tester.tap(find.text('查找服务器'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('连接服务器'));
+      await tester.pumpAndSettle();
+      expect(api.sentKeys, [
+        null,
+        null,
+        api.requiredKey,
+        null,
+        api.requiredKey,
+      ]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      api.sentKeys.clear();
+      api.secondIdValue = firstId;
+      await tester.pumpWidget(app);
+      await tester.pumpAndSettle();
+      expect(api.sentKeys, [null]);
+      expect(find.text('此地址的服务器身份已更改，连接已停止。'), findsOneWidget);
+    },
+  );
   test(
     'scoped room links reject other servers before disclosing the invite',
     () {

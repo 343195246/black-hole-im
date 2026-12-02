@@ -43,10 +43,10 @@ const Path = createParamDecorator((_data, context) => {
   return req.path.split('/').map(decodeURIComponent).join('/');
 });
 
-async function decodeJson<T>(req: Request, decode: (value: unknown) => T) {
+async function decodeJson<T>(req: Request, decode: (value: unknown) => T, limit = payloadLimit) {
   let raw: Buffer;
   try {
-    raw = await readRawBody(req, { limit: payloadLimit, length: req.headers['content-length'] });
+    raw = await readRawBody(req, { limit, length: req.headers['content-length'] });
   } catch (error) {
     if (error && typeof error === 'object' && 'status' in error && error.status === 413) {
       throw fail(413, 'PAYLOAD_TOO_LARGE', 'Payload too large.');
@@ -58,6 +58,10 @@ async function decodeJson<T>(req: Request, decode: (value: unknown) => T) {
 
 const JsonBody = createParamDecorator((decode: Parameters<typeof requestBody>[1], context) =>
   decodeJson(context.switchToHttp().getRequest<Request>(), decode));
+
+// A single atomic MLS commit may include a multi-device group's full Welcome tree.
+const MlsCommitBody = createParamDecorator((_data, context) =>
+  decodeJson(context.switchToHttp().getRequest<Request>(), commitInput, 4 * 1024 * 1024));
 
 @Injectable()
 class SessionGuard implements CanActivate {
@@ -547,7 +551,7 @@ class MlsController {
   }
 
   @Post('commits') @HttpCode(200)
-  commit(@User() p: Principal, @Param('id') id: string, @JsonBody(commitInput) body: ReturnType<typeof commitInput>) {
+  commit(@User() p: Principal, @Param('id') id: string, @MlsCommitBody() body: ReturnType<typeof commitInput>) {
     return this.relay.commit(p, id, body);
   }
 
@@ -774,7 +778,7 @@ class StatusController {
     const { rows } = await this.db.pool.query(
       'SELECT instance_id,name,access_mode FROM im.applications WHERE id=$1', [this.config.app]);
     if (!rows.length) throw unavailable();
-    return { ...rows[0], ...(this.config.production ? { device_proof: 'ED25519_V1', encryption_protocols: ['MLS_1'] } : {}) };
+    return { ...rows[0], ...(this.config.production ? { connection_mode: this.config.connectionMode, device_proof: 'ED25519_V1', encryption_protocols: ['MLS_1'] } : {}) };
   }
 
   @Get('healthz')
@@ -782,6 +786,7 @@ class StatusController {
   async health() {
     const probe = { text: 'SELECT 1', query_timeout: 2000 };
     await this.db.pool.query(probe);
+    if (this.config.connectionMode === 'KEY') return { data: { status: 'ok', fixture_mode: false } };
     return { data: {
       service: 'black-hole-im', app_id: this.config.app, status: 'ok', fixture_mode: !this.config.production,
       ...(this.config.production ? {} : { fixture_profile: this.config.profile }),

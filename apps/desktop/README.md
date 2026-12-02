@@ -6,7 +6,11 @@ Electron Windows 客户端的首轮联调实现。提供短信注册、密码登
 
 点击窗口右上角的服务器名称，输入 HTTPS 地址。核对域名、实例 UUID 和注册方式后，选择「在新窗口打开」。每个已打开的服务器拥有独立的实时连接和窗口，切换服务器会聚焦已有窗口。设备身份、授权会话、离线待发和缓存按服务来源及实例隔离。在原地址部署新实例后，先核对新的 UUID，再单独添加。
 
+启用共享密钥的实例会在连接时要求输入部署者提供的 43 字符访问密钥。客户端按 HTTPS 来源和实例 UUID 使用 Windows 安全存储保存密钥。部署者轮换密钥后，可在服务器选择器中选择该实例重新输入。实例访问密钥用于连接服务；配置了邀请注册的实例另需注册邀请码。
+
 在支持 MLS 的生产实例中，客户端为新单聊、群组和频道创建端到端加密会话。设备在本机生成 Ed25519 密钥，私钥由 Windows 安全存储保护。首次通信及成员设备变动时，通过另一可信渠道比对完整指纹。设备持有人可在「设置 → 本机设备指纹」查看自己的指纹，参与者在会话标题栏的「核验设备」逐项确认。群组和频道变更成员后，需有获授权的管理设备上线处理加密成员更新。现有云会话仍以云聊天标注。
+
+桌面端可在离线状态查看已同步到本机的云会话和 MLS 会话。系统加密缓存保存最近最多 100 个会话的历史页面，每页最多 50 条。已同步的撤回、删除、离开会话会更新离线缓存，退出账号会清除该账号的离线视图。
 
 ## 构建 Windows 客户端
 
@@ -19,9 +23,11 @@ npm --prefix apps/desktop run package:windows
 
 命令在 `apps/desktop/out/` 创建独立目录，其中包含 `BlackHoleIM.exe`、Electron 运行时、Protobuf 契约、MLS 工作进程和 OpenMLS 动态库。分发整个目录。开发环境连接生产实例时，可运行 `npm --prefix apps/desktop run build:mls` 构建相同工作进程。
 
+正式签名构建使用已获授权并带私钥的 Windows 代码签名证书。在构建进程中设置 `BH_WINDOWS_SIGNING_CERT_THUMBPRINT`（证书指纹）和 `BH_WINDOWS_TIMESTAMP_URL`（签名机构的 HTTPS 时间戳地址），运行 `npm --prefix apps/desktop run package:windows:signed`。脚本签署并验证主程序、MLS 工作进程和 OpenMLS 动态库，再生成覆盖整个发布目录的签名文件目录 `.cat`。将生成的 `.cat` 与对应目录一同分发，使用 `Get-AuthenticodeSignature` 核对签名和 `Test-FileCatalog` 核对目录内容。开发构建会明确显示其签名状态。
+
 ## 验证生产加密收发
 
-Windows 下构建后端及 MLS 工作进程，为专用本地 PostgreSQL 数据库运行迁移。设置 `IM_DATABASE_URL`、`IM_TEST_TLS_CERT`、`IM_TEST_TLS_KEY` 及 `NODE_EXTRA_CA_CERTS`。测试证书需覆盖 `127.0.0.1`，最后一个变量指向签发证书的 CA。用以下命令在独立的临时实例中验收签名登录、设备互信、单聊与群组收发、频道发布权限、附件加密以及服务端密文存储。测试会在指定数据库中创建合成账号及消息。
+Windows 下构建后端及 MLS 工作进程，为专用本地 PostgreSQL 数据库运行迁移。设置 `IM_DATABASE_URL`、`IM_TEST_TLS_CERT`、`IM_TEST_TLS_KEY` 及 `NODE_EXTRA_CA_CERTS`。测试证书需覆盖 `127.0.0.1`，最后一个变量指向签发证书的 CA。用以下命令在独立的临时实例中验收签名登录、设备互信、单聊与群组收发、频道发布权限、附件加密、服务端密文存储、访问密钥保护的 HTTPS 和 WSS，以及重启后的离线历史与撤回、退出后的清理。测试会在指定数据库中创建合成账号及消息。
 
 ```powershell
 node apps/desktop/scripts/smoke-mls.mjs

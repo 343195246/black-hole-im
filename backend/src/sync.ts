@@ -28,6 +28,16 @@ export class Sync {
       await tx.query('INSERT INTO im.sync_stream_items(app_id,user_id,position,event_id) VALUES($1,$2,$3,$4)', [app, user, last_position, id]);
     }
     await tx.query('INSERT INTO im.outbox_events(app_id,event_id) VALUES($1,$2)', [app, id]);
+    if (kind === 'message.receive' && this.config.production) {
+      await tx.query(`INSERT INTO im.notification_deliveries(app_id,event_id,device_id,registration_version,expires_at)
+        SELECT r.app_id,$2,r.device_id,r.version,now()+interval '10 minutes'
+        FROM im.device_push_registrations r JOIN im.user_devices d ON d.app_id=r.app_id AND d.id=r.device_id
+        JOIN im.messages m ON m.app_id=r.app_id AND m.id=$3
+        JOIN im.conversation_user_state u ON u.app_id=m.app_id AND u.conversation_id=m.conversation_id AND u.user_id=d.user_id
+        WHERE r.app_id=$1 AND r.disabled_at IS NULL AND d.status='ACTIVE' AND d.user_id=ANY($4::text[])
+          AND d.user_id<>m.sender_user_id AND NOT u.muted AND r.provider IN ('APNS','FCM')
+        ON CONFLICT DO NOTHING`, [app, id, target, users]);
+    }
     await tx.query("SELECT pg_notify($1,'ready')", [outboxChannel(app)]);
   }
 

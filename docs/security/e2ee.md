@@ -20,7 +20,7 @@ Flutter 客户端和 Electron 主进程的本地 worker 使用同一个 Dart 包
 4. 正文和附件描述在设备上加密。受认证的应用载荷绑定实例、会话、代次、请求 ID、作者设备和附件 ID。收件设备按事件顺序解密并将明文保存在本机加密日志中；回放历史时核对服务端投影的发送者与附件。发件设备在有歧义的网络错误后重发已保存的密文，服务端按设备和请求 ID 去重。
 5. 移除成员后须推进代次，再发出的消息仅向新名单投递。恢复前已下载的明文副本仍可从原设备读取。重新加入的设备接收新 Welcome，并从重新加入时的位置开始同步。实例备份只包含密文、公开公钥包和投递状态，设备的私钥和加密数据库恢复依赖客户端。
 
-本地集成验证使用两台独立的原生客户端和真实 HTTP 服务。将指向本机 PostgreSQL 测试数据库的 `IM_DATABASE_URL` 写入单独的环境文件。从仓库根目录运行 `npm --prefix backend run db:init -- --env-file <环境文件绝对路径>` 构建服务并迁移指定数据库。进入 `packages/mls_client` 运行 `dart pub get` 和 `dart build cli --target=bin/worker.dart`，再回到根目录运行 `node --env-file=<环境文件绝对路径> --test tests/integration/mls.test.mjs`。测试默认使用 Windows x64 构建目录，其他平台可通过 `IM_TEST_MLS_WORKER` 和 `IM_TEST_MLS_LIBRARY` 指定可执行文件和动态库路径。[原生集成测试](../../tests/integration/mls.test.mjs)
+本地集成验证使用两台独立的原生客户端和真实 HTTP 服务。将指向本机 PostgreSQL 测试数据库的 `IM_DATABASE_URL` 写入单独的环境文件。从仓库根目录运行 `npm --prefix backend run db:init -- --env-file <环境文件绝对路径>` 构建服务并迁移指定数据库。运行 `npm --prefix tests/integration ci` 安装集成测试所用的契约校验工具。进入 `packages/mls_client` 运行 `dart pub get` 和 `dart build cli --target=bin/worker.dart`，再回到根目录运行 `node --env-file=<环境文件绝对路径> --test tests/integration/mls.test.mjs`。测试默认使用 Windows x64 构建目录，其他平台可通过 `IM_TEST_MLS_WORKER` 和 `IM_TEST_MLS_LIBRARY` 指定可执行文件和动态库路径。[原生集成测试](../../tests/integration/mls.test.mjs)
 
 ## 设备身份与密钥生命周期
 

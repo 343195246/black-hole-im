@@ -1,8 +1,9 @@
 import { Injectable, Module } from '@nestjs/common';
+import { newMessageAlert, prepareApnsProbe, prepareFcmProbe } from './push-probes.js';
 import bcrypt from 'bcryptjs';
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
-import { Database, FixtureConfig, fail, first, invalid, missing, required, unauthorized, type Queryable } from './core.js';
+import { Database, FixtureConfig, fail, first, invalid, missing, required, unauthorized, unavailable, type Queryable } from './core.js';
 import { normalizeSettings, prepareProbe, prepareVerificationDelivery, serviceKinds, type ServiceKind, type Settings } from './service-probes.js';
 
 const cookieName = 'im_service_config_session';
@@ -39,6 +40,16 @@ export class ServiceConfigAdmin {
   constructor(private readonly db: Database, private readonly config: FixtureConfig) {}
 
   private get app() { return this.config.app; }
+
+  async notifyDevice(provider: string, recipient: string, environment: string, ttlSeconds: number) {
+    const kind = provider.toLowerCase();
+    if (kind !== 'apns' && kind !== 'fcm') throw unavailable();
+    const row = await first<Revision>(this.db.pool,
+      'SELECT revision,settings,credential FROM im.service_config_revisions WHERE app_id=$1 AND kind=$2 AND active', [this.app, kind]);
+    if (!row || (kind === 'apns' && row.settings.environment !== environment)) throw unavailable();
+    const deliver = kind === 'apns' ? prepareApnsProbe : prepareFcmProbe;
+    await deliver(row.settings, this.readCredential(kind, row), recipient, newMessageAlert, ttlSeconds)();
+  }
 
   async deliverCode(kind: 'sms' | 'smtp', recipient: string, code: string) {
     const row = await first<Revision>(this.db.pool,

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Database, Tokens } from '../../backend/dist/core.js';
 import { Identity } from '../../backend/dist/identity.js';
 
-test('self-hosted account registration, signed devices, and instance isolation', { timeout: 60000 }, async t => {
+for (const privateAccess of [false, true]) test('self-hosted accounts and devices with ' + (privateAccess ? 'key' : 'public') + ' access', { timeout: 60000 }, async t => {
   const config = { app: 'hosted-' + randomUUID(), database: process.env.IM_DATABASE_URL, signingKey: randomUUID(),
     production: true, initialAccessMode: 'PUBLIC', profile: 'strict', smsHourlyLimit: 60 };
   assert.ok(config.database && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(config.database).hostname),
@@ -17,7 +17,10 @@ test('self-hosted account registration, signed devices, and instance isolation',
   const env = { ...process.env, NODE_ENV: 'production', IM_APP_ID: config.app, IM_SIGNING_KEY: config.signingKey,
     IM_CLOUD_CONTENT_KEY: randomBytes(32).toString('hex'), IM_MEDIA_ORIGIN: 'https://community.example',
     IM_ADDR: '127.0.0.1:0', IM_INITIAL_ACCESS_MODE: 'PUBLIC' };
-  for (const key of ['IM_DEV_FIXTURES', 'IM_DEV_SMS_CODE', 'IM_DEV_RECOVERY_MAIL_CODE']) delete env[key];
+  const key = randomBytes(32).toString('base64url');
+  const access = privateAccess ? { 'X-IM-Access-Key': key } : {};
+  env.IM_INSTANCE_ACCESS_KEY_SHA256 = privateAccess ? createHash('sha256').update(key).digest('hex') : '';
+  for (const name of ['IM_DEV_FIXTURES', 'IM_DEV_SMS_CODE', 'IM_DEV_RECOVERY_MAIL_CODE']) delete env[name];
   const server = spawn(process.execPath, ['dist/main.js', '--production'], {
     cwd: fileURLToPath(new URL('../../backend/', import.meta.url)), env,
   });
@@ -31,14 +34,15 @@ test('self-hosted account registration, signed devices, and instance isolation',
   assert.ok(origin);
   const health = await (await fetch(origin + '/healthz')).json();
   assert.equal(health.data.fixture_mode, false);
-  const { data: instance } = await (await fetch(origin + '/v1/instance')).json();
+  const { data: instance } = await (await fetch(origin + '/v1/instance', { headers: access })).json();
+  assert.equal(instance.connection_mode, privateAccess ? 'KEY' : 'PUBLIC');
   assert.equal(instance.device_proof, 'ED25519_V1');
-  const wrongInstance = await fetch(origin + '/v1/instance', { headers: { 'X-IM-Instance': randomUUID() } });
+  const wrongInstance = await fetch(origin + '/v1/instance', { headers: { ...access, 'X-IM-Instance': randomUUID() } });
   assert.equal(wrongInstance.status, 409);
-  async function upgrade(pin) {
+  async function upgrade(pin, keyHeaders = access) {
     return new Promise((resolve, reject) => {
       const request = get(origin + '/v1/ws?instance_id=' + pin, { headers: {
-        Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+        ...keyHeaders, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
         'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
       } });
       request.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
@@ -48,9 +52,18 @@ test('self-hosted account registration, signed devices, and instance isolation',
   }
   assert.equal(await upgrade(randomUUID()), 409);
   assert.equal(await upgrade(instance.instance_id), 101);
+  if (privateAccess) {
+    for (const path of ['instance', 'auth/login', 'media/blob/download/example', 'conversations']) {
+      const response = await fetch(origin + '/v1/' + path, { headers: { 'X-IM-Access-Key': 'wrong' } });
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get('x-im-instance'), instance.instance_id);
+      assert.equal((await response.json()).error.code, 'INSTANCE_KEY_REQUIRED');
+    }
+    assert.equal(await upgrade(instance.instance_id, {}), 401);
+  }
   async function api(path, body, status, session, method = 'POST') {
     const res = await fetch(origin + '/v1/' + path, { method, headers: {
-      'X-IM-Instance': instance.instance_id, 'Content-Type': 'application/json',
+      ...access, 'X-IM-Instance': instance.instance_id, 'Content-Type': 'application/json',
       ...(session ? { authorization: 'Bearer ' + session.access_token } : {}),
     }, body: JSON.stringify(body) });
     const json = await res.json();
