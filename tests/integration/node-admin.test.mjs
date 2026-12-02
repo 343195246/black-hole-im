@@ -9,7 +9,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const backend = fileURLToPath(new URL('../../backend/', import.meta.url));
-const bcrypt = createRequire(new URL('../../backend/package.json', import.meta.url))('bcryptjs');
+const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url));
+const bcrypt = backendRequire('bcryptjs');
+const { Client } = backendRequire('pg');
 
 async function startNode(t, database, mediaUrl, passwordHash) {
   const app = 'node-admin-' + randomUUID();
@@ -47,11 +49,16 @@ async function signIn(node, password) {
   return { cookie: result.cookie, 'X-CSRF-Token': result.data.csrf_token };
 }
 
-async function register(node, username, phone) {
+async function createAccount(node, username, phone) {
   const sms = await node.request('auth/sms-verifications', { method: 'POST', status: 202, body: { phone_number: phone } });
   const password = randomUUID();
   const { data: account } = await node.request('auth/register', { method: 'POST', status: 201, body: {
     verification_id: sms.data.verification_id, verification_code: '012345', username, password } });
+  return { id: account.user_id, password };
+}
+
+async function register(node, username, phone) {
+  const { id, password } = await createAccount(node, username, phone);
   const login = await node.request('auth/login', { method: 'POST', body: { username_or_phone: phone, password, device_name: 'test' } });
   const { device_id, access_token, refresh_token } = login.data;
   const headers = { authorization: 'Bearer ' + access_token };
@@ -60,7 +67,7 @@ async function register(node, username, phone) {
     public_identity: randomBytes(32).toString('base64'),
     device_proof: { challenge_id: challenge.data.challenge_id, payload: challenge.data.nonce },
   } });
-  return { id: account.user_id, headers, refresh_token, password };
+  return { id, headers, refresh_token, password };
 }
 
 test('channel administration operates only on local channels and preserves published history', { timeout: 90000 }, async t => {
@@ -141,6 +148,65 @@ test('channel administration operates only on local channels and preserves publi
   await create(a, adminA, alice, 'Disabled account', 403);
 });
 
+test('node administrator manages local groups with protocol-specific settings and enforced member rights', { timeout: 90000 }, async t => {
+  const database = process.env.IM_DATABASE_URL;
+  assert.ok(database && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname));
+  const password = randomUUID();
+  const hash = await bcrypt.hash(password, 10);
+  const [a, b] = await Promise.all([startNode(t, database, '', hash), startNode(t, database, '', hash)]);
+  const admin = await signIn(a, password);
+  const [owner, member, foreign] = await Promise.all([register(a, 'GroupOwner', '+12025550123'),
+    register(a, 'GroupReader', '+12025550124'), register(b, 'GroupOwner', '+12025550123')]);
+  const path = 'admin/node/groups';
+  const create = (owner_id, status = 201) => a.request(path, { method: 'POST', headers: admin, body: { name: 'Private group', owner_id }, status });
+  const update = (id, body, status = 200) => a.request(path + '/' + id, { method: 'PATCH', headers: admin, body, status });
+  const room = async (node, user, type, encryption_mode) => (await node.request('groups', { method: 'POST', headers: user.headers,
+    body: { type, encryption_mode, name: 'Test room' }, status: 201 })).data;
+  const local = await room(a, owner, 'GROUP', 'CLOUD');
+  const channel = await room(a, owner, 'CHANNEL', 'CLOUD');
+  const legacy = await room(a, owner, 'GROUP', 'E2EE');
+  const other = await room(b, foreign, 'GROUP', 'CLOUD');
+  const offline = await createAccount(a, 'OfflineOwner', '+12025550125');
+  const provisioned = (await create(offline.id)).data;
+  assert.equal(provisioned.crypto_protocol, 'MLS_1');
+  assert.equal(provisioned.owner_id, offline.id);
+  assert.equal(provisioned.member_count, 1);
+  assert.equal(provisioned.public_name, null);
+  assert.equal(provisioned.members_can_send, true);
+  assert.equal('publishing_paused' in provisioned, false);
+  const one = (await a.request(path + '?limit=1', { headers: admin })).data;
+  const rest = (await a.request(path + '?after=' + one.next_cursor, { headers: admin })).data;
+  assert.deepEqual([...one.items, ...rest.items].map(x => x.group_id), [local.group_id, legacy.group_id, provisioned.group_id].sort());
+  await b.request(path, { headers: admin, status: 401 });
+  await a.request(path, { headers: owner.headers, status: 401 });
+  await a.request(path, { method: 'POST', headers: { cookie: admin.cookie }, body: { owner_id: owner.id, name: 'Denied' }, status: 403 });
+  await a.request(path + '?app_id=' + b.app, { headers: admin, status: 400 });
+  await create(foreign.id, 404);
+  await update(other.group_id, { name: 'Wrong node' }, 404);
+  await update(channel.group_id, { name: 'Wrong kind' }, 404);
+  await update(local.group_id, { publishing_paused: true }, 400);
+  assert.equal((await update(legacy.group_id, { description: 'Retained' })).data.crypto_protocol, null);
+  assert.equal((await update(legacy.group_id, { public_name: 'unsupported' }, 409)).data.code, 'PROTOCOL_UNSUPPORTED');
+  await a.request('admin/node/users/' + owner.id, { method: 'PATCH', headers: admin, body: { can_create_groups: false } });
+  await create(owner.id, 403);
+
+  const updated = (await update(local.group_id, { name: 'Town group', public_name: 'town_group', members_can_send: false })).data;
+  assert.equal(updated.members_can_send, false);
+  assert.deepEqual((await a.request(path + '?search=%40town_group', { headers: admin })).data.items, [updated]);
+  await update(provisioned.group_id, { public_name: 'town_group' }, 409);
+  await a.request('groups/' + local.group_id + '/join', { method: 'POST', headers: member.headers });
+  const post = (user, status) => a.request('messages', { method: 'POST', headers: user.headers, status,
+    body: { conversation_id: local.conversation_id, client_message_id: randomUUID(), protocol_version: 1, encryption_mode: 'CLOUD', cloud_content: 'Group post' } });
+  await post(member, 403);
+  await post(owner, 201);
+  await update(local.group_id, { members_can_send: true, join_approval: true });
+  await post(member, 201);
+  const detail = (await a.request('groups/' + local.group_id, { headers: member.headers })).data;
+  assert.equal(detail.join_approval, true);
+  assert.equal(detail.member_count, 2);
+  assert.equal((await update(local.group_id, { public_name: '' })).data.public_name, null);
+});
+
 test('node administrator controls local accounts and active calls independently of another node', { timeout: 90000 }, async t => {
   const database = process.env.IM_DATABASE_URL;
   assert.ok(database && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname));
@@ -211,6 +277,7 @@ test('node administrator controls local accounts and active calls independently 
   assert.notEqual((await start(a, alice, groupA, 'VIDEO')).id, callA.id);
 
   await patch({ account_enabled: false });
+  assert.equal((await a.request(users + '?search=owner', { headers: adminA })).data.items[0].account_enabled, false);
   await a.request('conversations', { headers: alice.headers, status: 401 });
   await a.request('auth/refresh', { method: 'POST', status: 401, body: { refresh_token: alice.refresh_token } });
   const login = { username_or_phone: phone, password: alice.password, device_name: 'again' };
@@ -220,4 +287,19 @@ test('node administrator controls local accounts and active calls independently 
   await patch({ account_enabled: true });
   await a.request('conversations', { headers: alice.headers, status: 401 });
   await a.request('auth/login', { method: 'POST', body: login });
+
+  const db = new Client({ connectionString: database });
+  await db.connect();
+  try {
+    await db.query('UPDATE im.users SET account_enabled=false,test_archived_at=now() WHERE app_id=$1 AND id=$2', [a.app, alice.id]);
+  } finally { await db.end(); }
+  const queryUsers = async (node, headers, query) => (await node.request(users + query, { headers })).data.items;
+  assert.deepEqual(await queryUsers(a, adminA, '?search=owner'), []);
+  const archive = await queryUsers(a, adminA, '?scope=archived&search=owner');
+  assert.deepEqual(archive.map(row => [row.user_id, row.account_enabled]), [[alice.id, false]]);
+  assert.ok(Number.isFinite(Date.parse(archive[0].test_archived_at)));
+  assert.deepEqual(await queryUsers(b, adminB, '?scope=archived'), []);
+  await a.request(users + '?scope=anything', { headers: adminA, status: 400 });
+  await patch({ account_enabled: true }, 404);
+  await a.request('auth/login', { method: 'POST', body: login, status: 401 });
 });

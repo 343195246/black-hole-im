@@ -23,6 +23,8 @@ npm --prefix frontend run dev
 
 「频道管理」沿用本节点的配置管理员会话，入口为 `?mode=live&section=channels`。可搜索频道、为本节点账号创建加密频道，以及修改频道资料、加入审批和发布状态。[频道管理操作说明](../docs/engineering/self-hosting.md#管理本节点的频道)
 
+「群组管理」入口为 `?section=groups`，可查看普通群组、为本地账号建群，以及调整群资料、加入方式和普通成员发言权限。[群组管理操作说明](../docs/engineering/self-hosting.md#管理本节点的群组)
+
 ## 验证和构建
 
 ```powershell

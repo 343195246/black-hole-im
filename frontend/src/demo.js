@@ -89,9 +89,46 @@ const nodeChannels = [
   group_id, conversation_id: 'conv_' + group_id, name, description: '', public_name, join_approval: false,
   publishing_paused, encryption_mode, owner_id: 'u_' + owner_username, owner_username, member_count,
 }));
+const nodeGroups = [
+  { group_id: 'grp_garden', conversation_id: 'conv_garden', name: '花园交流', description: '', public_name: 'garden',
+    join_approval: true, members_can_send: true, encryption_mode: 'E2EE', crypto_protocol: 'MLS_1',
+    owner_id: 'u_bamboo', owner_username: 'bamboo', member_count: 8 },
+];
+let nextRoomId = 1;
+
+function listRooms(rooms, search, after) {
+  const query = search.trim().toLowerCase();
+  const matches = rooms.filter(row => row.group_id > (after || '') && (!query || row.group_id === query ||
+    row.name.toLowerCase().includes(query) || row.public_name?.includes(query.replace(/^@/, ''))))
+    .sort((a, b) => a.group_id.localeCompare(b.group_id));
+  return { items: matches.slice(0, 25).map(row => ({ ...row })), next_cursor: matches.length > 25 ? matches[24].group_id : null };
+}
+
+function createRoom(rooms, { name, description = '', owner_id }, permission, settings) {
+  const owner = nodeUsers.find(user => user.user_id === owner_id);
+  if (!owner) throw new ApiError(404);
+  if (!owner.account_enabled || !owner[permission]) throw new ApiError(403);
+  const id = 'demo' + nextRoomId++;
+  const room = { group_id: 'grp_' + id, conversation_id: 'conv_' + id, name, description, public_name: null,
+    join_approval: false, encryption_mode: 'E2EE', owner_id, owner_username: owner.username, member_count: 1, ...settings };
+  rooms.push(room);
+  return { ...room };
+}
+
+function updateRoom(rooms, id, changes) {
+  const room = rooms.find(item => item.group_id === id);
+  if (!room) throw new ApiError(404);
+  if (changes.public_name && [...nodeGroups, ...nodeChannels].some(item => item !== room && item.public_name === changes.public_name)) {
+    throw new ApiError(409);
+  }
+  Object.assign(room, changes);
+  room.public_name ||= null;
+  return { ...room };
+}
 
 export const demoNodeAdmin = {
-  async users(search, after) {
+  async users(search, after, signal, scope) {
+    if (scope === 'archived') return { items: [], next_cursor: null };
     const query = search.toLowerCase();
     const matches = nodeUsers.filter(user => user.user_id > (after || '') && (user.user_id === search ||
       [user.username, user.display_name].some(value => value.toLowerCase().includes(query))));
@@ -103,33 +140,12 @@ export const demoNodeAdmin = {
     Object.assign(user, changes);
     return { ...user };
   },
-  async channels(search, after) {
-    const query = search.trim().toLowerCase();
-    const matches = nodeChannels.filter(row => row.group_id > (after || '') && (!query || row.group_id === query ||
-      row.name.toLowerCase().includes(query) || row.public_name?.includes(query.replace(/^@/, ''))))
-      .sort((a, b) => a.group_id.localeCompare(b.group_id));
-    return { items: matches.slice(0, 25).map(row => ({ ...row })), next_cursor: matches.length > 25 ? matches[24].group_id : null };
-  },
-  async createChannel({ name, description = '', owner_id }) {
-    const owner = nodeUsers.find(user => user.user_id === owner_id);
-    if (!owner) throw new ApiError(404);
-    if (!owner.account_enabled || !owner.can_create_channels) throw new ApiError(403);
-    const id = 'demo' + (nodeChannels.length + 1);
-    const row = { group_id: 'grp_' + id, conversation_id: 'conv_' + id, name, description, public_name: null,
-      join_approval: false, publishing_paused: false, encryption_mode: 'E2EE', owner_id, owner_username: owner.username, member_count: 1 };
-    nodeChannels.push(row);
-    return { ...row };
-  },
-  async updateChannel(id, changes) {
-    const row = nodeChannels.find(item => item.group_id === id);
-    if (!row) throw new ApiError(404);
-    if (changes.public_name && nodeChannels.some(item => item.group_id !== id && item.public_name === changes.public_name)) {
-      throw new ApiError(409);
-    }
-    Object.assign(row, changes);
-    row.public_name ||= null;
-    return { ...row };
-  },
+  async groups(search, after) { return listRooms(nodeGroups, search, after); },
+  async createGroup(input) { return createRoom(nodeGroups, input, 'can_create_groups', { members_can_send: true, crypto_protocol: 'MLS_1' }); },
+  async updateGroup(id, changes) { return updateRoom(nodeGroups, id, changes); },
+  async channels(search, after) { return listRooms(nodeChannels, search, after); },
+  async createChannel(input) { return createRoom(nodeChannels, input, 'can_create_channels', { publishing_paused: false }); },
+  async updateChannel(id, changes) { return updateRoom(nodeChannels, id, changes); },
   async calls() { return { calls_allowed: callsAllowed, media_configured: true, enabled: callsAllowed }; },
   async updateCalls(allowed) { callsAllowed = allowed; return this.calls(); },
 };

@@ -22,7 +22,7 @@ import { MlsRelay, MlsRelayModule, commitInput, mlsMessageInput } from './mls-re
 import { Groups, GroupsModule } from './groups.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
 import { NodeAccounts } from './node-accounts.js';
-import { NodeChannels } from './node-channels.js';
+import { NodeRooms } from './node-rooms.js';
 import { packageInput, packageTargets } from './key-packages.js';
 import { PushModule, PushRegistration } from './push.js';
 import { Reports, ReportsModule } from './reports.js';
@@ -695,20 +695,19 @@ const nodeUserInput = fields({
   account_enabled: permissionFlag, can_create_groups: permissionFlag, can_create_channels: permissionFlag,
 });
 const nodeCallsInput = fields({ calls_allowed: strictBoolean });
-const channelText = (value: unknown) => {
+const roomText = (value: unknown) => {
   if (typeof value !== 'string') throw invalid();
   return value;
 };
-const optionalChannelText = (value: unknown) => value === undefined ? undefined : channelText(value);
-const createChannelInput = fields({ name: channelText, description: optionalChannelText, owner_id: channelText });
-const updateChannelInput = fields({
-  name: optionalChannelText, description: optionalChannelText, public_name: optionalChannelText,
-  join_approval: permissionFlag, publishing_paused: permissionFlag,
-});
+const optionalRoomText = (value: unknown) => value === undefined ? undefined : roomText(value);
+const createRoomInput = fields({ name: roomText, description: optionalRoomText, owner_id: roomText });
+const roomMetadata = { name: optionalRoomText, description: optionalRoomText, public_name: optionalRoomText, join_approval: permissionFlag };
+const updateChannelInput = fields({ ...roomMetadata, publishing_paused: permissionFlag });
+const updateGroupInput = fields({ ...roomMetadata, members_can_send: permissionFlag });
 
 @Controller('v1/admin/node')
 class NodeAdminController {
-  constructor(private readonly admin: ServiceConfigAdmin, private readonly accounts: NodeAccounts, private readonly channels: NodeChannels,
+  constructor(private readonly admin: ServiceConfigAdmin, private readonly accounts: NodeAccounts, private readonly rooms: NodeRooms,
     private readonly calls: Calls) {}
 
   private authorize(req: Request, query: URLSearchParams, allowed: string[] = []) {
@@ -721,8 +720,8 @@ class NodeAdminController {
 
   @Get('users')
   users(@Req() req: Request, @QueryParams() query: URLSearchParams) {
-    this.authorize(req, query, ['search', 'after', 'limit']);
-    return this.accounts.list(query.get('search') ?? '', query.get('after') ?? '', pageLimit(query));
+    this.authorize(req, query, ['search', 'after', 'limit', 'scope']);
+    return this.accounts.list(query.get('search') ?? '', query.get('after') ?? '', pageLimit(query), query.get('scope') ?? 'current');
   }
 
   @Patch('users/:id')
@@ -733,25 +732,43 @@ class NodeAdminController {
     return this.accounts.patch(id, body, actor);
   }
 
+  private listRooms(kind: 'GROUP' | 'CHANNEL', req: Request, query: URLSearchParams) {
+    this.authorize(req, query, ['search', 'after', 'limit']);
+    return this.rooms.list(kind, query.get('search') ?? '', query.get('after') ?? '', pageLimit(query));
+  }
+
+  @Get('groups')
+  listGroups(@Req() req: Request, @QueryParams() query: URLSearchParams) {
+    return this.listRooms('GROUP', req, query);
+  }
+
+  @Post('groups')
+  createGroup(@Req() req: Request, @QueryParams() query: URLSearchParams,
+    @JsonBody(createRoomInput) body: ReturnType<typeof createRoomInput>) {
+    return this.rooms.create('GROUP', body, this.authorize(req, query));
+  }
+
+  @Patch('groups/:id')
+  updateGroup(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
+    @JsonBody(updateGroupInput) body: ReturnType<typeof updateGroupInput>) {
+    return this.rooms.patch('GROUP', id, body, this.authorize(req, query));
+  }
+
   @Get('channels')
   listChannels(@Req() req: Request, @QueryParams() query: URLSearchParams) {
-    this.authorize(req, query, ['search', 'after', 'limit']);
-    return this.channels.list(query.get('search') ?? '', query.get('after') ?? '', pageLimit(query));
+    return this.listRooms('CHANNEL', req, query);
   }
 
   @Post('channels')
   createChannel(@Req() req: Request, @QueryParams() query: URLSearchParams,
-    @JsonBody(createChannelInput) body: ReturnType<typeof createChannelInput>) {
-    const actor = this.authorize(req, query);
-    return this.channels.create(body, actor);
+    @JsonBody(createRoomInput) body: ReturnType<typeof createRoomInput>) {
+    return this.rooms.create('CHANNEL', body, this.authorize(req, query));
   }
 
   @Patch('channels/:id')
   updateChannel(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
     @JsonBody(updateChannelInput) body: ReturnType<typeof updateChannelInput>) {
-    const actor = this.authorize(req, query);
-    if (Object.values(body).every(value => value === undefined)) throw invalid();
-    return this.channels.patch(id, body, actor);
+    return this.rooms.patch('CHANNEL', id, body, this.authorize(req, query));
   }
 
   @Get('calls')
@@ -945,7 +962,7 @@ class CallsController {
   imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule, MlsRelayModule],
   controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, MlsController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, NodeAdminController, AdminAuthController, AdminController, CallsController, StatusController],
   providers: [
-    NodeAccounts, NodeChannels,
+    NodeAccounts, NodeRooms,
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },
   ],

@@ -39,6 +39,8 @@ npm --prefix backend run db:init
 | [0021 MLS 附件顺序](../../backend/migrations/0021_mls_attachment_order.sql) | 保存发送端认证的附件顺序，供接收端校验 |
 | [0022 节点账号权限与通话设置](../../backend/migrations/0022_node_permissions.sql) | 按应用保存账号登录、创建群组、创建频道权限及节点通话开关。已有记录默认允许，通话同时需要本节点配置媒体服务 |
 | [0023 节点频道管理](../../backend/migrations/0023_channel_management.sql) | 增加频道暂停发布标记，既有频道默认继续发布。后台代建的 MLS 频道可等所有者的设备上线后初始化 |
+| [0024 节点群组管理](../../backend/migrations/0024_node_group_management.sql) | 允许后台为群主预建 MLS 群组，稍后由群主的已验证设备初始化 |
+| [0025 测试账号归档](../../backend/migrations/0025_test_account_archive.sql) | 为经核实的测试账号记录归档时间，约束归档账号必须停用。安装迁移时已有账号均保留原状态 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

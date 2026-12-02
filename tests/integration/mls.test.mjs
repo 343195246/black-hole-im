@@ -352,7 +352,7 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       );
     }
   }
-  await t.test('node-provisioned channel keeps MLS membership and history during a publication pause', async () => {
+  async function nodeAdmin(resource) {
     const login = await fetch(url + '/v1/admin/service-configuration/session', {
       method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
       body: JSON.stringify({ username: env.IM_SERVICE_ADMIN_USER, password: adminPassword }),
@@ -360,11 +360,45 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
     assert.equal(login.status, 200);
     const headers = { origin: url, 'content-type': 'application/json', cookie: login.headers.get('set-cookie').split(';')[0],
       'x-csrf-token': (await login.json()).data.csrf_token };
-    async function manage(method, suffix, body) {
-      const response = await fetch(url + '/v1/admin/node/channels' + suffix, { method, headers, body: JSON.stringify(body) });
+    return async (method, suffix, body) => {
+      const response = await fetch(url + '/v1/admin/node/' + resource + suffix, { method, headers, body: JSON.stringify(body) });
       assert.equal(response.status, method === 'POST' ? 201 : 200);
       return (await response.json()).data;
+    };
+  }
+
+  await t.test('node-provisioned MLS group applies member posting changes through signed epochs', async () => {
+    const manage = await nodeAdmin('groups');
+    const room = await manage('POST', '', { name: 'Provisioned group', owner_id: alice.userId });
+    const id = room.conversation_id;
+    const base = '/v1/conversations/' + id + '/mls/';
+    const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', { user_id: bob.userId });
+    await bob.request('POST', '/v1/group-invites/' + invite.invite_id + '/decision', { decision: 'ACCEPT' });
+    const initial = await bob.request('GET', base + 'state');
+    assert.equal(initial.bootstrap_device_id, alice.deviceId);
+    assert.equal(initial.can_commit, false);
+    for (const client of [alice, bob]) {
+      const reviewed = await client.run('unverified', { conversationId: id });
+      if (reviewed.length) await client.run('trust', { conversationId: id, reviewed });
     }
+    const args = { conversationId: id, message: 'Group history', clientId: randomUUID() };
+    await alice.run('prepare', { conversationId: id });
+    const prior = await bob.run('sendText', args);
+    await manage('PATCH', '/' + room.group_id, { members_can_send: false });
+    const policy = await alice.request('GET', base + 'state');
+    assert.notEqual(policy.roster_version, policy.committed_version);
+    await alice.run('prepare', { conversationId: id });
+    await assert.rejects(bob.run('sendText', { ...args, clientId: randomUUID() }), { code: 'FORBIDDEN' });
+    const history = (await alice.request('GET', base + 'updates?after=0')).items.find(item => item.position === prior.position);
+    assert.equal(await alice.run('readText', { conversationId: id, message: history }), args.message);
+    await manage('PATCH', '/' + room.group_id, { members_can_send: true });
+    await alice.run('prepare', { conversationId: id });
+    const resumed = await bob.run('sendText', { ...args, clientId: randomUUID() });
+    assert.ok(resumed.epoch > prior.epoch);
+  });
+
+  await t.test('node-provisioned channel keeps MLS membership and history during a publication pause', async () => {
+    const manage = await nodeAdmin('channels');
     const room = await manage('POST', '', { name: 'Provisioned', owner_id: alice.userId });
     const id = room.conversation_id;
     const change = (paused) => manage('PATCH', '/' + room.group_id, { publishing_paused: paused });

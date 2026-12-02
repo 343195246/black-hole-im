@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watchEffect } from 'vue';
 import Icon from './Icon.vue';
 import ServiceConfiguration from './ServiceConfiguration.vue';
 import ServiceAdminSession from './ServiceAdminSession.vue';
@@ -36,11 +36,12 @@ const detail = ref(null);
 const evidence = ref(null);
 const decision = ref('');
 const note = ref('');
-const nodePages = { users: '用户管理', channels: '频道管理', calls: '音视频通话', services: '服务配置' };
+const nodePages = { users: '用户管理', groups: '群组管理', channels: '频道管理', calls: '音视频通话', services: '服务配置' };
 const initialPage = new URLSearchParams(location.search).get('section');
 const screen = ref(Object.hasOwn(nodePages, initialPage) ? initialPage : 'queue');
 const nodePage = computed(() => Object.hasOwn(nodePages, screen.value));
 const pageTitle = computed(() => ({ queue: '举报审核', permissions: '权限与会话', ...nodePages })[screen.value]);
+watchEffect(() => { document.title = pageTitle.value + ' · Black Hole IM'; });
 const modeHref = computed(() => '?' + new URLSearchParams({
   mode: demo ? 'live' : 'demo',
   ...(nodePage.value ? { section: screen.value } : {}),
@@ -343,6 +344,7 @@ onMounted(() => {
         <button type="button" title="举报审核" :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" /><span>举报审核</span></button>
         <button type="button" title="权限与会话" :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" /><span>权限与会话</span></button>
         <button type="button" title="用户管理" :aria-current="screen === 'users' ? 'page' : undefined" @click="show('users')"><Icon name="users" /><span>用户管理</span></button>
+        <button type="button" title="群组管理" :aria-current="screen === 'groups' ? 'page' : undefined" @click="show('groups')"><Icon name="groups" /><span>群组管理</span></button>
         <button type="button" title="频道管理" :aria-current="screen === 'channels' ? 'page' : undefined" @click="show('channels')"><Icon name="channel" /><span>频道管理</span></button>
         <button type="button" title="音视频通话" :aria-current="screen === 'calls' ? 'page' : undefined" @click="show('calls')"><Icon name="video" /><span>音视频通话</span></button>
         <button type="button" title="服务配置" :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" /><span>服务配置</span></button>

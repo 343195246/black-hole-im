@@ -57,15 +57,19 @@ export const liveApi = {
 
 const configPath = '/v1/admin/service-configuration';
 const nodePath = '/v1/admin/node';
-function nodeList(resource, search, after, signal) {
+function nodeList(resource, search, after, signal, scope) {
   const params = new URLSearchParams({ limit: '25' });
   if (search) params.set('search', search);
   if (after) params.set('after', after);
+  if (scope === 'archived') params.set('scope', scope);
   return request(nodePath + '/' + resource + '?' + params, { signal });
 }
 export const nodeAdminApi = {
-  users: (search, after, signal) => nodeList('users', search, after, signal),
+  users: (search, after, signal, scope) => nodeList('users', search, after, signal, scope),
   updateUser: (id, changes, csrf) => request(nodePath + '/users/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),
+  groups: (search, after, signal) => nodeList('groups', search, after, signal),
+  createGroup: (body, csrf) => request(nodePath + '/groups', { method: 'POST', body, csrf }),
+  updateGroup: (id, changes, csrf) => request(nodePath + '/groups/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),
   channels: (search, after, signal) => nodeList('channels', search, after, signal),
   createChannel: (body, csrf) => request(nodePath + '/channels', { method: 'POST', body, csrf }),
   updateChannel: (id, changes, csrf) => request(nodePath + '/channels/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),

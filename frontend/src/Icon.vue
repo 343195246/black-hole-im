@@ -1,6 +1,7 @@
 <script setup>
 defineProps({ name: { type: String, required: true } });
 const paths = {
+  groups: 'M3 4h13v10H8l-4 3v-3H3z M19 8h2v11h-3v2l-4-2h-4v-2',
   channel: 'M3 9h4l12-5v15L7 14H3z M7 14l2 6h3l-2-5 M7 9v5',
   users: 'M16 20v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M16 4.5a3 3 0 0 1 0 5.5 M17 14.5a4 4 0 0 1 3 3.8V20',
   video: 'M3 6h12v12H3z M15 10l6-4v12l-6-4',

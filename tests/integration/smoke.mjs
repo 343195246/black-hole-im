@@ -15,8 +15,11 @@ try {
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;
 }
-const address = process.env.IM_ADDR || localSettings.IM_ADDR || '127.0.0.1:8080';
-const base = new URL(process.env.IM_TEST_API || 'http://' + address);
+if (!process.env.IM_TEST_API) {
+  const { runIsolatedSmoke } = await import('./smoke-fixtures.mjs');
+  process.exit(await runIsolatedSmoke(localSettings));
+}
+const base = new URL(process.env.IM_TEST_API);
 const smsCode = process.env.IM_DEV_SMS_CODE || localSettings.IM_DEV_SMS_CODE || '012345';
 const recoveryMailCode = process.env.IM_DEV_RECOVERY_MAIL_CODE || localSettings.IM_DEV_RECOVERY_MAIL_CODE;
 const viaSocket = process.env.IM_TEST_WS !== '0';
@@ -230,9 +233,20 @@ async function socketCommand(token, command) {
   });
 }
 
-const health = await request('/healthz');
-assert.equal(health?.fixture_mode, true, 'The API must explicitly report fixture mode.');
-assert.ok(['development', 'strict'].includes(health.fixture_profile), 'Use an up-to-date fixture server.');
+async function checkFixture(origin, expectedApp, variable) {
+  assert.ok(expectedApp, 'Set ' + variable + ' to the dedicated fixture application ID.');
+  const ordinaryApps = ['local', localSettings.IM_APP_ID, process.env.IM_APP_ID];
+  assert.ok(!ordinaryApps.includes(expectedApp), 'Smoke tests require a separate application from the everyday node.');
+  const health = await request('/healthz', { origin });
+  assert.equal(health?.fixture_mode, true, 'The API must explicitly report fixture mode.');
+  assert.ok(['development', 'strict'].includes(health.fixture_profile), 'Use an up-to-date fixture server.');
+  assert.equal(health.app_id, expectedApp, 'Fixture health must match the requested test application.');
+  return health;
+}
+const health = await checkFixture(base, process.env.IM_TEST_APP_ID, 'IM_TEST_APP_ID');
+const otherHealth = secondBase
+  ? await checkFixture(secondBase, process.env.IM_TEST_SECOND_APP_ID, 'IM_TEST_SECOND_APP_ID') : null;
+if (otherHealth) assert.notEqual(otherHealth.app_id, health.app_id, 'Use different application IDs for the two services.');
 const development = health.fixture_profile === 'development';
 
 const signer = deviceSigner();
@@ -483,9 +497,6 @@ const mediaHistory = await request('/v1/conversations/' + opened.conversation_id
 assert.deepEqual(mediaHistory.items.find(row => row.message_id === mediaAck.message_id).attachment_ids, [upload.attachment_id]);
 const downloaded = await request(download, { token: recipient.token });
 if (secondBase) {
-  const otherHealth = await request('/healthz', { origin: secondBase });
-  assert.equal(otherHealth.fixture_mode, true);
-  assert.notEqual(otherHealth.app_id, health.app_id, 'Use a different application ID for the second service.');
   const other = await register('isolated', { origin: secondBase, fixtureProfile: otherHealth.fixture_profile });
   const scope = { origin: secondBase, token: other.token };
   await request('/v1/conversations', { origin: secondBase, token: recipient.token, status: 401 });
