@@ -2,6 +2,16 @@
 
 Black Hole IM 是可独立部署的加密聊天系统。Flutter 移动端与 Electron Windows 客户端可以保存多个服务器地址，并分别管理各实例的账号和设备密钥。部署者可选择公开连接或凭实例密钥连接，并单独设置公开注册或邀请码注册。新建单聊、群组和频道默认使用 MLS 端到端加密。部署自己的服务器见[自托管指南](docs/engineering/self-hosting.md)，产品范围、协议与验收见[项目文档](docs/README.md)。
 
+## 一键部署服务端
+
+在服务器上启动 Docker 并安装 Compose 插件，将域名指向该主机，开放 TCP 80、443。在仓库根目录运行以下命令，按提示输入域名并选择是否需要连接密钥。Windows 安装 Git for Windows 后也可以双击 [deploy.cmd](deploy.cmd)。
+
+```sh
+bash deploy.sh
+```
+
+首次请保存终端显示的管理员密码，随后打开脚本给出的管理后台地址配置注册短信。默认凭邀请注册。再次执行同一命令会复用已有配置和数据卷。[完整部署、签发邀请与备份步骤](docs/engineering/self-hosting.md)
+
 ## 项目结构
 
 | 目录 | 用途 |

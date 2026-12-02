@@ -32,6 +32,10 @@ const config = [
   'IM_PUSH_ENVIRONMENT=production',
   'IM_SERVICE_CONFIG_TEST_DESTINATIONS=',
 ];
-await writeFile(resolve(output), config.join('\n') + '\n', { flag: 'wx', mode: 0o600 });
-if (option) console.log('Instance access key (share privately):', accessKey);
-console.log('Configuration created. Store this service administrator password privately:', password);
+const content = config.join('\n') + '\n';
+// The installer captures stdout in a private file and displays the credentials separately.
+const report = output === '-' ? console.error : console.log;
+if (output === '-') process.stdout.write(content);
+else await writeFile(resolve(output), content, { flag: 'wx', mode: 0o600 });
+if (option) report('实例访问密钥 / Instance access key (share privately):', accessKey);
+report('管理后台密码 / Store this service administrator password privately:', password);

@@ -2,15 +2,43 @@
 
 每个部署独立持有实例 UUID、账号、附件、PostgreSQL 数据和签名密钥。部署包运行 NestJS、PostgreSQL、同源管理后台和 Caddy。首次部署默认仅凭邀请注册。新单聊、群组和频道默认使用端到端加密。云聊天由用户显式选择，部署者持有其存储密钥，可以解密云聊天正文。正式实例拒绝联调设备证明。
 
-## 启动一个实例
+## 一键部署
 
-准备可公网解析的域名，将其指向这台主机，并将 TCP 80 和 443 转发到 Caddy。HTTPS 入口同时承载 API、WebSocket 和管理页面。命令从仓库根目录运行，需要 Docker Compose 和 Node.js 24。生成配置时，最后一个参数指向新文件。将文件放在仅部署者可访问的位置，尤其要在 Windows 上检查目录 ACL。生成器会显示一次配置管理员密码。[Caddy HTTPS 部署](https://caddyserver.com/docs/quick-starts/reverse-proxy)
+准备已指向服务器的公网域名，允许 TCP 80、443 进入这台主机，并确认这两个端口可供 Caddy 使用。启动 Docker Engine 和 Compose 插件（需支持 `up --wait` 与 `config --environment`）。在仓库根目录的 Bash 终端运行以下命令。Windows 使用 Docker Desktop 的 Linux 容器，安装 Git for Windows 后可直接双击 [deploy.cmd](../../deploy.cmd)，也可在 PowerShell 运行 `.\deploy.cmd`。Node.js 及应用依赖在镜像内安装。
+
+```sh
+bash deploy.sh
+```
+
+首次按提示输入域名，选择是否要求连接密钥。脚本会生成 `.env.hosted`，启动 PostgreSQL、迁移数据库、构建管理后台并等待 API 健康检查。把终端首次显示的管理员密码和私有实例访问密钥保存到密码管理器。请备份 `.env.hosted`，仅向部署者开放文件访问权限，Windows 上请核对目录 ACL。
+
+也可在命令中指定域名。下面两行分别是公开连接和密钥连接的首次安装示例，请按需执行其中一行。两者都默认凭邀请码注册。
+
+```sh
+bash deploy.sh chat.example.org
+bash deploy.sh chat.example.org --require-access-key
+```
+
+打开 `https://你的域名/healthz` 验证公网 HTTPS，再访问脚本给出的后台地址。证书尚未就绪时，可检查域名解析、端口转发及 Caddy 日志。容器健康检查在服务器内部执行。[Caddy HTTPS 部署](https://caddyserver.com/docs/quick-starts/reverse-proxy)
+
+中断或修正配置后重跑同一命令即可。脚本复用已有配置、凭据和卷。如果项目已有数据卷但找不到配置，先从备份恢复原配置。此前按下节手动部署的实例也可以沿用此入口。使用自定义部署时，传入原来的配置路径（`--env-file`）、覆盖文件（`--override`）和项目名（`COMPOSE_PROJECT_NAME`）。脚本会输出适用于当前工程的邀请命令。直接调用 `docker compose` 时用 `-f` 添加覆盖文件，用 `-p` 指定项目名。默认项目的状态与近期日志可用以下命令查看。
+
+```sh
+docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml ps -a
+docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml logs --tail 80 migrate api ingress
+```
+
+## 手动启动
+
+需要分别执行配置和启动步骤时，可在主机安装 Node.js 24 后运行：
 
 ```sh
 npm --prefix backend ci
 node backend/scripts/configure-self-hosted.mjs chat.example.org .env.hosted
 docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml up -d --build
 ```
+
+## 配置短信和发放注册邀请
 
 公开连接的实例可用浏览器访问 `https://chat.example.org/v1/instance` 查看实例 UUID 和准入方式。私有实例需在请求头中携带访问密钥。打开 `https://chat.example.org/?mode=live&section=services`，以 `admin` 登录，配置 Twilio 发件号码、模板与凭证，测试并启用。连接测试会向指定号码发送真实短信。正式注册采用随机六位码，默认每个实例每小时最多受理 60 次注册短信。部署者可在配置中调整 `IM_SMS_HOURLY_LIMIT`。邮箱恢复需要启用 SMTP 并将目标加入 `IM_SERVICE_CONFIG_TEST_DESTINATIONS`。[服务配置说明](../business-rules/service-configuration.md)
 
@@ -24,9 +52,13 @@ docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml
 
 ## 私有实例的连接密钥
 
-创建私有实例时，在配置生成命令末尾加 `--require-access-key`。生成器在终端显示一次访问密钥，将 SHA-256 摘要保存在 `IM_INSTANCE_ACCESS_KEY_SHA256`。请通过私密渠道把访问密钥交给使用者。客户端在首次连接时提示输入，并按 HTTPS 来源和实例身份保存。实例 UUID、用户口令和注册邀请码各自用于不同的检查。
+创建私有实例时，在一键部署或手动生成配置的命令末尾加 `--require-access-key`。生成器在终端显示一次访问密钥，将 SHA-256 摘要保存在 `IM_INSTANCE_ACCESS_KEY_SHA256`。请通过私密渠道把访问密钥交给使用者。客户端在首次连接时提示输入，并按 HTTPS 来源和实例身份保存。实例 UUID、用户口令和注册邀请码各自用于不同的检查。
 
-轮换时运行 `node backend/scripts/configure-self-hosted.mjs --new-access-key`，把新的摘要写入该实例环境文件，再运行 `docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml up -d --force-recreate api`。旧连接随服务重启断开，客户端随后需输入新密钥。清空摘要并重建 API 可恢复公开连接。管理后台、健康检查及媒体服务器回调使用各自的访问规则。
+为已有实例启用或轮换连接密钥时，在运行中的 API 容器内生成新密钥。保存输出的访问密钥，将对应摘要写入该实例环境文件的 `IM_INSTANCE_ACCESS_KEY_SHA256`，再重跑一键部署命令。旧连接随服务重启断开，客户端随后需输入新密钥。清空摘要并重跑可恢复公开连接。管理后台、健康检查及媒体服务器回调使用各自的访问规则。
+
+```sh
+docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml exec api node scripts/configure-self-hosted.mjs --new-access-key
+```
 
 将服务器 HTTPS 地址和[聊天客户端操作手册](../client-guide.md)发给使用者。私有实例还需私下交付访问密钥；仅邀请注册的实例需向新用户单独签发注册邀请码。
 
@@ -36,7 +68,7 @@ docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml
 
 在独立主机恢复时，使用相同的备份、应用 ID 和部署密钥。旧实例下线后再切换域名。若复用域名部署全新数据库，客户端需要确认新的实例身份。每台服务器各自生成部署配置。用同一台主机运行多个部署时，为每套 Compose 工程使用独立项目名和卷，并通过同一 HTTPS 入口按域名转发。
 
-本地恢复演练可从仓库根目录运行 `node tests/integration/compose-recovery.mjs`。脚本创建两个临时 Compose 工程，HTTPS 仅监听回环地址，使用测试 CA。它在第一个实例注册合成账号，暂停写入后导出 PostgreSQL 与本地附件卷，再在第二个实例验证 UUID、登录、已消费的邀请码和卷内文件。短信投递使用本地替身。结束后移除本次演练的容器和卷。外部对象存储需要单独备份及恢复所引用的对象版本。
+本地恢复演练可从仓库根目录运行 `node tests/integration/compose-recovery.mjs`。脚本通过一键入口部署公开和密钥实例，HTTPS 仅监听回环地址，使用测试 CA。它注册合成账号，重跑部署并核对账号和附件，随后把数据库和本地附件卷恢复到独立工程，验证实例 UUID、登录、已消费的邀请码和卷内文件。短信投递使用本地替身。结束后移除本次演练的容器和卷。外部对象存储需要单独备份及恢复所引用的对象版本。
 
 ## 原生运行
 

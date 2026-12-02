@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -13,16 +13,23 @@ const envFile = join(temp, 'local.env');
 const overlay = join(temp, 'compose.yaml');
 const source = id + 'source';
 const restored = id + 'restore';
+const publicProject = id + 'public';
+const publicEnv = join(temp, 'public.env');
 const serviceEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('IM_')));
 const domain = 'chat.example.test';
 
-function run(exe, args, input) {
-  const result = spawnSync(exe, args, { encoding: 'utf8', env: serviceEnv, input, timeout: 600000, maxBuffer: 16 * 1024 * 1024 });
-  if (result.error || result.status !== 0) throw new Error(exe + ' failed: ' + (result.error?.message ?? result.stderr.slice(-4000)));
+function run(exe, args, input, env = serviceEnv) {
+  const result = spawnSync(exe, args, { encoding: 'utf8', env, input, timeout: 600000, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0) throw new Error(exe + ' failed: ' + (result.error?.message ?? result.stderr.toString().slice(-4000)));
   return result.stdout.trim();
 }
+function deploy(project, file, args = [], answers) {
+  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git/bin/bash.exe') : 'bash';
+  return run(bash, ['deploy.sh', '--env-file', file.replaceAll('\\', '/'), '--override', overlay.replaceAll('\\', '/'), ...args],
+    answers, { ...serviceEnv, COMPOSE_PROJECT_NAME: project, IM_DOMAIN: 'unrelated.example.test' });
+}
 function compose(project, args, input) {
-  return run('docker', ['compose', '-p', project, '--env-file', envFile, '-f',
+  return run('docker', ['compose', '-p', project, '--env-file', project === publicProject ? publicEnv : envFile, '-f',
     resolve('infrastructure/self-hosted/compose.yaml'), '-f', overlay, ...args], input);
 }
 function inside(project, service, args, input) {
@@ -48,9 +55,6 @@ function apiConnection(project) {
 const projects = [];
 let imagesBuilt = false;
 try {
-  const config = run(process.execPath, ['backend/scripts/configure-self-hosted.mjs', domain, envFile, '--require-access-key']);
-  const key = config.match(/share privately\): ([\w-]{43})/)?.[1];
-  assert.ok(key);
   const caddyFile = join(temp, 'Caddyfile');
   writeFileSync(caddyFile, '{\n  local_certs\n  auto_https disable_redirects\n}\n' + readFileSync('infrastructure/self-hosted/Caddyfile', 'utf8'));
   const mount = JSON.stringify(caddyFile.replaceAll('\\', '/') + ':/etc/caddy/Caddyfile:ro');
@@ -59,6 +63,8 @@ try {
     image: ${id}-api
   migrate:
     image: ${id}-api
+    build: !reset null
+    pull_policy: never
   ingress:
     image: ${id}-ingress
     ports: !override ["127.0.0.1::443"]
@@ -66,9 +72,11 @@ try {
       - ${mount}
 `);
   projects.push(source);
-  compose(source, ['build', 'api', 'ingress']);
+  const config = deploy(source, envFile, [domain, '--require-access-key']);
   imagesBuilt = true;
-  compose(source, ['up', '-d', '--no-build', '--wait']);
+  const key = config.match(/share privately\): ([\w-]{43})/)?.[1];
+  assert.ok(key);
+  const savedConfig = readFileSync(envFile, 'utf8');
   const request = apiConnection(source);
   assert.equal((await request('/v1/instance')).error.code, 'INSTANCE_KEY_REQUIRED');
   const { data: instance } = await request('/v1/instance', { key });
@@ -95,6 +103,17 @@ try {
   assert.equal((await request('/v1/auth/login', { key, body: login })).status, 200);
   const marker = randomUUID();
   inside(source, 'api', ['node', '-e', "require('fs').writeFileSync('build/local-media/recovery-check',process.argv[1])", marker]);
+  assert.throws(() => deploy(source, envFile, ['other.example.test']), /现有配置使用/);
+  const missing = join(temp, 'missing.env');
+  assert.throws(() => deploy(source, missing, [domain]), /已有数据卷/);
+  assert.ok(!existsSync(missing));
+  const rerun = deploy(source, envFile);
+  assert.ok(!rerun.includes(key) && !rerun.includes('administrator password'));
+  assert.ok(readFileSync(envFile, 'utf8') === savedConfig);
+  const restarted = apiConnection(source);
+  assert.equal((await restarted('/v1/instance', { key })).data.instance_id, instance.instance_id);
+  assert.equal((await restarted('/v1/auth/login', { key, body: login })).status, 200);
+  assert.equal(inside(source, 'api', ['cat', 'build/local-media/recovery-check']), marker);
   // Quiesce writers before copying both storage components.
   compose(source, ['stop', 'ingress', 'api']);
   inside(source, 'db', ['pg_dump', '-U', 'blackhole', '-Fc', '-f', '/tmp/backup.dump', 'black_hole_im']);
@@ -114,10 +133,27 @@ try {
   assert.equal(inside(restored, 'api', ['cat', 'build/local-media/recovery-check']), marker);
   assert.equal(inside(restored, 'db', ['psql', '-At', '-U', 'blackhole', '-d', 'black_hole_im', '-c',
     'SELECT remaining FROM im.registration_invites']), '0');
-  console.log('Verified fresh HTTPS deployment and restore: pinned UUID, key gate, registered account, consumed invite and local media volume.');
+  projects.push(publicProject);
+  const publicOutput = deploy(publicProject, publicEnv, [], domain + '\r\n\r\n');
+  assert.ok(publicOutput.includes('administrator password') && !publicOutput.includes('Instance access key'));
+  const { data: publicInstance } = await apiConnection(publicProject)('/v1/instance');
+  assert.equal(publicInstance.connection_mode, 'PUBLIC');
+  assert.equal(publicInstance.access_mode, 'INVITE');
+  assert.throws(() => deploy(publicProject, publicEnv, [domain, '--require-access-key']), /现有实例采用公开访问/);
+  // A failed migration must be visible to the operator and leave the deployment retryable.
+  const failedMigration = join(temp, 'migration-failure.yaml');
+  writeFileSync(failedMigration, readFileSync(overlay, 'utf8').replace('  migrate:\n',
+    '  migrate:\n    command: ["node", "-e", "process.exit(19)"]\n'));
+  assert.throws(() => deploy(publicProject, publicEnv, ['--override', failedMigration.replaceAll('\\', '/')]), /配置已保留/);
+  const retry = deploy(publicProject, publicEnv);
+  assert.ok(!retry.includes('administrator password'));
+  assert.equal((await apiConnection(publicProject)('/v1/instance')).data.instance_id, publicInstance.instance_id);
+  console.log('Verified public and private one-command deployment, safe reruns, HTTPS access and account/media recovery.');
 } finally {
   try {
-    for (const project of projects.reverse()) compose(project, ['down', '--volumes', '--remove-orphans']);
+    for (const project of projects.reverse()) {
+      if (existsSync(project === publicProject ? publicEnv : envFile)) compose(project, ['down', '--volumes', '--remove-orphans']);
+    }
     if (imagesBuilt) run('docker', ['image', 'rm', id + '-api', id + '-ingress']);
   } finally {
     assert.equal(dirname(resolve(temp)), resolve(tmpdir()));
