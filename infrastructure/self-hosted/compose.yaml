@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: black_hole_im
+      POSTGRES_USER: blackhole
+      POSTGRES_PASSWORD: ${IM_DB_PASSWORD:?set a random hexadecimal database password}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U blackhole -d black_hole_im"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  migrate:
+    build: &api-build
+      context: ../..
+      dockerfile: infrastructure/self-hosted/Dockerfile
+      target: api
+    command: ["node", "dist/main.js", "--db-init"]
+    environment:
+      IM_DATABASE_URL: &database postgresql://blackhole:${IM_DB_PASSWORD}@db/black_hole_im
+    depends_on:
+      db: { condition: service_healthy }
+  api:
+    build: *api-build
+    restart: unless-stopped
+    environment:
+      IM_ADDR: 0.0.0.0:8080
+      IM_DATABASE_URL: *database
+      IM_APP_ID: ${IM_APP_ID:-community}
+      IM_INITIAL_ACCESS_MODE: ${IM_INITIAL_ACCESS_MODE:-INVITE}
+      IM_SIGNING_KEY: ${IM_SIGNING_KEY:?set a random signing key}
+      IM_CLOUD_CONTENT_KEY: ${IM_CLOUD_CONTENT_KEY:?set a random 32-byte hex key}
+      IM_MEDIA_ORIGIN: https://${IM_DOMAIN:?set the public hostname}
+      IM_SERVICE_ADMIN_ORIGIN: https://${IM_DOMAIN}
+      IM_SERVICE_ADMIN_USER: ${IM_SERVICE_ADMIN_USER:-admin}
+      IM_SERVICE_ADMIN_PASSWORD_HASH: ${IM_SERVICE_ADMIN_PASSWORD_HASH:?set a bcrypt hash}
+      IM_SERVICE_CONFIG_KEY: ${IM_SERVICE_CONFIG_KEY:?set a 32-byte Base64 key}
+      IM_SMS_HOURLY_LIMIT: ${IM_SMS_HOURLY_LIMIT:-60}
+      IM_SERVICE_CONFIG_TEST_DESTINATIONS: ${IM_SERVICE_CONFIG_TEST_DESTINATIONS:-}
+      IM_PUSH_ENVIRONMENT: production
+    volumes:
+      - attachments:/app/backend/build/local-media
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  ingress:
+    build:
+      context: ../..
+      dockerfile: infrastructure/self-hosted/Dockerfile
+      target: ingress
+    restart: unless-stopped
+    environment:
+      IM_DOMAIN: ${IM_DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - certificates:/data
+      - caddy-config:/config
+    depends_on:
+      api: { condition: service_healthy }
+volumes:
+  pgdata:
+  attachments:
+  certificates:
+  caddy-config:

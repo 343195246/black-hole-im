@@ -39,15 +39,12 @@ function destination(host: string, port: number) {
   }
 }
 
-export function prepareProbe(kind: ServiceKind, values: Settings, credential: string, recipient: string) {
+export function prepareVerificationDelivery(kind: 'sms' | 'smtp', values: Settings, credential: string, recipient: string, code: string) {
   if (!credential) throw invalid();
-  if (kind === 'apns') return prepareApnsProbe(values, credential, recipient);
-  if (kind === 'fcm') return prepareFcmProbe(values, credential, recipient);
   if (kind === 'sms') {
     if (!/^AC[0-9a-f]{32}$/i.test(values.account_sid) || !phone.test(values.sender) ||
         !phone.test(recipient) || !values.template.includes('{code}')) throw invalid();
     return async () => {
-      const code = String(randomInt(100000, 1000000));
       const response = await fetch('https://api.twilio.com/2010-04-01/Accounts/' + values.account_sid + '/Messages.json', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
         headers: { Authorization: 'Basic ' + Buffer.from(values.account_sid + ':' + credential).toString('base64') },
@@ -57,21 +54,30 @@ export function prepareProbe(kind: ServiceKind, values: Settings, credential: st
       if (!response.ok) throw new Error('Provider did not accept the message.');
     };
   }
-  if (kind === 'smtp') {
-    const port = Number(values.port);
-    if (!hostPattern.test(values.host) || !/^[0-9]{1,5}$/.test(values.port) || port < 1 || port > 65535 ||
-        !['tls', 'starttls'].includes(values.security) || !email.test(values.sender) || !values.username || !email.test(recipient)) throw invalid();
-    destination(values.host, port);
-    return async () => {
-      const transport = nodemailer.createTransport({
-        host: values.host, port, secure: values.security === 'tls', requireTLS: values.security === 'starttls',
-        auth: { user: values.username, pass: credential }, connectionTimeout: 5000, greetingTimeout: 5000, socketTimeout: 7000,
-      });
-      try {
-        const sent = await transport.sendMail({ from: values.sender, to: recipient, subject: testMessage, text: testMessage });
-        if (!sent.accepted.length) throw new Error('SMTP did not accept the message.');
-      } finally { transport.close(); }
-    };
+  const port = Number(values.port);
+  if (!hostPattern.test(values.host) || !/^[0-9]{1,5}$/.test(values.port) || port < 1 || port > 65535 ||
+      !['tls', 'starttls'].includes(values.security) || !email.test(values.sender) || !values.username || !email.test(recipient)) throw invalid();
+  destination(values.host, port);
+  return async () => {
+    const transport = nodemailer.createTransport({
+      host: values.host, port, secure: values.security === 'tls', requireTLS: values.security === 'starttls',
+      auth: { user: values.username, pass: credential }, connectionTimeout: 5000, greetingTimeout: 5000, socketTimeout: 7000,
+    });
+    try {
+      const sent = await transport.sendMail({ from: values.sender, to: recipient,
+        subject: code ? 'Black Hole IM verification' : testMessage,
+        text: code ? 'Your Black Hole IM verification code is ' + code + '.' : testMessage });
+      if (!sent.accepted.length) throw new Error('SMTP did not accept the message.');
+    } finally { transport.close(); }
+  };
+}
+
+export function prepareProbe(kind: ServiceKind, values: Settings, credential: string, recipient: string) {
+  if (!credential) throw invalid();
+  if (kind === 'apns') return prepareApnsProbe(values, credential, recipient);
+  if (kind === 'fcm') return prepareFcmProbe(values, credential, recipient);
+  if (kind === 'sms' || kind === 'smtp') {
+    return prepareVerificationDelivery(kind, values, credential, recipient, kind === 'sms' ? String(randomInt(100000, 1000000)) : '');
   }
   let endpoint: URL;
   try { endpoint = new URL(values.endpoint); } catch { throw invalid(); }

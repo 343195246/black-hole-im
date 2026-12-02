@@ -60,6 +60,9 @@ class _DevicesPage extends StatefulWidget {
 
 class _DevicesPageState extends State<_DevicesPage> {
   late Future<JsonObject> _rows = widget.api.devices(widget.session);
+  late final _fingerprint = widget.api.signedDevices
+      ? widget.api.deviceFingerprint(widget.session.deviceId)
+      : null;
   StreamSubscription<RealtimeUpdate>? _subscription;
   String? _operatingDevice;
   ({String device, String message, bool error})? _feedback;
@@ -151,9 +154,10 @@ class _DevicesPageState extends State<_DevicesPage> {
     try {
       if (approve) {
         final fingerprint = row['fingerprint'];
-        final verification = await showDialog<String>(
+        final verification = await showDialog<(String, String)>(
           context: context,
           builder: (_) => _ApprovalDialog(
+            signed: widget.api.signedDevices,
             deviceName: name,
             fingerprint: fingerprint is String && fingerprint.isNotEmpty
                 ? fingerprint
@@ -161,7 +165,12 @@ class _DevicesPageState extends State<_DevicesPage> {
           ),
         );
         if (verification == null || !mounted) return;
-        await widget.api.approveFixtureDevice(widget.session, id, verification);
+        await widget.api.approveFixtureDevice(
+          widget.session,
+          id,
+          verification.$1,
+          fingerprint: verification.$2,
+        );
       } else {
         if (!await _confirmOperation(
               context,
@@ -205,6 +214,16 @@ class _DevicesPageState extends State<_DevicesPage> {
         padding: const EdgeInsets.all(16),
         physics: const AlwaysScrollableScrollPhysics(),
         children: [
+          if (_fingerprint case final local?)
+            FutureBuilder<String>(
+              future: local,
+              builder: (context, snapshot) => ListTile(
+                title: const Text('本机设备指纹'),
+                subtitle: SelectableText(
+                  snapshot.data ?? (snapshot.hasError ? '无法读取设备密钥' : '正在读取…'),
+                ),
+              ),
+            ),
           if (_feedback case final feedback? when !feedback.error)
             _Status(feedback.message),
           _Rows(
@@ -233,7 +252,8 @@ class _DevicesPageState extends State<_DevicesPage> {
               final here = id == widget.session.deviceId;
               final status = row['status'];
               final approve =
-                  status == 'PENDING_VERIFICATION' && widget.api.allowFixture;
+                  status == 'PENDING_VERIFICATION' &&
+                  (widget.api.signedDevices || widget.api.allowFixture);
               final canManage =
                   !here &&
                   (status == 'ACTIVE' || status == 'PENDING_VERIFICATION');
@@ -274,7 +294,11 @@ class _DevicesPageState extends State<_DevicesPage> {
                                     .colorScheme
                                     .error,
                               ),
-                        child: Text(approve ? '联调批准' : '撤销'),
+                        child: Text(
+                          approve
+                              ? (widget.api.signedDevices ? '批准设备' : '联调批准')
+                              : '撤销',
+                        ),
                       ),
                     ),
                 ],

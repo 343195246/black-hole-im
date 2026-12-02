@@ -4,6 +4,18 @@
   "servers": [{"url":"/","description":"当前服务地址"}],
   "security": [{"bearerAuth":[]}],
   "paths": {
+    "/v1/conversations/{id}/mls/state": {
+      "get": {"operationId":"getMlsRoomState","summary":"读取 MLS 目标成员和已提交代次","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsState"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
+    },
+    "/v1/conversations/{id}/mls/updates": {
+      "get": {"operationId":"listMlsRoomUpdates","summary":"按位置读取有权访问的更新和密文","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}},{"name":"after","in":"query","schema":{"$ref":"#/components/schemas/Counter"}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200}}],"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsPage"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
+    },
+    "/v1/conversations/{id}/mls/commits": {
+      "post": {"operationId":"commitMlsEpoch","summary":"提交签名的 MLS 成员代次","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MlsCommit"}}}},"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsAck"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
+    },
+    "/v1/conversations/{id}/mls/messages": {
+      "post": {"operationId":"sendMlsMessage","summary":"写入当前代次的 MLS 应用密文","parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-IM-Instance","in":"header","schema":{"type":"string","format":"uuid"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MlsApplicationMessage"}}}},"responses":{"200":{"description":"处理成功","content":{"application/json":{"schema":{"type":"object","properties":{"data":{"$ref":"#/components/schemas/MlsAck"}},"required":["data"]}}}},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"},"503":{"$ref":"#/components/responses/Unavailable"}}}
+    },
     "/v1/conversations/{id}/calls": {
       "post": {
         "operationId": "startCall",
@@ -289,7 +301,7 @@
             "content": {"application/json":{"schema":{
               "type":"object","required":["data"],"properties":{"data":{
                 "type":"object","required":["instance_id","name","access_mode"],
-                "properties":{"instance_id":{"type":"string","format":"uuid"},"name":{"type":"string"},"access_mode":{"enum":["PUBLIC","INVITE"]}}
+                "properties":{"instance_id":{"type":"string","format":"uuid"},"name":{"type":"string"},"access_mode":{"enum":["PUBLIC","INVITE"]},"encryption_protocols":{"type":"array","items":{"enum":["MLS_1"]}},"device_proof":{"enum":["ED25519_V1"],"description":"自托管服务要求带上下文的设备签名。"}}
               }}
             }}}
           },
@@ -1495,7 +1507,7 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","minLength":0,"maxLength":500},"type":{"enum":["GROUP","CHANNEL"],"default":"GROUP"},"encryption_mode":{"enum":["CLOUD","E2EE"],"default":"E2EE"}},
+                "properties": {"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","minLength":0,"maxLength":500},"type":{"enum":["GROUP","CHANNEL"],"default":"GROUP"},"crypto_protocol":{"enum":["MLS_1"]},"encryption_mode":{"enum":["CLOUD","E2EE"],"default":"E2EE"}},
                 "required": ["name"]
               }
             }
@@ -2045,7 +2057,8 @@
                 "properties": {
                   "type":{"type":"string","enum":["DIRECT"]},
                   "peer_user_id":{"$ref":"#/components/schemas/Id"},
-                  "encryption_mode":{"type":"string","enum":["CLOUD","E2EE"],"default":"CLOUD"}
+                  "crypto_protocol":{"enum":["MLS_1"]},
+                  "encryption_mode":{"type":"string","enum":["CLOUD","E2EE"],"description":"自托管默认 MLS 加密单聊，联调默认云聊天。"}
                 },
                 "required": ["type","peer_user_id"]
               }
@@ -2447,6 +2460,16 @@
       }
     },
     "/v1/keys/packages": {
+      "get": {
+        "operationId": "countAvailableKeyPackages",
+        "tags": ["密钥"],
+        "summary": "读取当前设备可领取的未过期 MLS 公钥包数量",
+        "responses": {
+          "200": {"description":"库存","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","properties":{"remaining":{"type":"integer","minimum":0}},"required":["remaining"]}}}}}},
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"}
+        }
+      },
       "post": {
         "operationId": "publishKeyPackages",
         "summary": "登记设备公开密钥包",
@@ -2502,7 +2525,7 @@
     "/v1/keys/bundles/claim": {
       "post": {
         "operationId": "claimKeyBundles",
-        "summary": "为单聊领取当前设备集合的公钥包",
+        "summary": "领取设备目录或为 MLS 成员变更领取新增设备的单次公钥包",
         "tags": ["密钥"],
         "requestBody": {
           "required": true,
@@ -2511,7 +2534,8 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {"conversation_id":{"$ref":"#/components/schemas/Id"},"claim_id":{"type":"string","format":"uuid"}},
+                "properties": {"conversation_id":{"$ref":"#/components/schemas/Id"},"claim_id":{"type":"string","format":"uuid"},"package_kind":{"const":"MLS_KEY_PACKAGE"},"target_device_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"},"uniqueItems":true,"minItems":1,"maxItems":200}},
+                "dependentRequired": {"package_kind":["target_device_ids"],"target_device_ids":["package_kind"]},
                 "required": ["conversation_id","claim_id"]
               }
             }
@@ -2542,11 +2566,12 @@
                               "fingerprint": {"type":"string"},
                               "protocol_version": {"type":"integer","minimum":1,"maximum":2147483647},
                               "packages": {"type":"array","items":{"$ref":"#/components/schemas/PublicPackage"}},
+                              "user_id": {"$ref":"#/components/schemas/Id"},
                               "identity_generation": {"$ref":"#/components/schemas/Counter"}
                             },
-                            "required": ["device_id","public_identity","fingerprint","protocol_version","packages","identity_generation"]
+                            "required": ["device_id","public_identity","fingerprint","protocol_version","packages"]
                           },
-                          "maxItems": 64
+                          "maxItems": 200
                         }
                       },
                       "required": ["device_set_version","bundles"]
@@ -3216,6 +3241,41 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "MlsMember": {
+        "type": "object",
+        "properties": {"device_id":{"$ref":"#/components/schemas/Id"},"user_id":{"$ref":"#/components/schemas/Id"},"public_identity":{"$ref":"#/components/schemas/OpaqueBytes"},"fingerprint":{"type":"string","pattern":"^[a-f0-9]{64}$"},"role":{"$ref":"#/components/schemas/Role"}},
+        "required": ["device_id","user_id","public_identity","fingerprint","role"]
+      },
+      "MlsState": {
+        "type": "object",
+        "properties": {"roster":{"type":"array","items":{"$ref":"#/components/schemas/MlsMember"}},"roster_version":{"type":"string","pattern":"^[a-f0-9]{64}$"},"can_commit":{"type":"boolean"},"committed_devices":{"type":"array","items":{"$ref":"#/components/schemas/Id"}},"committed_version":{"anyOf":[{"type":"string","pattern":"^[a-f0-9]{64}$"},{"type":"null"}]},"epoch":{"type":"integer","minimum":-1},"bootstrap_device_id":{"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},"kind":{"enum":["DIRECT","GROUP","CHANNEL"]},"members_can_send":{"type":"boolean"},"role":{"$ref":"#/components/schemas/Role"},"last_position":{"$ref":"#/components/schemas/Counter"}},
+        "required": ["roster","roster_version","can_commit","committed_devices","committed_version","epoch","bootstrap_device_id","kind","members_can_send","role","last_position"]
+      },
+      "MlsCommit": {
+        "type": "object",
+        "properties": {"request_id":{"type":"string","format":"uuid"},"previous_epoch":{"type":"integer","minimum":-1},"roster_version":{"type":"string","pattern":"^[a-f0-9]{64}$"},"device_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"}},"commit":{"type":"string","contentEncoding":"base64","description":"初始化 epoch 0 使用空字符串。"},"welcome":{"anyOf":[{"$ref":"#/components/schemas/OpaqueBytes"},{"type":"null"}]},"welcome_device_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"}},"signature":{"$ref":"#/components/schemas/OpaqueBytes"}},
+        "required": ["request_id","previous_epoch","roster_version","device_ids","commit","welcome","welcome_device_ids","signature"]
+      },
+      "MlsApplicationMessage": {
+        "type": "object",
+        "properties": {"request_id":{"type":"string","format":"uuid"},"epoch":{"type":"integer"},"ciphertext":{"$ref":"#/components/schemas/OpaqueBytes"},"attachment_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"},"maxItems":10}},
+        "required": ["request_id","epoch","ciphertext"]
+      },
+      "MlsAck": {
+        "type": "object",
+        "properties": {"position":{"$ref":"#/components/schemas/Counter"},"epoch":{"type":"integer"},"message_id":{"$ref":"#/components/schemas/Id"},"seq":{"$ref":"#/components/schemas/Counter"}},
+        "required": ["position","epoch"]
+      },
+      "MlsUpdate": {
+        "type": "object",
+        "properties": {"position":{"$ref":"#/components/schemas/Counter"},"epoch":{"type":"integer"},"kind":{"enum":["COMMIT","MESSAGE"]},"room_kind":{"enum":["DIRECT","GROUP","CHANNEL"]},"request_id":{"type":"string","format":"uuid"},"sender_device_id":{"$ref":"#/components/schemas/Id"},"sender_user_id":{"$ref":"#/components/schemas/Id"},"commit":{"type":"string"},"signature":{"$ref":"#/components/schemas/OpaqueBytes"},"welcome":{"$ref":"#/components/schemas/OpaqueBytes"},"roster":{"anyOf":[{"type":"array","items":{"$ref":"#/components/schemas/MlsMember"}},{"type":"null"}]},"device_ids":{"anyOf":[{"type":"array","items":{"$ref":"#/components/schemas/Id"}},{"type":"null"}]},"roster_version":{"type":"string","pattern":"^[a-f0-9]{64}$"},"members_can_send":{"type":"boolean"},"message_id":{"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},"seq":{"anyOf":[{"$ref":"#/components/schemas/Counter"},{"type":"null"}]},"committed_at":{"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]},"ciphertext":{"$ref":"#/components/schemas/OpaqueBytes"},"attachment_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"}}},
+        "required": ["position","epoch","kind","request_id","sender_device_id","sender_user_id"]
+      },
+      "MlsPage": {
+        "type": "object",
+        "properties": {"items":{"type":"array","items":{"$ref":"#/components/schemas/MlsUpdate"}},"has_more":{"type":"boolean"}},
+        "required": ["items","has_more"]
+      },
       "ActiveCall": {
         "type": "object",
         "properties": {
@@ -3374,6 +3434,7 @@
         "properties": {
           "status": {"$ref":"#/components/schemas/DeviceStatus"},
           "verification_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
+          "fingerprint": {"type":["string","null"],"description":"当前设备最近一次提交的身份指纹。"},
           "expires_at": {"anyOf":[{"$ref":"#/components/schemas/Time"},{"type":"null"}]}
         },
         "required": ["status","verification_id","expires_at"]
@@ -3433,6 +3494,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "crypto_protocol": {"enum":["MLS_1",null]},
           "group_id": {"$ref":"#/components/schemas/Id"},
           "conversation_id": {"$ref":"#/components/schemas/Id"},
           "membership_version": {"$ref":"#/components/schemas/Counter"},
@@ -3446,6 +3508,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "crypto_protocol": {"enum":["MLS_1",null]},
           "group_id": {"$ref":"#/components/schemas/Id"},
           "conversation_id": {"$ref":"#/components/schemas/Id"},
           "name": {"type":"string"},
@@ -3478,6 +3541,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "crypto_protocol": {"enum":["MLS_1",null]},
           "conversation_id": {"$ref":"#/components/schemas/Id"},
           "type": {"type":"string","enum":["DIRECT"]},
           "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]}
@@ -3488,6 +3552,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "crypto_protocol": {"enum":["MLS_1",null]},
           "conversation_id": {"$ref":"#/components/schemas/Id"},
           "type": {"type":"string","enum":["DIRECT","GROUP","CHANNEL"]},
           "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
@@ -3545,11 +3610,13 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "package_id": {"$ref":"#/components/schemas/Id"},
-          "kind": {"type":"string"},
-          "public_payload": {"$ref":"#/components/schemas/OpaqueBytes"}
+            "package_id": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"公开 MLS KeyPackage 序列化字节的 SHA-256 摘要"},
+            "kind": {"const":"MLS_KEY_PACKAGE"},
+            "public_payload": {"$ref":"#/components/schemas/OpaqueBytes"},
+            "device_signature": {"$ref":"#/components/schemas/OpaqueBytes"},
+            "expires_at": {"type":"string","format":"date-time","description":"UTC 毫秒精度 ISO 时间，目录有效期最多 30 天"}
         },
-        "required": ["package_id","kind","public_payload"]
+          "required": ["package_id","kind","public_payload","device_signature","expires_at"]
       },
       "Report": {
         "type": "object",
@@ -3635,6 +3702,7 @@
       },
       "MessageView": {
         "oneOf": [
+          {"type":"object","properties":{"encryption_mode":{"const":"E2EE"},"is_own":{"type":"boolean"},"delivered_at":{"$ref":"#/components/schemas/Time"},"read_by_peer":{"type":"boolean"},"receipt_pending":{"type":"boolean"},"protocol_version":{"const":2},"mls_position":{"$ref":"#/components/schemas/Counter"},"content_state":{"enum":["AVAILABLE","RECALLED"]},"client_message_id":{"type":"string","format":"uuid"},"message_id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"},"seq":{"$ref":"#/components/schemas/Counter"},"committed_at":{"$ref":"#/components/schemas/Time"},"sender_user_id":{"$ref":"#/components/schemas/Id"},"sender_device_id":{"$ref":"#/components/schemas/Id"},"attachment_ids":{"type":"array","items":{"$ref":"#/components/schemas/Id"}}},"required":["encryption_mode","protocol_version","mls_position","content_state","client_message_id","message_id","conversation_id","seq","committed_at","sender_user_id","sender_device_id"]},
           {
             "type": "object",
             "additionalProperties": false,

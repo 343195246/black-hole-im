@@ -1,0 +1,453 @@
+const { app, BrowserWindow, clipboard, dialog, net, Notification, session } = require('electron');
+const { createHash, randomUUID } = require('node:crypto');
+const { Readable } = require('node:stream');
+const { access, mkdir, stat } = require('node:fs/promises');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { DesktopApi, DesktopError } = require('./api.cjs');
+const { Realtime } = require('./realtime.cjs');
+const { startMlsWorker } = require('./mls-worker.cjs');
+const { localDevices, localOutbox } = require('./local-store.cjs');
+const { maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
+
+const page = 'blackhole://desktop/index.html';
+const callPage = 'blackhole://desktop/call.html';
+const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
+
+function createServerWindow(profile, { directory, openServer, cache }) {
+  const fixtures = profile.instanceId && directory.fixtures(profile.url);
+  const key = createHash('sha256').update(profile.url + '|' + (profile.instanceId || 'setup')).digest('hex');
+  const browserSession = session.fromPartition('persist:im-' + key);
+  let window;
+  let callWindow;
+  let callContext;
+  let cameraPreviewUntil = 0;
+  let pickedAttachment;
+  const inlineTransfers = new Map();
+  const activeVideos = new Map();
+
+  function closeVideo(path) {
+    activeVideos.get(path)?.controller.abort();
+    activeVideos.delete(path);
+  }
+
+  function releaseVideos() {
+    for (const controller of inlineTransfers.values()) controller.abort();
+    inlineTransfers.clear();
+    for (const path of activeVideos.keys()) closeVideo(path);
+  }
+
+  function loadResources() {
+    const renderer = join(__dirname, 'renderer');
+    const assets = new Map([
+      ['/index.html', join(renderer, 'index.html')],
+      ['/style.css', join(renderer, 'style.css')],
+      ['/app.js', join(renderer, 'app.js')],
+      ['/voice.js', join(renderer, 'voice.js')],
+      ['/calls.js', join(renderer, 'calls.js')],
+      ['/call.html', join(renderer, 'call.html')],
+      ['/call-window.js', join(renderer, 'call-window.js')],
+      ['/call.css', join(renderer, 'call.css')],
+      ['/livekit.js', require.resolve('livekit-client')],
+      ['/inter.woff2', require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')],
+    ]);
+    browserSession.protocol.handle('blackhole', request => {
+      const url = new URL(request.url);
+      if (url.host !== 'desktop' || url.search || url.hash) {
+        return new Response(null, { status: 404 });
+      }
+      const video = activeVideos.get(url.pathname);
+      if (video && ['GET', 'HEAD'].includes(request.method)) {
+        const range = request.headers.get('range');
+        const bounds = requestedVideoRange(range, video.size);
+        const headers = { 'Content-Type': video.type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
+        if (!bounds) return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${video.size}` } });
+        const { start, end } = bounds;
+        headers['Content-Length'] = String(end - start + 1);
+        if (range) headers['Content-Range'] = `bytes ${start}-${end}/${video.size}`;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([request.signal, controller.signal, video.controller.signal]);
+        const body = request.method === 'HEAD' ? null : Readable.from(video.bytes(start, end, signal), { highWaterMark: 1 });
+        body?.once('close', () => controller.abort());
+        return new Response(body ? Readable.toWeb(body) : null, { status: range ? 206 : 200, headers });
+      }
+      if (request.method !== 'GET') return new Response(null, { status: 404 });
+      if (pickedAttachment?.videoPath === url.pathname) {
+        const range = request.headers.get('range');
+        return net.fetch(pathToFileURL(pickedAttachment.filename).href,
+          range ? { headers: { range } } : undefined);
+      }
+      if (!assets.has(url.pathname)) return new Response(null, { status: 404 });
+      return net.fetch(pathToFileURL(assets.get(url.pathname)).href);
+    });
+  }
+
+  function closeCallWindow() {
+    callContext = undefined;
+    callWindow?.destroy();
+    callWindow = undefined;
+  }
+
+  function updateCallWindow(state, choices, show) {
+    if (!state?.is_this_device || state.state === 'ENDED' || state.participation === 'LEFT') {
+      closeCallWindow();
+      return;
+    }
+    if (!callWindow && !show) return;
+    if (callContext?.state.id !== state.id) closeCallWindow();
+    callContext = { state, choices: choices ?? callContext?.choices ?? {} };
+    if (!callWindow) {
+      callWindow = new BrowserWindow({
+        title: 'Black Hole IM · 通话', show: false, autoHideMenuBar: true,
+        width: 740, height: 580, minWidth: 400, minHeight: 420,
+        backgroundColor: '#211a22',
+        webPreferences: { session: browserSession, preload: join(__dirname, 'call-preload.cjs'), sandbox: true, contextIsolation: true,
+          nodeIntegration: false, autoplayPolicy: 'no-user-gesture-required' },
+      });
+      const surface = callWindow;
+      surface.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      surface.webContents.on('will-navigate', event => event.preventDefault());
+      surface.on('close', event => { event.preventDefault(); surface.minimize(); });
+      surface.webContents.on('render-process-gone', () => { if (callWindow === surface) closeCallWindow(); });
+      surface.once('ready-to-show', () => surface.show());
+      surface.webContents.ipc.handle('blackhole:call-window', handleCall);
+      void surface.loadURL(callPage);
+    } else {
+      callWindow.webContents.send('blackhole:call-state', callContext);
+      if (show) { callWindow.restore(); callWindow.show(); callWindow.focus(); }
+    }
+  }
+
+  function createWindow() {
+    window = new BrowserWindow({
+      title: 'Black Hole IM · ' + profile.name,
+      width: 1180, height: 820, minWidth: 560, minHeight: 540,
+      backgroundColor: '#f5eef1', autoHideMenuBar: true,
+      webPreferences: { session: browserSession,
+        preload: join(__dirname, 'preload.cjs'),
+        devTools,
+        autoplayPolicy: 'no-user-gesture-required',
+        sandbox: true, contextIsolation: true, nodeIntegration: false,
+      },
+    });
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.on('will-navigate', event => event.preventDefault());
+    window.webContents.on('will-attach-webview', event => event.preventDefault());
+    window.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) releaseVideos();
+    });
+    window.webContents.on('render-process-gone', releaseVideos);
+    if (devTools) {
+      window.webContents.on('before-input-event', (event, input) => {
+        if (input.key !== 'F12' || input.type !== 'keyDown' || input.isAutoRepeat) return;
+        event.preventDefault();
+        window.webContents.openDevTools({ mode: 'bottom' });
+      });
+    }
+    window.on('closed', () => {
+      closeCallWindow();
+      pickedAttachment = window = undefined;
+      releaseVideos();
+    });
+    window.on('page-title-updated', event => event.preventDefault());
+    window.webContents.ipc.handle('blackhole:command', handleCommand);
+    void window.loadURL(page);
+  }
+
+  const trace = devTools ? ({ method, route, status, elapsedMs, outcome }) => {
+    const summary = `[API] ${method} ${route} ${status ?? outcome} · ${elapsedMs} ms${status && outcome ? ' · ' + outcome : ''}`;
+    console.info(summary);
+    const contents = window?.webContents;
+    if (contents && !contents.isDestroyed()) {
+      try {
+        contents.send('blackhole:api-trace', summary);
+      } catch {
+        // A renderer that closes during a request still has a terminal log.
+      }
+    }
+  } : undefined;
+  async function mlsFactory(owner, args, request) {
+    const directory = join(app.getPath('userData'), 'mls', owner);
+    const bundle = app.isPackaged ? join(process.resourcesPath, 'mls') : join(__dirname, '../out/mls/bundle');
+    const executable = join(bundle, 'bin', 'worker.exe');
+    await access(executable).catch(() => { throw new DesktopError('MLS_WORKER_UNAVAILABLE'); });
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const worker = startMlsWorker(executable, request);
+    try {
+      await worker.run('open', { ...args, directory, libraryPath: join(bundle, 'lib', 'openmls_frb.dll') });
+      return worker;
+    } catch (error) { worker.stop(); throw error; }
+  }
+  const api = profile.instanceId && new DesktopApi({ url: profile.url, fixtures, instanceId: profile.instanceId, legacyStorage: profile.legacyStorage,
+    deviceStore: localDevices(), localState: localOutbox(), cache, trace, mlsFactory });
+  const notificationSettings = new Map();
+  let ringNotice;
+  let notifiedOffer;
+  async function refreshRingNotice() {
+    if (!window || !Notification.isSupported()) return;
+    const { call } = await api.calls({ operation: 'active' });
+    if (!window || call?.state !== 'RINGING' || call.direction !== 'INCOMING' || call.muted) {
+      ringNotice?.close();
+      return;
+    }
+    if (notifiedOffer === call.id || window.isFocused()) return;
+    notifiedOffer = call.id;
+    ringNotice?.close();
+    ringNotice = new Notification({
+      title: profile.name,
+      body: call.media_mode === 'VIDEO' ? '你有一通视频来电。' : '你有一通语音来电。',
+    });
+    ringNotice.on('click', () => { window?.show(); window?.focus(); });
+    ringNotice.show();
+  }
+  function rememberConversation(data) {
+    if (data?.conversation_id) notificationSettings.set(data.conversation_id, {
+      ...notificationSettings.get(data.conversation_id), ...data,
+    });
+  }
+  const realtime = new Realtime(api, update => {
+    if (update.error) {
+      api.clearCachedSession();
+      closeCallWindow();
+      ringNotice?.close();
+    }
+    const contents = window?.webContents;
+    if (contents && !contents.isDestroyed()) contents.send('blackhole:realtime', update);
+    if (update.snapshot) {
+      notificationSettings.clear();
+      for (const item of update.snapshot) {
+        if (item.type === 'CONVERSATION') rememberConversation(item.data);
+      }
+    }
+    if (!update.events) return;
+    if (update.events.some(event => event.event === 'call.updated')) {
+      void refreshRingNotice().catch(() => {});
+    }
+    for (const event of update.events) {
+      if (event.event === 'conversation.updated') rememberConversation(event.data.conversation ?? event.data);
+    }
+    if (!window || window.isFocused() || !Notification.isSupported() || !update.liveEventIds?.length) return;
+    const events = new Set(update.liveEventIds);
+    if (update.events.some(event => {
+      if (!events.has(event.event_id) || event.event !== 'message.receive' || event.data.content_state === 'RECALLED') return false;
+      const conversation = notificationSettings.get(event.data.conversation_id);
+      return conversation?.peer_user_id === event.data.sender_user_id && conversation?.muted === false;
+    })) {
+      const notice = new Notification({ title: profile.name, body: '你收到一条新消息。' });
+      notice.on('click', () => { window?.show(); window?.focus(); });
+      notice.show();
+    }
+  });
+  const methods = new Set([
+    'servers', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
+    'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
+    'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
+    'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
+    'profile', 'updateProfile', 'copyUsername', 'sendVoice',
+    'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
+    'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
+    'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
+    'startRealtime', 'calls', 'callPreview', 'callSurface',
+    'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',
+    'decideGroupInvite', 'removeGroupMember', 'setGroupRole', 'transferGroup',
+    'report', 'reportStatus',
+    'requestRecoveryEmail', 'bindRecoveryEmail', 'issueRecoveryCode', 'requestPasswordReset', 'confirmPasswordReset',
+  ]);
+
+  loadResources();
+  const microphone = (contents, permission, details, audio) => contents === window?.webContents &&
+    permission === 'media' && details.isMainFrame && details.requestingUrl === page && audio;
+  const capture = (contents, permission, details, types) => permission === 'media' && details.isMainFrame &&
+    Boolean(types?.length) && ((contents === callWindow?.webContents && details.requestingUrl === callPage &&
+      callContext?.state.is_this_device && ['PREPARING', 'CONNECTING', 'ACTIVE'].includes(callContext.state.state) &&
+      types.every(type => type === 'audio' || type === 'video')) ||
+      (contents === window?.webContents && details.requestingUrl === page && Date.now() < cameraPreviewUntil &&
+        types.length === 1 && types[0] === 'video'));
+  browserSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(Boolean(microphone(contents, permission, details,
+      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio') || capture(contents, permission, details, details.mediaTypes))));
+  browserSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    Boolean(microphone(contents, permission, details, details.mediaType === 'audio') ||
+      capture(contents, permission, details, [details.mediaType])));
+  async function handleCall(event, operation, args) {
+    if (event.sender !== callWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+        event.senderFrame.url !== callPage || !callContext) return { ok: false, error: 'FORBIDDEN' };
+    const call = callContext.state;
+    try {
+      if (operation === 'state') return { ok: true, data: callContext };
+      if (operation === 'minimize') { callWindow.minimize(); return { ok: true }; }
+      if (operation === 'token') return { ok: true, data: await api.calls({ operation, call: call.id }) };
+      if (operation === 'action' && ['END', 'LEAVE', 'CANCEL', 'REMOVE_PARTICIPANT'].includes(args?.action)) {
+        const data = await api.calls({ operation, call: call.id, request: randomUUID(), ...args });
+        if (callContext?.state.id === call.id) updateCallWindow(data, undefined, false);
+        window?.webContents.send('blackhole:call-refresh');
+        return { ok: true, data };
+      }
+      return { ok: false, error: 'FORBIDDEN' };
+    } catch (error) { return { ok: false, error: error instanceof DesktopError ? error.code : 'REQUEST_FAILED' }; }
+  }
+  async function handleCommand(event, command, args) {
+    if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame ||
+        event.senderFrame.url !== page || !methods.has(command)) {
+      return { ok: false, error: 'FORBIDDEN' };
+    }
+    try {
+      if (command === 'servers') return { ok: true, data: { current: profile, saved: directory.list() } };
+      if (command === 'discoverServer') return { ok: true, data: await directory.discover(args) };
+      if (command === 'openServer') {
+        await openServer(args);
+        if (!profile.instanceId) setImmediate(() => window?.close());
+        return { ok: true };
+      }
+      if (!profile.instanceId) throw new DesktopError('SERVER_REQUIRED');
+      if (command === 'copyUsername') {
+        if (typeof args !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{2,31}$/.test(args)) throw new DesktopError('REQUEST_INVALID');
+        clipboard.writeText(args);
+        return { ok: true };
+      }
+      if (command === 'calls' && args?.operation === 'token') throw new DesktopError('FORBIDDEN');
+      if (command === 'callPreview') {
+        cameraPreviewUntil = args === true && (await api.calls({ operation: 'active' })).enabled ? Date.now() + 30000 : 0;
+        return { ok: true, data: cameraPreviewUntil > 0 };
+      }
+      if (command === 'callSurface') {
+        const current = await api.calls({ operation: 'active' });
+        updateCallWindow(current.call?.id === args?.id ? current.call : null, args?.choices, args?.show === true);
+        return { ok: true };
+      }
+      const progress = (direction, id = args) => detail => {
+        if (event.sender.isDestroyed()) return;
+        try {
+          event.sender.send('blackhole:attachment-progress', { ...detail, direction, id });
+        } catch {
+          // Closing the window should not interrupt an in-flight transfer.
+        }
+      };
+      if (command === 'pickAttachment') {
+        const { conversationId, scope } = args ?? {};
+        if (api.pendingAttachment(conversationId, scope)) return { ok: true, data: { pending: true } };
+        if (api.pending(args)) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
+        pickedAttachment = undefined;
+        const picked = await dialog.showOpenDialog(window, { properties: ['openFile'], title: '选择媒体或文件' });
+        if (picked.canceled) return { ok: true, data: null };
+        const filename = picked.filePaths[0];
+        if ((await stat(filename)).size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+        const token = randomUUID();
+        const videoPath = mediaType(filename)?.startsWith('video/') ? '/picked-video/' + token : undefined;
+        pickedAttachment = { conversationId, scope, token, filename, videoPath };
+        return { ok: true, data: { token, ...(videoPath ? { videoUrl: 'blackhole://desktop' + videoPath } : {}) } };
+      }
+      if (command === 'sendAttachment') {
+        const { conversationId, token, poster, encryptionMode, replyTo, topicId, scope } = args ?? {};
+        const emit = progress('upload', conversationId);
+        if (api.pendingAttachment(conversationId, scope)) {
+          return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit, undefined, encryptionMode, replyTo, topicId, scope) };
+        }
+        const picked = pickedAttachment;
+        if (!picked || picked.conversationId !== conversationId || picked.scope !== scope || picked.token !== token) {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        pickedAttachment = undefined;
+        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode, replyTo, topicId, scope) };
+      }
+      if (command === 'sendVoice') {
+        const { conversationId, scope, encryptionMode, replyTo, topicId, bytes, duration } = args ?? {};
+        if (!ArrayBuffer.isView(bytes) || !validVoiceDuration(duration, bytes.byteLength)) {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        const voice = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (voice.toString('ascii', 0, 4) !== 'RIFF' || voice.toString('ascii', 8, 12) !== 'WAVE') {
+          throw new DesktopError('REQUEST_INVALID');
+        }
+        return { ok: true, data: await api.sendAttachment(conversationId, '语音.wav', progress('upload', conversationId),
+          undefined, encryptionMode, replyTo, topicId, scope, { bytes: voice, duration }) };
+      }
+      if (command === 'previewAttachment') {
+        return { ok: true, data: await api.previewAttachment(args, progress('preview')) };
+      }
+      if (command === 'thumbnailAttachment') {
+        return { ok: true, data: await api.previewAttachment(args, undefined, true) };
+      }
+      if (command === 'loadInlineVideo') {
+        const { id, requestId } = args ?? {};
+        if (!Number.isSafeInteger(requestId) || inlineTransfers.has(requestId)) throw new DesktopError('REQUEST_INVALID');
+        const controller = new AbortController();
+        inlineTransfers.set(requestId, controller);
+        try {
+          return { ok: true, data: await api.previewAttachment(id, undefined, true, controller.signal) };
+        } finally {
+          if (inlineTransfers.get(requestId) === controller) inlineTransfers.delete(requestId);
+        }
+      }
+      if (command === 'cancelInlineVideo') {
+        inlineTransfers.get(args)?.abort();
+        return { ok: true };
+      }
+      if (command === 'openVideo') {
+        const entry = api.streamableVideo(args);
+        const path = '/stream-video/' + randomUUID();
+        activeVideos.set(path, { ...entry, controller: new AbortController(),
+          bytes: (start, end, signal) => api.videoBytes(args, start, end, signal) });
+        return { ok: true, data: 'blackhole://desktop' + path };
+      }
+      if (command === 'closeVideo') {
+        if (typeof args === 'string' && args.startsWith('blackhole://desktop/stream-video/')) closeVideo(new URL(args).pathname);
+        return { ok: true };
+      }
+      if (command === 'saveAttachment') {
+        const picked = await dialog.showSaveDialog(window, { defaultPath: api.attachmentName(args) });
+        if (picked.canceled) return { ok: true, data: false };
+        await api.saveAttachment(args, picked.filePath, progress('download'));
+        return { ok: true, data: true };
+      }
+      if (command === 'logout') {
+        cameraPreviewUntil = 0;
+        closeCallWindow();
+        ringNotice?.close();
+        notifiedOffer = undefined;
+        realtime.stop();
+        notificationSettings.clear();
+        pickedAttachment = undefined;
+        releaseVideos();
+      }
+      if (command === 'startRealtime') {
+        try { api.realtimeCredentials(); }
+        catch (error) { if (error.code !== 'NETWORK_UNAVAILABLE') throw error; }
+        realtime.start();
+        return { ok: true };
+      }
+      if (command === 'conversationSettings') {
+        const data = await api.conversationSettings(args);
+        rememberConversation({ conversation_id: args.conversationId, ...data });
+        return { ok: true, data };
+      }
+      if (command === 'history') {
+        const run = realtime.run;
+        const data = await api.history(args);
+        if (run) realtime.recordHistory(data.items, run);
+        return { ok: true, data };
+      }
+      if (command === 'list' && args === 'conversations') {
+        const data = await api.list(args);
+        for (const conversation of data.items) rememberConversation(conversation);
+        return { ok: true, data };
+      }
+      return { ok: true, data: await api[command](args) };
+    } catch (error) {
+      if (!(error instanceof DesktopError)) return { ok: false, error: 'REQUEST_FAILED' };
+      return { ok: false, error: error.code, retryAfter: error.retryAfter };
+    }
+  }
+  createWindow();
+  window.once('closed', () => {
+    realtime.stop();
+    api?.stopEncryption();
+    ringNotice?.close();
+    browserSession.protocol.unhandle('blackhole');
+    browserSession.setPermissionRequestHandler(null);
+    browserSession.setPermissionCheckHandler(null);
+  });
+  return window;
+}
+
+module.exports = { createServerWindow };

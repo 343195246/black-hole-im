@@ -10,6 +10,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'api/im_api.dart';
+import 'api/device_identity.dart' show deviceStorage;
+
+import 'package:crypto/crypto.dart' show sha256;
+
 import 'api/fixture_attachment.dart';
 import 'api/realtime.dart';
 import 'app_theme.dart';
@@ -23,6 +27,7 @@ part 'report_dialog.dart';
 part 'recovery_dialog.dart';
 part 'navigation_pages.dart';
 part 'calls.dart';
+part 'servers.dart';
 
 const _videoPosterChannel = MethodChannel('blackhole/video-poster');
 const _localStateChannel = MethodChannel('blackhole/local-state');
@@ -48,38 +53,26 @@ void main() {
       : fixture
       ? 'http://$localHost:$port'
       : '';
-  try {
-    runApp(
-      BlackHoleApp(
-        appearancePreferences: const AppearancePreferences(),
-        api: ImApi(
-          baseUri: Uri.parse(address),
-          allowFixture: fixture,
-          enableRealtime: true,
-          enableOfflineCache: fixture,
-          localState: fixture
-              ? () async {
-                  final path = await _localStateChannel.invokeMethod<String>(
-                    'directory',
-                  );
-                  if (path == null)
-                    throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
-                  return Directory(path);
-                }
-              : null,
-        ),
-      ),
-    );
-  } on ImApiError {
-    runApp(const BlackHoleApp(appearancePreferences: AppearancePreferences()));
-  } on FormatException {
-    runApp(const BlackHoleApp(appearancePreferences: AppearancePreferences()));
-  }
+  runApp(
+    BlackHoleApp(
+      appearancePreferences: const AppearancePreferences(),
+      initialServer: address,
+      allowLocalFixtures: fixture,
+    ),
+  );
 }
 
 class BlackHoleApp extends StatefulWidget {
-  const BlackHoleApp({super.key, this.api, this.appearancePreferences});
+  const BlackHoleApp({
+    super.key,
+    this.api,
+    this.appearancePreferences,
+    this.initialServer,
+    this.allowLocalFixtures = false,
+  });
   final ImApi? api;
+  final String? initialServer;
+  final bool allowLocalFixtures;
   final AppearancePreferences? appearancePreferences;
 
   @override
@@ -87,8 +80,6 @@ class BlackHoleApp extends StatefulWidget {
 }
 
 class _BlackHoleAppState extends State<BlackHoleApp> {
-  Session? _session;
-  late bool _restoringSession = widget.api?.supportsOfflineCache == true;
   ThemeMode _themeMode = ThemeMode.system;
   int _appearanceRevision = 0;
   Future<void> _appearanceWrites = Future.value();
@@ -96,7 +87,6 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
   @override
   void initState() {
     super.initState();
-    if (_restoringSession) unawaited(_restoreSession());
     if (widget.appearancePreferences case final preferences?) {
       unawaited(_restoreAppearance(preferences));
     }
@@ -134,8 +124,58 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
     return saved || revision != _appearanceRevision;
   }
 
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Black Hole IM',
+      debugShowCheckedModeBanner: false,
+      locale: const Locale('zh', 'CN'),
+      supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: lightAppTheme,
+      darkTheme: darkAppTheme,
+      themeMode: _themeMode,
+      home: widget.api == null
+          ? _ServerWorkspaces(
+              initial: widget.initialServer ?? '',
+              allowLocalFixtures: widget.allowLocalFixtures,
+              themeMode: _themeMode,
+              onAppearanceChanged: _changeAppearance,
+            )
+          : _AccountWorkspace(
+              api: widget.api!,
+              themeMode: _themeMode,
+              onAppearanceChanged: _changeAppearance,
+            ),
+    );
+  }
+}
+
+class _AccountWorkspace extends StatefulWidget {
+  const _AccountWorkspace({
+    required this.api,
+    required this.themeMode,
+    required this.onAppearanceChanged,
+  });
+  final ImApi api;
+  final ThemeMode themeMode;
+  final Future<bool> Function(ThemeMode) onAppearanceChanged;
+  @override
+  State<_AccountWorkspace> createState() => _AccountWorkspaceState();
+}
+
+class _AccountWorkspaceState extends State<_AccountWorkspace> {
+  Session? _session;
+  late bool _restoringSession = widget.api.supportsOfflineCache;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_restoringSession) unawaited(_restoreSession());
+  }
+
   Future<void> _restoreSession() async {
-    final saved = await widget.api!.restoreSession();
+    final saved = await widget.api.restoreSession();
     if (mounted)
       setState(() {
         _session = saved;
@@ -144,13 +184,13 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
   }
 
   Future<void> _useSession(Session session) async {
-    await widget.api?.rememberSession(session);
+    await widget.api.rememberSession(session);
     if (mounted) setState(() => _session = session);
   }
 
   @override
   void dispose() {
-    widget.api?.close();
+    widget.api.close();
     super.dispose();
   }
 
@@ -158,7 +198,7 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
     final session = _session;
     final api = widget.api;
     setState(() => _session = null);
-    if (session != null && api != null) {
+    if (session != null) {
       try {
         await api.logout(session);
       } on ImApiError {
@@ -171,54 +211,33 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
   Widget build(BuildContext context) {
     final api = widget.api;
     final session = _session;
-    return MaterialApp(
-      title: 'Black Hole IM',
-      debugShowCheckedModeBanner: false,
-      locale: const Locale('zh', 'CN'),
-      supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      theme: lightAppTheme,
-      darkTheme: darkAppTheme,
-      themeMode: _themeMode,
-      home: api == null
-          ? const Scaffold(
-              body: SafeArea(
-                child: Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text('请配置 HTTPS 服务地址（IM_API_BASE_URL）。'),
-                  ),
-                ),
-              ),
-            )
-          : _restoringSession
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-          : session == null
-          ? _AuthScreen(
-              api: api,
-              onSession: (value) => unawaited(_useSession(value)),
-            )
-          : session.status == DeviceStatus.active
-          ? _Inbox(
-              api: api,
-              session: session,
-              themeMode: _themeMode,
-              onAppearanceChanged: _changeAppearance,
-              onLogout: _logout,
-            )
-          : _DeviceGate(
-              api: api,
-              session: session,
-              onStatus: (value) {
-                if (value == DeviceStatus.revoked) {
-                  unawaited(_logout());
-                } else {
-                  unawaited(_useSession(session.withStatus(value)));
-                }
-              },
-              onLogout: _logout,
-            ),
-    );
+    return _restoringSession
+        ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+        : session == null
+        ? _AuthScreen(
+            api: api,
+            onSession: (value) => unawaited(_useSession(value)),
+          )
+        : session.status == DeviceStatus.active
+        ? _Inbox(
+            api: api,
+            session: session,
+            themeMode: widget.themeMode,
+            onAppearanceChanged: widget.onAppearanceChanged,
+            onLogout: _logout,
+          )
+        : _DeviceGate(
+            api: api,
+            session: session,
+            onStatus: (value) {
+              if (value == DeviceStatus.revoked) {
+                unawaited(_logout());
+              } else {
+                unawaited(_useSession(session.withStatus(value)));
+              }
+            },
+            onLogout: _logout,
+          );
   }
 }
 
@@ -555,6 +574,7 @@ class _AuthScreenState extends State<_AuthScreen> {
           padding: const EdgeInsets.fromLTRB(20, 32, 20, 24),
           children: [
             const _Brand(),
+            const _ServerLink(),
             const SizedBox(height: 32),
             Text(
               _register ? '注册账号' : '登录',
@@ -657,7 +677,8 @@ class _AuthScreenState extends State<_AuthScreen> {
                             : '登录',
                       ),
                     ),
-                    if (!_register && widget.api.allowFixture)
+                    if (!_register &&
+                        (widget.api.allowFixture || widget.api.signedDevices))
                       TextButton(
                         onPressed: _busy
                             ? null
@@ -721,6 +742,7 @@ class _DeviceGateState extends State<_DeviceGate> {
   bool _busy = false;
   String? _message;
   String? _verificationId;
+  String? _fingerprint;
   bool _failed = false;
 
   @override
@@ -758,6 +780,7 @@ class _DeviceGateState extends State<_DeviceGate> {
         setState(() {
           _message = '设备仍待验证。';
           _verificationId = verification['verification_id'] as String?;
+          _fingerprint = verification['fingerprint'] as String?;
         });
       }
     } on ImApiError catch (error) {
@@ -777,7 +800,7 @@ class _DeviceGateState extends State<_DeviceGate> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const _Brand()),
+    appBar: AppBar(title: const _Brand(), actions: const [_ServerLink()]),
     body: ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -799,17 +822,18 @@ class _DeviceGateState extends State<_DeviceGate> {
           onPressed: _busy ? null : () => _check(),
           child: Text(_busy ? '检查中…' : '刷新验证状态'),
         ),
-        if (widget.api.allowFixture) ...[
-          const _FixtureNotice(),
+        if (widget.api.allowFixture || widget.api.signedDevices) ...[
+          if (widget.api.allowFixture) const _FixtureNotice(),
           if (_verificationId != null) ...[
-            const Text('联调授权资料'),
+            Text(widget.api.allowFixture ? '联调授权资料' : '设备授权资料'),
+            if (_fingerprint != null) SelectableText('指纹 · $_fingerprint'),
             SelectableText('设备 ID · ${widget.session.deviceId}'),
             SelectableText('验证 ID · $_verificationId'),
             const SizedBox(height: 12),
           ],
           OutlinedButton(
             onPressed: _busy ? null : () => _check(activate: true),
-            child: const Text('联调验证此设备'),
+            child: Text(widget.api.allowFixture ? '联调验证此设备' : '提交设备验证'),
           ),
         ],
         TextButton(
@@ -898,6 +922,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   late Future<JsonObject> _rows = _load();
   final _query = TextEditingController();
   final _chatSearch = TextEditingController();
+  bool _selectedWorkspace = true;
+  bool _appResumed = true;
   _ChatFilter _chatFilter = _ChatFilter.all;
   Future<JsonObject>? _results;
   final _invitingContacts = <String>{};
@@ -918,6 +944,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (api.supportsMls)
+      unawaited(api.replenishPackages(session).catchError((Object _) {}));
     if (!api.enableRealtime) return;
     WidgetsBinding.instance.addObserver(this);
     final calls = _calls = _Calls(api, session);
@@ -926,35 +954,55 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       final overlay = _callOverlay = OverlayEntry(
         builder: (_) => _CallOverlay(calls),
       );
-      Overlay.of(context, rootOverlay: true).insert(overlay);
-      calls.setForeground(true);
+      Overlay.of(context).insert(overlay);
+      calls.setForeground(_selectedWorkspace && _appResumed);
     });
     final realtime = RealtimeSession(api, session);
     _realtime = realtime;
     _realtimeSubscription = realtime.updates.listen(_onRealtimeUpdate);
     final state = WidgetsBinding.instance.lifecycleState;
-    realtime.setForeground(state == null || state == AppLifecycleState.resumed);
+    _appResumed = state == null || state == AppLifecycleState.resumed;
+    realtime.setForeground(_appResumed);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final selected = _ServerScope.of(context)?.selected ?? true;
+    if (selected != _selectedWorkspace) {
+      _selectedWorkspace = selected;
+      _calls?.setForeground(selected && _appResumed);
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appResumed = state == AppLifecycleState.resumed;
+    if (_appResumed && api.supportsMls)
+      unawaited(api.replenishPackages(session).catchError((Object _) {}));
     _realtime?.setForeground(state == AppLifecycleState.resumed);
-    _calls?.setForeground(state == AppLifecycleState.resumed);
+    _calls?.setForeground(_appResumed && _selectedWorkspace);
   }
 
   void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (!_selectedWorkspace &&
+        update.event == 'message.receive' &&
+        update.data['is_own'] != true) {
+      _ServerScope.of(context)?.newActivity();
+    }
     if (const {
-      'call.updated',
-      'snapshot',
-      'group.updated',
-      'block.updated',
-      'contact.updated',
-    }.contains(update.event)) {
+          'call.updated',
+          'snapshot',
+          'group.updated',
+          'block.updated',
+          'contact.updated',
+        }.contains(update.event) &&
+        (_selectedWorkspace || _calls?.onDevice == true)) {
       unawaited(_calls?.refresh());
     }
     if (update.event == 'session.unavailable') {
       final message = update.data['message'];
-      if (message is String) {
+      if (message is String && _selectedWorkspace) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(message)));
       }
@@ -1125,7 +1173,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     );
     if (!mounted) return;
     if (message == true && contact != null) {
-      await _openContactChat(contact, 'CLOUD');
+      await _openContactChat(contact, api.defaultChatMode);
     } else if (user == null && _tab == 2) {
       setState(() {
         _settingsProfile = api.userProfile(session);
@@ -1150,7 +1198,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 stringField(room, 'conversation_id'),
                 '${room['topic_title'] ?? room['name']}',
                 group: true,
-                encryptionMode: 'CLOUD',
+                encryptionMode: _chatMode(room),
                 room: {...room, 'can_send': _canSendInRoom(room)},
               ),
             );
@@ -1181,12 +1229,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       if (!mounted || result == null) return;
       final (group, title) = result;
       if (group['conversation_id'] case final String conversation
-          when group['encryption_mode'] == 'CLOUD') {
+          when group['encryption_mode'] == 'CLOUD' ||
+              group['crypto_protocol'] == 'MLS_1') {
         await _chat(
           conversation,
           title,
           group: true,
-          encryptionMode: 'CLOUD',
+          encryptionMode: _chatMode(group),
           room: {...group, 'role': 'OWNER', 'can_send': true},
         );
       } else {
@@ -1205,9 +1254,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     final source = await _roomText(context, '查找或加入', hint: '@公开名称或邀请链接');
     if (!mounted || source == null || source.trim().isEmpty) return;
     final query = source.trim();
-    final token = RegExp(r'^(?:blackhole://invite/)?([\w-]{32})$')
-        .firstMatch(query)?[1];
     try {
+      final token = api.roomInviteToken(query);
       final JsonObject? room = token != null
           ? await api.previewRoomLink(session, token)
           : resultItems(await api.discoverRooms(session, query)).firstOrNull;
@@ -1388,6 +1436,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             ?.copyWith(fontWeight: FontWeight.w600),
       ),
       actions: [
+        const _ServerLink(),
         if (_tab == 0)
           IconButton(
             tooltip: '发起会话',
@@ -1554,6 +1603,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                             '频道'
                           else if (isGroup)
                             '群聊'
+                          else if (row['crypto_protocol'] == 'MLS_1')
+                            '端到端加密'
                           else if (row['encryption_mode'] == 'CLOUD')
                             '云聊天'
                           else
@@ -1610,7 +1661,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                       ),
                       onLongPress: () => _showChatOptions(row, title),
                       onTap:
-                          groupId is String && row['encryption_mode'] != 'CLOUD'
+                          groupId is String &&
+                              row['encryption_mode'] != 'CLOUD' &&
+                              row['crypto_protocol'] != 'MLS_1'
                           ? () => _openGroup(groupId)
                           : () => _chat(
                               id,
@@ -1618,8 +1671,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                               group: isGroup,
                               room: isGroup ? row : null,
                               peer: row['peer_user_id'] as String?,
-                              encryptionMode:
-                                  row['encryption_mode'] as String? ?? 'E2EE',
+                              encryptionMode: _chatMode(row),
                             ),
                     );
                   case 1:
@@ -1707,7 +1759,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             ),
       onLongPress: search == null ? () => _showContactOptions(row) : null,
       onTap: search == null
-          ? () => _openContactChat(row, 'CLOUD')
+          ? () => _openContactChat(row, api.defaultChatMode)
           : () {
               if (identical(search, _results)) unawaited(_openProfile(user));
             },
@@ -1767,7 +1819,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     final user = stringField(row, 'user_id');
     final choice = await _showActions(context, _profileLabel(row), [
       _choice('profile', '查看资料', Icons.person_outline),
-      _choice('secret', '打开秘密聊天（联调）', Icons.lock_outline),
+      if (api.signedDevices) _choice('cloud', '打开云聊天', Icons.cloud_outlined),
+      if (api.allowFixture) _choice('secret', '打开秘密聊天（联调）', Icons.lock_outline),
       _choice('report', '举报用户', Icons.flag_outlined),
       _choice('移除好友', '移除好友', Icons.person_remove_outlined, danger: true),
       _choice('拉黑', '拉黑', Icons.block_outlined, danger: true),
@@ -1776,6 +1829,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     switch (choice) {
       case 'profile':
         await _openProfile(user, row);
+      case 'cloud':
+        await _openContactChat(row, 'CLOUD');
       case 'secret':
         await _openContactChat(row, 'E2EE');
       case 'report':
@@ -1944,7 +1999,7 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       '查询举报',
       () => _lookupReport(context, api, session),
     ),
-    if (api.allowFixture) ...[
+    if (api.allowFixture || api.signedDevices) ...[
       _settingsTile(
         Icons.email_outlined,
         '绑定恢复邮箱',
@@ -2107,7 +2162,12 @@ class _BlockedUsersState extends State<_BlockedUsers> {
 }
 
 class _ApprovalDialog extends StatefulWidget {
-  const _ApprovalDialog({this.deviceName, this.fingerprint});
+  const _ApprovalDialog({
+    this.deviceName,
+    this.fingerprint,
+    required this.signed,
+  });
+  final bool signed;
   final String? deviceName;
   final String? fingerprint;
 
@@ -2117,10 +2177,11 @@ class _ApprovalDialog extends StatefulWidget {
 
 class _ApprovalDialogState extends State<_ApprovalDialog> {
   String _verification = '';
+  String _fingerprint = '';
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('联调批准设备'),
+    title: Text(widget.signed ? '批准设备' : '联调批准设备'),
     scrollable: true,
     content: Column(
       mainAxisSize: MainAxisSize.min,
@@ -2129,7 +2190,7 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
         if (widget.deviceName case final name?)
           Text('批准设备 $name', style: Theme.of(context).textTheme.titleSmall),
         const Text('请在待验证设备上核对授权资料，再输入验证 ID。'),
-        if (widget.fingerprint case final fingerprint?)
+        if (widget.fingerprint case final fingerprint? when !widget.signed)
           SelectableText('指纹 · $fingerprint'),
         const SizedBox(height: 12),
         TextField(
@@ -2137,6 +2198,13 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
           decoration: const InputDecoration(labelText: '待验证设备显示的验证 ID'),
           onChanged: (value) => setState(() => _verification = value.trim()),
         ),
+        if (widget.signed)
+          TextField(
+            autocorrect: false,
+            decoration: const InputDecoration(labelText: '待验证设备显示的指纹'),
+            onChanged: (value) =>
+                setState(() => _fingerprint = value.trim().toLowerCase()),
+          ),
       ],
     ),
     actions: [
@@ -2145,9 +2213,12 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
         child: const Text('取消'),
       ),
       FilledButton(
-        onPressed: _verification.isEmpty
+        onPressed:
+            _verification.isEmpty ||
+                (widget.signed &&
+                    !RegExp(r'^[0-9a-f]{64}$').hasMatch(_fingerprint))
             ? null
-            : () => Navigator.pop(context, _verification),
+            : () => Navigator.pop(context, (_verification, _fingerprint)),
         child: const Text('批准'),
       ),
     ],
@@ -2162,6 +2233,10 @@ bool _canSendInRoom(JsonObject room) => switch (room['role']) {
   'MEMBER' => room['type'] == 'GROUP' && room['members_can_send'] == true,
   _ => false,
 };
+
+String _chatMode(JsonObject row) => row['crypto_protocol'] == 'MLS_1'
+    ? 'MLS_1'
+    : row['encryption_mode'] as String? ?? 'E2EE';
 
 String _conversationTitle(JsonObject row) =>
     row['type'] == 'GROUP' || row['type'] == 'CHANNEL'
@@ -2385,6 +2460,11 @@ class _ConversationState extends State<_Conversation>
   JsonObject? _reply;
   bool get _channel => _room?['type'] == 'CHANNEL';
   bool get _manager => const {'OWNER', 'ADMIN'}.contains(_room?['role']);
+  bool get _mlsChat => widget.encryptionMode == 'MLS_1';
+  String? _mlsStatus;
+  bool _mlsPreparing = false;
+  List<MlsPeer> _unverified = [];
+  final _cleartext = <String, String>{};
   bool get _canSend => !widget.group || _room?['can_send'] == true;
   String? get _groupId => _room?['group_id'] as String?;
   String? get _topicId => widget.room?['topic_id'] as String?;
@@ -2413,9 +2493,15 @@ class _ConversationState extends State<_Conversation>
   bool _sending = false;
   String? _uploadKind;
   int? _uploadPercent;
-  bool _fixture = false;
+  bool _composerReady = false;
   bool _showLatest = false;
   bool _inCall = false;
+  bool _workspaceVisible = true;
+  bool get _viewed =>
+      _workspaceVisible &&
+      ModalRoute.of(context)?.isCurrent == true &&
+      (WidgetsBinding.instance.lifecycleState == null ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
 
   @override
   void initState() {
@@ -2427,9 +2513,78 @@ class _ConversationState extends State<_Conversation>
     widget.calls?.addListener(_callActivity);
     WidgetsBinding.instance.addObserver(this);
     _realtimeSubscription = widget.realtime?.listen(_onRealtimeUpdate);
-    _fixture = widget.api.hasCachedSession(widget.session);
+    _composerReady =
+        widget.api.hasCachedSession(widget.session) &&
+        (widget.api.allowFixture || widget.encryptionMode == 'CLOUD');
     unawaited(_refresh());
-    if (widget.api.allowFixture) unawaited(_checkFixture());
+    if (_mlsChat) unawaited(_prepareEncrypted());
+    if (widget.api.allowFixture ||
+        widget.api.signedDevices && widget.encryptionMode == 'CLOUD')
+      unawaited(_restoreComposer());
+  }
+
+  Future<void> _prepareEncrypted({bool confirm = false}) async {
+    if (_mlsPreparing) return;
+    setState(() {
+      _mlsPreparing = true;
+      _mlsStatus = null;
+    });
+    final api = widget.api;
+    try {
+      if (confirm && _unverified.isNotEmpty) {
+        final reviewed = List<MlsPeer>.of(_unverified);
+        final allow = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('核对设备指纹'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('请通过可信渠道与成员核对以下设备。'),
+                for (final peer in reviewed)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: SelectableText(
+                      '${peer.userId} · ${peer.deviceId}\n${peer.fingerprint}',
+                    ),
+                  ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('已核对全部指纹'),
+              ),
+            ],
+          ),
+        );
+        if (allow != true || !mounted) return;
+        await api.trustPeers(widget.session, widget.id, reviewed);
+      }
+      await api.replenishPackages(widget.session);
+      final peers = await api.unverifiedPeers(widget.session, widget.id);
+      if (!mounted) return;
+      setState(() => _unverified = peers);
+      if (peers.isNotEmpty) throw const ImApiError('MLS_TRUST_REQUIRED');
+      await api.prepareMls(widget.session, widget.id);
+      if (!mounted) return;
+      await _restoreComposer();
+      if (mounted) await _refresh();
+    } on ImApiError catch (error) {
+      if (mounted)
+        setState(() {
+          _mlsStatus = error.message;
+          _composerReady = false;
+        });
+    } finally {
+      if (mounted) setState(() => _mlsPreparing = false);
+    }
   }
 
   void _updateComposeMode() {
@@ -2444,15 +2599,32 @@ class _ConversationState extends State<_Conversation>
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final selected = _ServerScope.of(context)?.selected ?? true;
+    if (_workspaceVisible == selected) return;
+    _workspaceVisible = selected;
+    if (!selected) _voicePlayback.value = null;
+    _syncPlayback();
+    if (selected) _queueRealtimeRead();
+  }
+
+  void _syncPlayback() {
+    final state = WidgetsBinding.instance.lifecycleState;
+    _inlinePlayback.setForeground(
+      !_inCall &&
+          _workspaceVisible &&
+          (state == null || state == AppLifecycleState.resumed),
+    );
+  }
+
   void _callActivity() {
     final inCall = widget.calls?.onDevice == true;
     if (!mounted || inCall == _inCall) return;
     setState(() => _inCall = inCall);
     if (inCall) _voicePlayback.value = null;
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    _inlinePlayback.setForeground(
-      !inCall && (lifecycle == null || lifecycle == AppLifecycleState.resumed),
-    );
+    _syncPlayback();
   }
 
   Future<void> _chooseAttachment() async {
@@ -2474,7 +2646,7 @@ class _ConversationState extends State<_Conversation>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _inlinePlayback.setForeground(
-      !_inCall && state == AppLifecycleState.resumed,
+      !_inCall && _workspaceVisible && state == AppLifecycleState.resumed,
     );
     if (state == AppLifecycleState.paused) _voicePlayback.value = null;
   }
@@ -2482,9 +2654,10 @@ class _ConversationState extends State<_Conversation>
   @override
   void didChangeMetrics() => _inlinePlayback.viewportChanged();
 
-  Future<void> _checkFixture() async {
+  Future<void> _restoreComposer() async {
     try {
-      if (!_fixture) await widget.api.requireFixtureServer();
+      if (!_composerReady)
+        await widget.api.requireMessageMode(widget.encryptionMode);
       final draft = await widget.api.pendingFixtureMessage(
         widget.session,
         widget.id,
@@ -2496,11 +2669,11 @@ class _ConversationState extends State<_Conversation>
           if (draft != null && draft['attachment_ids'] == null) {
             _composer.text = widget.api.fixtureDraftText(draft);
           }
-          _fixture = true;
+          _composerReady = true;
         });
       }
-    } on ImApiError {
-      // Sending requires an explicitly configured fixture server.
+    } on ImApiError catch (error) {
+      if (_mlsChat && mounted) setState(() => _mlsStatus = error.message);
     }
   }
 
@@ -2564,7 +2737,34 @@ class _ConversationState extends State<_Conversation>
       );
       if (!mounted || (older && _before != before)) return;
       final items = resultItems(page);
-      widget.recordHistory?.call(items);
+      if (_mlsChat) {
+        for (final row in items) {
+          final id = row['message_id'];
+          if (id is! String ||
+              row['content_state'] != 'AVAILABLE' ||
+              _cleartext.containsKey(id))
+            continue;
+          try {
+            final text = await widget.api.decryptText(
+              widget.session,
+              widget.id,
+              row,
+            );
+            if (!mounted) return;
+            _cleartext[id] = text;
+          } on ImApiError catch (e) {
+            if (e.code != 'MLS_INVALID' && e.code != 'MLS_PENDING') break;
+          }
+        }
+      }
+      if (!mounted) return;
+      widget.recordHistory?.call(
+        _mlsChat
+            ? items
+                  .where((row) => _cleartext.containsKey(row['message_id']))
+                  .toList()
+            : items,
+      );
       setState(() {
         if (!older && items.isEmpty) _messageIndex.clear();
         // A disjoint latest page starts a new contiguous history window.
@@ -2593,7 +2793,9 @@ class _ConversationState extends State<_Conversation>
       if (!older &&
           _topicId == null &&
           _discussionPost == null &&
+          _viewed &&
           items.isNotEmpty &&
+          (!_mlsChat || _cleartext.containsKey(items.first['message_id'])) &&
           items.first['seq'] is String) {
         final seq = items.first['seq'] as String;
         unawaited(
@@ -2670,6 +2872,7 @@ class _ConversationState extends State<_Conversation>
         });
       } else {
         unawaited(_refreshRoom());
+        if (_mlsChat) unawaited(_prepareEncrypted());
       }
       return;
     }
@@ -2696,6 +2899,10 @@ class _ConversationState extends State<_Conversation>
             _discussionPost != null &&
                 data['reply_message_id'] != _discussionPost)
           return;
+        if (_mlsChat) {
+          _reloadSnapshotHistory();
+          return;
+        }
         final id = data['message_id'];
         if (id is! String || _messageChanges.containsKey(id)) return;
         setState(() {
@@ -2725,6 +2932,7 @@ class _ConversationState extends State<_Conversation>
               ..remove('attachment_ids')
               ..remove('envelope');
         setState(() {
+          _cleartext.remove(id);
           _messageChanges[id] = recalled;
           if (_room?['pinned_message_id'] == id) {
             _room = {...?_room, 'pinned_message_id': null};
@@ -2737,6 +2945,7 @@ class _ConversationState extends State<_Conversation>
         final id = data['message_id'];
         if (id is! String) return;
         setState(() {
+          _cleartext.remove(id);
           _messageChanges[id] = null;
           _messageIndex.remove(id);
           _ownMessages.remove(id);
@@ -2781,6 +2990,13 @@ class _ConversationState extends State<_Conversation>
   Future<void> _showRoomMessage(String id) async {
     try {
       final message = await widget.api.message(widget.session, id);
+      if (_mlsChat && message['content_state'] == 'AVAILABLE') {
+        _cleartext[id] = await widget.api.decryptText(
+          widget.session,
+          widget.id,
+          message,
+        );
+      }
       if (mounted)
         await showDialog<void>(
           context: context,
@@ -2807,7 +3023,8 @@ class _ConversationState extends State<_Conversation>
       _readTimer = null;
       if (!mounted ||
           _messages.isEmpty ||
-          ModalRoute.of(context)?.isCurrent != true)
+          !_viewed ||
+          _mlsChat && !_cleartext.containsKey(_messages.first['message_id']))
         return;
       final seq = _messages.first['seq'];
       if (seq is! String) return;
@@ -2832,7 +3049,7 @@ class _ConversationState extends State<_Conversation>
 
   Future<bool> _send({FileType? pick, VoiceDraft? voice}) async {
     final message = _composer.text.trim();
-    if (!_fixture ||
+    if (!_composerReady ||
         !_canSend ||
         _sending ||
         (_pending == null && message.isEmpty && pick == null && voice == null))
@@ -2907,6 +3124,10 @@ class _ConversationState extends State<_Conversation>
       return true;
     } on ImApiError catch (error) {
       if (!mounted) return false;
+      if (_mlsChat &&
+          (error.code.startsWith('MLS_') || error.code == 'STATE_CONFLICT')) {
+        unawaited(_prepareEncrypted());
+      }
       if (error.status != null &&
           error.status! < 500 &&
           error.status != 429 &&
@@ -3007,10 +3228,11 @@ class _ConversationState extends State<_Conversation>
             timestamp == null ||
             DateTime.now().difference(timestamp) < const Duration(minutes: 2));
     final choice = await _showActions(context, '消息操作', [
-      if (!_channel &&
+      if (!_mlsChat &&
+          !_channel &&
           _discussionPost == null &&
           _groupId != null &&
-          _fixture &&
+          _composerReady &&
           _canSend &&
           _pending == null &&
           !_sending &&
@@ -3022,7 +3244,8 @@ class _ConversationState extends State<_Conversation>
           _room?['pinned_message_id'] == row['message_id'] ? '取消置顶' : '置顶消息',
           Icons.push_pin_outlined,
         ),
-        if (_channel &&
+        if (!_mlsChat &&
+            _channel &&
             (row['attachment_ids'] is! List ||
                 (row['attachment_ids'] as List).isEmpty))
           _choice('edit', '编辑帖子', Icons.edit_outlined),
@@ -3042,7 +3265,7 @@ class _ConversationState extends State<_Conversation>
       case 'report':
         final message = _message(row);
         final preview =
-            _fixture &&
+            _composerReady &&
                 (row['content_state'] == 'AVAILABLE' ||
                     row['content_state'] == 'LOCAL_ONLY') &&
                 !message.startsWith(attachmentMarker)
@@ -3071,7 +3294,7 @@ class _ConversationState extends State<_Conversation>
           id: stringField(room, 'conversation_id'),
           title: title,
           group: true,
-          encryptionMode: 'CLOUD',
+          encryptionMode: _chatMode(room),
           room: room,
           realtime: widget.realtime,
           recordHistory: widget.recordHistory,
@@ -3257,7 +3480,7 @@ class _ConversationState extends State<_Conversation>
         receipt = '已送达';
       }
     }
-    final attachment = _fixture
+    final attachment = _composerReady
         ? FixtureAttachment.fromPayload(
             content,
             row['attachment_ids'],
@@ -3558,8 +3781,12 @@ class _ConversationState extends State<_Conversation>
       case 'KEY_UNAVAILABLE':
         return '此设备无法读取历史消息';
     }
+    if (_mlsChat)
+      return _cleartext[row['message_id']] ??
+          _ownMessages[row['message_id']] ??
+          '等待加密消息同步';
     if (row['cloud_content'] case final String content) return content;
-    if (_fixture) {
+    if (_composerReady && widget.api.allowFixture) {
       final own = _ownMessages[row['message_id']];
       if (own != null) return own;
       final envelope = row['envelope'];
@@ -3668,13 +3895,19 @@ class _ConversationState extends State<_Conversation>
                         overflow: TextOverflow.ellipsis,
                       ),
                       Text(
-                        _channel
-                            ? '频道'
-                            : widget.group
-                            ? '群聊'
-                            : widget.encryptionMode == 'CLOUD'
-                            ? '云聊天'
-                            : '秘密聊天（联调）',
+                        [
+                          if (_ServerScope.of(context) case final server?)
+                            server.profile.name,
+                          _mlsChat
+                              ? '端到端加密'
+                              : _channel
+                              ? '频道'
+                              : widget.group
+                              ? '群聊'
+                              : widget.encryptionMode == 'CLOUD'
+                              ? '云聊天'
+                              : '秘密聊天（联调）',
+                        ].join(' · '),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
@@ -3767,7 +4000,7 @@ class _ConversationState extends State<_Conversation>
                         ),
                         sliver: _historyList(),
                       ),
-                      if (_fixture)
+                      if (widget.api.allowFixture && _composerReady)
                         const SliverPadding(
                           padding: EdgeInsets.fromLTRB(14, 12, 14, 0),
                           sliver: SliverToBoxAdapter(child: _FixtureNotice()),
@@ -3831,9 +4064,31 @@ class _ConversationState extends State<_Conversation>
             ),
           ),
         if (_mentionQuery case final query?
-            when _fixture && _canSend && _mentionToken() != null)
+            when _composerReady && _canSend && _mentionToken() != null)
           _mentionOptions(query),
-        if (_fixture && _canSend)
+        if (_mlsChat && !_composerReady)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              children: [
+                if (_mlsStatus != null) Text(_mlsStatus!),
+                TextButton(
+                  onPressed: _mlsPreparing
+                      ? null
+                      : () =>
+                            _prepareEncrypted(confirm: _unverified.isNotEmpty),
+                  child: Text(
+                    _mlsPreparing
+                        ? '正在同步密钥…'
+                        : _unverified.isNotEmpty
+                        ? '核对设备指纹'
+                        : '同步加密会话',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (_composerReady && _canSend)
           DecoratedBox(
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surface,

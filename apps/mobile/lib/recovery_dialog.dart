@@ -157,9 +157,11 @@ class _RecoveryDialogState extends State<_RecoveryDialog> {
                 autofillHints: const [AutofillHints.oneTimeCode],
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                 maxLength: 6,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '邮件验证码',
-                  helperText: '联调环境请使用配置的邮件验证码。',
+                  helperText: widget.api.allowFixture
+                      ? '联调环境请使用配置的邮件验证码。'
+                      : null,
                   helperMaxLines: 3,
                 ),
               ),

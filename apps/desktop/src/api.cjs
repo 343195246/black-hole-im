@@ -1,4 +1,4 @@
-const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { createHash, createPublicKey, hkdfSync, randomBytes, randomUUID, sign } = require('node:crypto');
 const { readFile, stat, writeFile } = require('node:fs/promises');
 const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
   videoChunkSize, tagSize, ciphertextSize, unpackChunk, voiceWaveform } = require('./attachments.cjs');
@@ -75,6 +75,14 @@ async function* uploadChunks(bytes, progress) {
 
 class DesktopApi {
   #origin;
+  #instanceId;
+  #verified = false;
+  #storageScope;
+  #mlsFactory;
+  #mls;
+  #mlsOpening;
+  #mlsGeneration = 0;
+  #serverMls = false;
   #fixtures;
   #deviceStore;
   #localState;
@@ -92,17 +100,21 @@ class DesktopApi {
   #attachments = new Map();
   #videoChunks = new Map();
 
-  constructor({ url, fixtures, deviceStore, localState, cache, trace }) {
+  constructor({ url, fixtures, instanceId, legacyStorage = false, deviceStore, localState, cache, trace, mlsFactory }) {
     this.#origin = endpoint(url, fixtures);
+    this.#instanceId = instanceId;
+    this.#storageScope = instanceId && !legacyStorage ? this.#origin + '|' + instanceId : this.#origin;
     this.#fixtures = fixtures;
     this.#deviceStore = deviceStore;
-    this.#localState = fixtures ? localState : undefined;
-    this.#cache = fixtures ? cache : undefined;
+    this.#localState = localState;
+    this.#cache = cache;
     this.#trace = trace;
+    this.#mlsFactory = mlsFactory;
   }
 
   async #request(path, { method = 'GET', body, auth = false, retry = true } = {}) {
-    const headers = { Accept: 'application/json' };
+    if (this.#instanceId && (auth || body !== undefined) && !this.#verified) await this.instance();
+    const headers = { Accept: 'application/json', ...this.#instanceHeaders() };
     const session = this.#session;
     if (auth) {
       if (!session) throw new DesktopError('AUTH_REQUIRED', 401);
@@ -121,6 +133,7 @@ class DesktopApi {
       if (response.status === 204) return null;
       shape = await response.json();
     } catch {
+      this.#verified = false;
       outcome = response ? 'INVALID_RESPONSE' : 'NETWORK_UNAVAILABLE';
       throw new DesktopError('NETWORK_UNAVAILABLE');
     } finally {
@@ -131,7 +144,8 @@ class DesktopApi {
     }
     if (!response.ok) {
       const code = shape?.error?.code;
-      if (auth && retry && this.#fixtures && response.status === 401 && code === 'TOKEN_EXPIRED') {
+      if (code === 'INSTANCE_CHANGED') this.#verified = false;
+      if (auth && retry && response.status === 401 && code === 'TOKEN_EXPIRED') {
         if (this.#session === session) await this.#refresh(session);
         if (this.#session?.device_id !== session.device_id) throw new DesktopError('AUTH_REQUIRED', 401);
         return this.#request(path, { method, body, auth, retry: false });
@@ -144,26 +158,48 @@ class DesktopApi {
     return shape.data;
   }
 
-  async #fixtureEndpoint() {
-    if (!this.#fixtures) throw new DesktopError('CRYPTO_NOT_CONFIGURED');
+  #instanceHeaders() {
+    return this.#instanceId ? { 'X-IM-Instance': this.#instanceId } : {};
+  }
+
+  async #deviceEndpoint() {
+    if (!this.#fixtures) {
+      const instance = await this.instance();
+      if (!this.#instanceId || instance.device_proof !== 'ED25519_V1') throw new DesktopError('CRYPTO_NOT_CONFIGURED');
+      return instance;
+    }
     const health = await this.#request('/healthz');
     if (health?.fixture_mode !== true) throw new DesktopError('FIXTURE_SERVER_REQUIRED');
     return health;
   }
 
   #deviceKey(phone) {
-    return createHash('sha256').update(this.#origin + '|' + phone).digest('hex');
+    return createHash('sha256').update(this.#storageScope + '|' + phone).digest('hex');
   }
 
-  async #proof(purpose, deviceId) {
+  async #signer(deviceId, create = false) {
+    const privateKey = await this.#deviceStore.signer(this.#deviceKey(deviceId), create);
+    const publicBytes = createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
+    const identity = Buffer.concat([Buffer.from('BHDP1'), publicBytes]);
+    return { privateKey, identity, fingerprint: createHash('sha256').update(identity).digest('hex') };
+  }
+
+  async #proof(purpose, deviceId, binding = [], signerId = deviceId) {
     const challenge = await this.#request('/v1/auth/device-challenges', {
       method: 'POST', body: { purpose, device_id: deviceId },
     });
-    return { challenge_id: challenge.challenge_id, payload: challenge.nonce };
+    if (this.#fixtures) return { challenge_id: challenge.challenge_id, payload: challenge.nonce };
+    const signer = await this.#signer(signerId);
+    const data = JSON.stringify(['blackhole-device-proof-v1', challenge.app_id, purpose,
+      challenge.challenge_id, signerId, deviceId, ...binding, challenge.nonce]);
+    return { challenge_id: challenge.challenge_id, payload: Buffer.concat([
+      Buffer.from(challenge.nonce, 'base64'), sign(null, Buffer.from(data), signer.privateKey),
+    ]).toString('base64') };
   }
 
   #sessionView() {
-    return this.#session ? { device_id: this.#session.device_id, device_status: this.#session.device_status } : null;
+    return this.#session ? { device_id: this.#session.device_id, device_status: this.#session.device_status,
+      ...(!this.#fixtures && { signed_devices: true, mls: this.#serverMls }) } : null;
   }
 
   async #refresh(session) {
@@ -187,14 +223,94 @@ class DesktopApi {
   async mode() {
     try {
       const health = await this.#request('/healthz');
-      return { fixtures: this.#fixtures && health?.fixture_mode === true, connected: true };
+      const fixtures = this.#fixtures && health?.fixture_mode === true;
+      const signedDevices = !this.#fixtures && (await this.#deviceEndpoint()).device_proof === 'ED25519_V1';
+      return { fixtures, signedDevices, mls: this.#serverMls, connected: true };
     } catch {
       return { fixtures: false, connected: false };
     }
   }
 
-  instance() {
-    return this.#request('/v1/instance');
+  async instance() {
+    const instance = await this.#request('/v1/instance');
+    if (this.#instanceId && instance?.instance_id !== this.#instanceId) {
+      this.#verified = false;
+      throw new DesktopError('INSTANCE_CHANGED');
+    }
+    this.#verified = true;
+    this.#serverMls = !this.#fixtures && instance?.encryption_protocols?.includes('MLS_1') === true;
+    return instance;
+  }
+
+  async #encryptionClient() {
+    if (!this.#serverMls || !this.#mlsFactory) throw new DesktopError('MLS_WORKER_UNAVAILABLE');
+    if (this.#session?.device_status !== 'ACTIVE') throw new DesktopError('DEVICE_NOT_VERIFIED');
+    if (this.#mls) return this.#mls;
+    if (this.#mlsOpening) return this.#mlsOpening;
+    const deviceId = this.#session.device_id;
+    const generation = this.#sessionGeneration;
+    const workerGeneration = this.#mlsGeneration;
+    const current = () => generation === this.#sessionGeneration && workerGeneration === this.#mlsGeneration && !this.#cacheDisabled;
+    const open = (async () => {
+      const userId = id((await this.profile()).user_id);
+      const signer = await this.#signer(deviceId);
+      const key = signer.privateKey.export({ format: 'jwk' });
+      const seed = Buffer.from(key.d, 'base64url');
+      const scope = this.#storageScope + '|' + userId + '|' + deviceId;
+      if (!current()) throw new DesktopError('AUTH_REQUIRED');
+      const worker = await this.#mlsFactory(createHash('sha256').update(scope).digest('hex'), {
+        instanceId: this.#instanceId, userId, deviceId, signingSeed: seed.toString('base64'),
+        signingPublicKey: Buffer.from(key.x, 'base64url').toString('base64'),
+        storageKey: Buffer.from(hkdfSync('sha256', seed, Buffer.from(scope), Buffer.from('blackhole-mls-storage-v1'), 32)).toString('base64'),
+      }, (method, path, body) => {
+        if (!current()) throw new DesktopError('AUTH_REQUIRED');
+        if (!['GET', 'POST', 'PUT'].includes(method) || !/^\/v1\/(keys\/|conversations\/[\w-]+\/mls(?:\/|\?|$))/.test(path) ||
+          new URL(path, this.#origin).pathname !== path.split('?')[0]) throw new DesktopError('REQUEST_INVALID');
+        return this.#request(path, { method, body: body ?? undefined, auth: true });
+      });
+      if (!current()) { worker.stop(); throw new DesktopError('AUTH_REQUIRED'); }
+      this.#mls = worker;
+      return worker;
+    })();
+    this.#mlsOpening = open;
+    try { return await open; }
+    finally { if (this.#mlsOpening === open) this.#mlsOpening = undefined; }
+  }
+
+  stopEncryption() {
+    this.#mlsGeneration++;
+    this.#mls?.stop();
+    this.#mls = this.#mlsOpening = undefined;
+  }
+
+  async #mlsRun(op, args) {
+    const worker = await this.#encryptionClient();
+    try { return await worker.run(op, args); }
+    catch (error) {
+      if (error.code === 'MLS_WORKER_UNAVAILABLE' && this.#mls === worker) this.stopEncryption();
+      throw error;
+    }
+  }
+
+  replenishKeys() {
+    return this.#mlsRun('replenish', {});
+  }
+
+  async deviceFingerprint() {
+    if (this.#fixtures || !this.#session) throw new DesktopError('AUTH_REQUIRED');
+    return (await this.#signer(this.#session.device_id)).fingerprint;
+  }
+
+  unverifiedDevices(conversationId) {
+    return this.#mlsRun('unverified', { conversationId: id(conversationId) });
+  }
+
+  async trustDevices({ conversationId, reviewed }) {
+    const conversation = id(conversationId);
+    if (!Array.isArray(reviewed) || reviewed.some(d => !d || !ids.test(d.deviceId) || !ids.test(d.userId) ||
+      !/^[a-f0-9]{64}$/.test(d.fingerprint))) throw new DesktopError('REQUEST_INVALID');
+    await this.#mlsRun('trust', { conversationId: conversation, reviewed });
+    await this.#mlsRun('prepare', { conversationId: conversation });
   }
 
   requestSms(input) {
@@ -217,14 +333,14 @@ class DesktopApi {
   }
 
   async requestRecoveryEmail(email) {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     return this.#request('/v1/auth/recovery-email/verifications', {
       method: 'POST', auth: true, body: { email: text(email, 3, 254) },
     });
   }
 
   async bindRecoveryEmail({ verificationId, code }) {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/auth/recovery-email', {
       method: 'PUT', auth: true, body: {
@@ -235,7 +351,7 @@ class DesktopApi {
   }
 
   async issueRecoveryCode() {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     return this.#request('/v1/auth/recovery-codes', {
       method: 'POST', auth: true,
       body: { device_proof: await this.#proof('MANAGE_RECOVERY', id(this.#session?.device_id)) },
@@ -243,13 +359,13 @@ class DesktopApi {
   }
 
   async requestPasswordReset(phone) {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     if (typeof phone !== 'string' || !phoneNumber.test(phone)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/auth/password-resets', { method: 'POST', body: { username_or_phone: phone } });
   }
 
   async confirmPasswordReset({ verificationId, code, password }) {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/auth/password-resets/confirm', {
       method: 'POST', body: {
@@ -262,14 +378,11 @@ class DesktopApi {
     if (this.#session) throw new DesktopError('SESSION_ALREADY_ACTIVE');
     if (typeof phone !== 'string' || !phoneNumber.test(phone)) throw new DesktopError('REQUEST_INVALID');
     const body = { username_or_phone: phone, password: validPassword(password), device_name: 'Electron Windows' };
-    let development = false;
-    if (this.#fixtures) {
-      development = (await this.#fixtureEndpoint()).fixture_profile === 'development';
-      const stored = await this.#deviceStore.get(this.#deviceKey(phone));
-      if (stored) {
-        body.device_id = id(stored);
-        body.device_proof = await this.#proof('LOGIN', body.device_id);
-      }
+    const development = (await this.#deviceEndpoint()).fixture_profile === 'development';
+    const stored = await this.#deviceStore.get(this.#deviceKey(phone));
+    if (stored) {
+      body.device_id = id(stored);
+      body.device_proof = await this.#proof('LOGIN', body.device_id);
     }
     const session = await this.#request('/v1/auth/login', { method: 'POST', body });
     try {
@@ -292,11 +405,12 @@ class DesktopApi {
     const generation = this.#sessionGeneration;
     const deviceId = id(this.#session.device_id);
     const phone = this.#loginPhone;
-    await this.#fixtureEndpoint();
-    const proof = await this.#proof('REGISTER_DEVICE', deviceId);
+    await this.#deviceEndpoint();
+    const signer = this.#fixtures ? null : await this.#signer(deviceId, true);
+    const proof = await this.#proof('REGISTER_DEVICE', deviceId, signer ? [signer.fingerprint] : []);
     if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     const verification = await this.#request('/v1/devices/' + deviceId + '/verification', { method: 'PUT', auth: true, body: {
-      public_identity: randomBytes(32).toString('base64'),
+      public_identity: (signer?.identity ?? randomBytes(32)).toString('base64'),
       device_proof: proof,
     } });
     if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
@@ -304,7 +418,8 @@ class DesktopApi {
     if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     this.#session.device_status = verification.status;
     this.#saveSession();
-    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at };
+    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at,
+      ...(signer && { fingerprint: signer.fingerprint }) };
   }
 
   async verification() {
@@ -314,15 +429,17 @@ class DesktopApi {
     if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     this.#session.device_status = verification.status;
     this.#saveSession();
-    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at };
+    return { ...this.#sessionView(), verification_id: verification.verification_id, expires_at: verification.expires_at,
+      ...(!this.#fixtures && verification.verification_id && { fingerprint: (await this.#signer(deviceId)).fingerprint }) };
   }
 
-  async approve({ deviceId, verificationId }) {
+  async approve({ deviceId, verificationId, fingerprint }) {
     const target = id(deviceId);
     const verification = id(verificationId);
     const generation = this.#sessionGeneration;
-    await this.#fixtureEndpoint();
-    const proof = await this.#proof('APPROVE_DEVICE', target);
+    await this.#deviceEndpoint();
+    if (!this.#fixtures && !/^[a-f0-9]{64}$/.test(fingerprint)) throw new DesktopError('REQUEST_INVALID');
+    const proof = await this.#proof('APPROVE_DEVICE', target, [verification, fingerprint], this.#session.device_id);
     if (generation !== this.#sessionGeneration || this.#cacheDisabled) throw new DesktopError('AUTH_REQUIRED', 401);
     return this.#request('/v1/devices/' + target + '/verify', { method: 'POST', auth: true, body: {
       verification_id: verification,
@@ -346,13 +463,22 @@ class DesktopApi {
 
   #saveSession() {
     if (this.#cacheDisabled || this.#session?.device_status !== 'ACTIVE') return;
-    this.#cacheAccess(cache => cache.saveSession(this.#origin, { session: this.#session, phone: this.#loginPhone }));
+    this.#cacheAccess(cache => cache.saveSession(this.#storageScope, {
+      session: this.#session, phone: this.#loginPhone, mls: this.#serverMls,
+    }));
   }
 
   async restoreSession() {
     if (this.#session) return this.#sessionView();
-    const saved = this.#cacheAccess(cache => cache.session(this.#origin));
+    const saved = this.#cacheAccess(cache => cache.session(this.#storageScope));
     if (saved?.session.device_status !== 'ACTIVE') return null;
+    if (this.#instanceId) {
+      try { await this.instance(); }
+      catch (error) {
+        if (error.code !== 'NETWORK_UNAVAILABLE') throw error;
+        this.#serverMls = !this.#fixtures && saved.mls === true;
+      }
+    }
     this.#pending = new Map(await this.#localState?.load(this.#localStateKey(saved.session)).catch(() => []) ?? []);
     this.#session = saved.session;
     this.#cacheDisabled = false;
@@ -362,11 +488,12 @@ class DesktopApi {
   }
 
   clearCachedSession() {
+    this.stopEncryption();
     const owner = this.#session?.device_id && this.#localStateKey(this.#session);
     this.#cacheEpoch++;
     this.#cacheDisabled = true;
     this.#cacheAccess(cache => {
-      cache.saveSession(this.#origin, null);
+      cache.saveSession(this.#storageScope, null);
       if (owner) cache.clear(owner);
     });
   }
@@ -530,13 +657,22 @@ class DesktopApi {
   createGroup({ name, description, type, encryptionMode }) {
     return this.#request('/v1/groups', {
       method: 'POST', auth: true, body: { name: text(name, 1, 160), description: text(description, 0, 1000),
-        ...(type && { type }), ...(encryptionMode && { encryption_mode: encryptionMode }) },
+        ...(type && { type }), ...(encryptionMode && { encryption_mode: encryptionMode }),
+        ...(encryptionMode === 'E2EE' && this.#serverMls && { crypto_protocol: 'MLS_1' }) },
     });
   }
 
   async room({ operation, target, body, query }) {
     const group = () => '/v1/groups/' + id(target);
-    const link = () => '/v1/room-links/' + id(target);
+    const link = () => {
+      if (typeof target !== 'string') throw new DesktopError('REQUEST_INVALID');
+      if (!target.includes('://')) return '/v1/room-links/' + id(target);
+      const match = /^blackhole:\/\/invite\/([\w-]{32})(?:\?instance=([\da-f-]{36}))?$/i.exec(target);
+      if (!match) throw new DesktopError('REQUEST_INVALID');
+      if (match[2] && match[2].toLowerCase() !== this.#instanceId?.toLowerCase()) throw new DesktopError('WRONG_INVITE_SERVER');
+      return '/v1/room-links/' + match[1];
+    };
+    if (operation === 'discover' && typeof query === 'string' && query.includes('://')) throw new DesktopError('REQUEST_INVALID');
     const routes = {
       discover: () => ['GET', '/v1/room-directory?q=' + encodeURIComponent(query)],
       preview: () => ['GET', link()], joinLink: () => ['POST', link() + '/join'],
@@ -552,6 +688,9 @@ class DesktopApi {
     if (!Object.hasOwn(routes, operation)) throw new DesktopError('REQUEST_INVALID');
     const [method, path] = routes[operation]();
     const result = await this.#request(path, { method, auth: true, body });
+    if (operation === 'link' && this.#instanceId && !this.#fixtures) {
+      return { ...result, url: 'blackhole://invite/' + id(result.token) + '?instance=' + this.#instanceId };
+    }
     return operation === 'message' ? this.#projectMessage(result) : result;
   }
 
@@ -630,10 +769,11 @@ class DesktopApi {
   }
 
   open(input) {
-    const { userId, encryptionMode = 'CLOUD' } = typeof input === 'string' ? { userId: input } : input ?? {};
+    const { userId, encryptionMode = this.#fixtures ? 'CLOUD' : 'E2EE' } = typeof input === 'string' ? { userId: input } : input ?? {};
     if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
     return this.#request('/v1/conversations', { method: 'POST', auth: true, body: {
       type: 'DIRECT', peer_user_id: id(userId), encryption_mode: encryptionMode,
+      ...(encryptionMode === 'E2EE' && this.#serverMls && { crypto_protocol: 'MLS_1' }),
     } });
   }
 
@@ -700,15 +840,27 @@ class DesktopApi {
 
   realtimeCredentials() {
     if (this.#session?.device_status !== 'ACTIVE') throw new DesktopError('AUTH_REQUIRED');
+    if (this.#instanceId && !this.#verified) throw new DesktopError('NETWORK_UNAVAILABLE');
     const url = new URL('/v1/ws', this.#origin);
+    if (this.#instanceId) url.searchParams.set('instance_id', this.#instanceId);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     return { url: url.href, token: this.#session.access_token, device: this.#session.device_id };
   }
 
-  async #projectMessage({ envelope, cloud_content, ...row }, conversation = row.conversation_id) {
+  async #projectMessage({ envelope, cloud_content, fixture_text: _remoteText, fixture_attachment: _remoteAttachment, ...row },
+    conversation = row.conversation_id) {
     const generation = this.#sessionGeneration;
     let fixture_text;
-    if (this.#fixtures && this.#loginPhone !== undefined && row.protocol_version === 1) {
+    if (row.protocol_version === 2 && row.encryption_mode === 'E2EE' && row.content_state !== 'RECALLED' && this.#serverMls) {
+      try {
+        fixture_text = await this.#mlsRun('readText', { conversationId: id(conversation), message: row });
+        if (typeof fixture_text !== 'string') throw new DesktopError('MLS_INVALID');
+      } catch (error) {
+        if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+        return { ...row, crypto_error: error.code || 'MLS_INVALID' };
+      }
+    }
+    if ((this.#fixtures || row.encryption_mode === 'CLOUD') && this.#loginPhone !== undefined && row.protocol_version === 1) {
       fixture_text = row.encryption_mode === 'CLOUD' ? cloud_content :
         envelope?.ciphertext ? Buffer.from(envelope.ciphertext, 'base64').toString('utf8') :
         this.#local.get(row.message_id);
@@ -767,7 +919,8 @@ class DesktopApi {
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
     try {
-      await this.#fixtureEndpoint();
+      if (!this.#fixtures && encryptionMode !== 'CLOUD' && !this.#serverMls) throw new DesktopError('CRYPTO_NOT_CONFIGURED');
+      await this.#deviceEndpoint();
       const pending = this.#pending.get(this.#draftKey(conversation, scope));
       if (pending) {
         if (!pending.attachment || voice && pending.attachmentType !== 'audio/wav') throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
@@ -787,7 +940,7 @@ class DesktopApi {
       } });
       const response = await fetch(this.#blobUrl(upload.upload_url, 'upload'), {
         method: 'PUT', body: uploadChunks(bytes, progress), duplex: 'half',
-        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
+        headers: { ...this.#instanceHeaders(), 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
         redirect: 'error', signal: AbortSignal.timeout(120000),
       }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
       const version = response.headers.get('x-amz-version-id');
@@ -810,7 +963,7 @@ class DesktopApi {
 
   streamableVideo(attachmentId) {
     const entry = this.#attachments.get(id(attachmentId));
-    if (!this.#fixtures || !this.#session || entry?.video_chunks !== 1) throw new DesktopError('RESOURCE_NOT_FOUND');
+    if (!this.#session || entry?.video_chunks !== 1) throw new DesktopError('RESOURCE_NOT_FOUND');
     return { type: entry.type, size: entry.size };
   }
 
@@ -838,7 +991,7 @@ class DesktopApi {
     const from = index * stride;
     const to = Math.min(entry.size, (last + 1) * videoChunkSize) + (last + 1) * tagSize - 1;
     const response = await fetch(this.#blobUrl(location.download_url, 'download'), {
-      headers: { Range: `bytes=${from}-${to}` }, redirect: 'error',
+      headers: { ...this.#instanceHeaders(), Range: `bytes=${from}-${to}` }, redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
     });
     const total = ciphertextSize(entry);
@@ -896,7 +1049,7 @@ class DesktopApi {
     };
     let location;
     try {
-      await this.#fixtureEndpoint();
+      await this.#deviceEndpoint();
       location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
     } catch (error) {
       if (error.code === 'NETWORK_UNAVAILABLE') {
@@ -912,7 +1065,7 @@ class DesktopApi {
     if (local) return local;
     const timeout = AbortSignal.timeout(120000);
     const response = await fetch(this.#blobUrl(location.download_url, 'download'), {
-      redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: this.#instanceHeaders(), redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
     if (!response.ok) throw new DesktopError('RESOURCE_NOT_FOUND', response.status);
     try {
@@ -962,7 +1115,7 @@ class DesktopApi {
   }
 
   async #send(conversation, message, encryptionMode, replyTo, topicId, scope) {
-    await this.#fixtureEndpoint();
+    await this.#deviceEndpoint();
     message = text(message, 1, 4000).trim();
     if (!message) throw new DesktopError('REQUEST_INVALID');
     const draft = this.#pending.get(this.#draftKey(conversation, scope));
@@ -975,16 +1128,21 @@ class DesktopApi {
   }
 
   #localStateKey(session) {
-    return createHash('sha256').update(this.#origin + '|' + id(session.device_id)).digest('hex');
+    return createHash('sha256').update(this.#storageScope + '|' + id(session.device_id)).digest('hex');
   }
 
   async #createDraft(conversation, message, attachment, attachmentType, encryptionMode, replyTo, topicId, scope) {
     const session = this.#session;
     const generation = this.#sessionGeneration;
     if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
+    const mls = encryptionMode === 'E2EE' && this.#serverMls;
+    if (!this.#fixtures && encryptionMode !== 'CLOUD' && !mls) throw new DesktopError('CRYPTO_NOT_CONFIGURED');
+    if (mls && (replyTo || topicId)) throw new DesktopError('REQUEST_INVALID');
     let delivery;
     if (encryptionMode === 'CLOUD') {
       delivery = { cloud_content: message, ...(replyTo && { reply_message_id: id(replyTo) }), ...(topicId && { topic_id: id(topicId) }) };
+    } else if (mls) {
+      delivery = { crypto_protocol: 'MLS_1' };
     } else {
       const claim = await this.#request('/v1/keys/bundles/claim', { method: 'POST', auth: true, body: {
         conversation_id: conversation, claim_id: randomUUID(),
@@ -1014,15 +1172,20 @@ class DesktopApi {
   }
 
   async #commitDraft(conversation, draft) {
+    const mls = draft.body.crypto_protocol === 'MLS_1' && this.#serverMls;
+    if (!this.#fixtures && draft.body.encryption_mode !== 'CLOUD' && !mls) throw new DesktopError('CRYPTO_NOT_CONFIGURED');
     const session = this.#session;
     const generation = this.#sessionGeneration;
     try {
-      const ack = await this.#request('/v1/messages', { method: 'POST', auth: true, body: draft.body });
+      const ack = mls ? await this.#mlsRun('sendText', { conversationId: conversation, message: draft.text,
+        clientId: draft.body.client_message_id, attachmentIds: draft.body.attachment_ids ?? [] }) :
+        await this.#request('/v1/messages', { method: 'POST', auth: true, body: draft.body });
       if (generation === this.#sessionGeneration) this.#local.set(ack.message_id, draft.text);
       await this.#forgetDraft(conversation, draft, session);
       return ack;
     } catch (error) {
-      if (error.status >= 400 && error.status < 500 && error.status !== 401 &&
+      if (['FORBIDDEN', 'RESOURCE_NOT_FOUND'].includes(error.code) ||
+          error.status >= 400 && error.status < 500 && error.status !== 401 &&
           error.status !== 429 && error.code !== 'DEVICE_REVOKED') {
         await this.#forgetDraft(conversation, draft, session);
       }

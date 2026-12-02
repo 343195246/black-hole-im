@@ -22,6 +22,7 @@ export type MessageView = Ack & {
   recalled_at?: Date;
   envelope?: { recipient_device_id: string; ciphertext: string };
   cloud_content?: string;
+  mls_position?: string;
   attachment_ids?: string[];
 };
 
@@ -30,12 +31,12 @@ type MessageRow = Ack & {
   encryption_mode: MessageView['encryption_mode']; cloud_content: Buffer | null;
   recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[]; delivered_at: Date | null;
   read_by_peer: boolean | null;
-  receipt_pending: boolean;
+  receipt_pending: boolean; mls_position: string | null;
   sender_username: string; edited_at: Date | null; reply_message_id: string | null; topic_id: string | null; channel_id: string | null;
 };
 
 const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
-  m.sender_user_id,m.sender_device_id,m.protocol_version,m.encryption_mode,m.cloud_content,m.recalled_at,en.ciphertext,
+  m.sender_user_id,m.sender_device_id,m.protocol_version,m.encryption_mode,m.cloud_content,m.recalled_at,en.ciphertext,ev.position AS mls_position,
   m.edited_at,m.reply_message_id,m.topic_id,CASE WHEN c.kind='CHANNEL' THEN g.name ELSE sender.username END AS sender_username,
   CASE WHEN c.kind='CHANNEL' THEN c.group_id END AS channel_id,
   CASE WHEN m.sender_user_id=$2 THEN
@@ -51,13 +52,16 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   m.sender_user_id<>$2 AND NOT EXISTS (
     SELECT 1 FROM im.message_receipts r WHERE r.app_id=m.app_id AND r.message_id=m.id AND r.device_id=$3
   ) AS receipt_pending,
-  ARRAY(SELECT a.id FROM im.message_attachments a WHERE a.app_id=m.app_id AND a.message_id=m.id ORDER BY a.id) AS attachment_ids
+  coalesce(ev.attachment_ids, ARRAY(SELECT a.id FROM im.message_attachments a WHERE a.app_id=m.app_id AND a.message_id=m.id ORDER BY a.id)) AS attachment_ids
   FROM im.messages m
   JOIN im.conversations c ON c.app_id=m.app_id AND c.id=m.conversation_id
   JOIN im.users sender ON sender.app_id=m.app_id AND sender.id=m.sender_user_id
   LEFT JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
+  LEFT JOIN im.mls_events ev ON ev.app_id=m.app_id AND ev.message_id=m.id
   LEFT JOIN im.message_envelopes en ON en.app_id=m.app_id AND en.message_id=m.id AND en.recipient_device_id=$3
-  WHERE m.app_id=$1 AND ((c.kind='DIRECT' AND $2 IN (c.user_low_id,c.user_high_id)) OR (c.kind<>'DIRECT' AND c.encryption_mode='CLOUD'
+  WHERE m.app_id=$1 AND (ev.position IS NULL OR EXISTS (SELECT 1 FROM im.mls_epochs k WHERE k.app_id=m.app_id
+    AND k.conversation_id=m.conversation_id AND k.epoch=ev.epoch AND $3=ANY(k.device_ids)))
+  AND ((c.kind='DIRECT' AND $2 IN (c.user_low_id,c.user_high_id)) OR (c.kind<>'DIRECT' AND (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1')
     AND EXISTS (SELECT 1 FROM im.conversation_members cm WHERE cm.app_id=c.app_id AND cm.conversation_id=c.id
       AND cm.user_id=$2 AND cm.to_seq IS NULL AND cm.from_seq<=m.seq)
     AND EXISTS (SELECT 1 FROM im.group_members gm WHERE gm.app_id=c.app_id AND gm.group_id=c.group_id
@@ -65,14 +69,18 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
 function messageView(row: MessageRow, p: Principal, includeCloudContent: boolean, cloudKey?: Buffer): MessageView {
-  const { ciphertext, cloud_content, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, edited_at, reply_message_id, topic_id, channel_id, ...fields } = row;
+  const { ciphertext, cloud_content, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, edited_at, reply_message_id, topic_id, channel_id, mls_position, ...fields } = row;
   const message = { ...fields, is_own: row.sender_user_id === p.user_id,
-    ...(includeCloudContent && channel_id && { sender_user_id: channel_id, sender_device_id: channel_id }),
+    ...(mls_position && { mls_position }), ...(includeCloudContent && channel_id && !mls_position && { sender_user_id: channel_id, sender_device_id: channel_id }),
     ...(edited_at && { edited_at }), ...(reply_message_id && { reply_message_id }), ...(topic_id && { topic_id }) };
   if (recalled_at) return { ...message, recalled_at, content_state: 'RECALLED' };
   const receipts = {
     ...(delivered_at && { delivered_at }),
     ...(typeof read_by_peer === 'boolean' && { read_by_peer }),
+  };
+  if (mls_position) return {
+    ...message, ...receipts, content_state: 'AVAILABLE', attachment_ids,
+    ...(!message.is_own && { receipt_pending: !channel_id && receipt_pending }),
   };
   if (message.encryption_mode === 'CLOUD') {
     if (includeCloudContent && (!cloudKey || !cloud_content)) throw unavailable();
@@ -110,10 +118,10 @@ export async function messageHistory(q: Queryable, app: string, p: Principal, id
 
 export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number, target: string | null = null) {
   const { rows } = await q.query(`
-    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,
+    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,
     CASE WHEN EXISTS (SELECT 1 FROM im.messages pin WHERE pin.app_id=c.app_id AND pin.id=g.pinned_message_id AND pin.seq>=membership.from_seq)
       THEN g.pinned_message_id END AS pinned_message_id,
-    (c.kind='DIRECT' OR c.encryption_mode='CLOUD' AND (gm.role IN ('OWNER','ADMIN') OR c.kind='GROUP' AND g.members_can_send)) AS can_send,
+    (c.kind='DIRECT' OR (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1') AND (gm.role IN ('OWNER','ADMIN') OR c.kind='GROUP' AND g.members_can_send)) AS can_send,
     CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
     CASE WHEN c.kind='DIRECT' OR c.last_seq>=membership.from_seq THEN c.last_seq ELSE 0 END AS last_visible_seq,
     u.read_through_seq,u.pinned,u.muted,
@@ -128,8 +136,8 @@ export async function conversationList(q: Queryable, app: string, user: string, 
     WHERE c.app_id=$1 AND c.id>$3 AND ($5::text IS NULL OR c.id=$5) AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members member
       WHERE member.app_id=c.app_id AND member.group_id=c.group_id AND member.user_id=$2 AND member.state='ACTIVE'))
     ORDER BY c.id LIMIT $4`, [app, user, after, limit, target]);
-  return rows.map(({ peer_user_id, group_id, group_name, ...row }) => ({
-    ...row, ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
+  return rows.map(({ peer_user_id, group_id, group_name, crypto_protocol, ...row }) => ({
+    ...row, ...(crypto_protocol && { crypto_protocol }), ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
     unread_count: Number(row.unread_count),
   }));
 }

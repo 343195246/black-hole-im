@@ -120,6 +120,7 @@ message MessageView {
   google.protobuf.Timestamp edited_at = 16;
   string reply_message_id = 17;
   string topic_id = 18;
+  uint64 mls_position = 19;
 }
 
 message GroupMessageContent {

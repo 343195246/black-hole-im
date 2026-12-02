@@ -11,6 +11,12 @@ import 'package:cryptography/cryptography.dart'
 import 'fixture_attachment.dart';
 import 'fixture_video_source.dart';
 import 'chat_cache.dart';
+import 'device_identity.dart';
+
+import 'package:black_hole_mls/black_hole_mls.dart'
+    show MlsClient, MlsException, MlsPeer;
+export 'package:black_hole_mls/black_hole_mls.dart' show MlsPeer;
+part 'mls.dart';
 
 typedef JsonObject = Map<String, dynamic>;
 typedef AttachmentProgress = void Function(int loaded, int total);
@@ -92,6 +98,15 @@ class ImApiError implements Exception {
     'FIXTURE_REQUIRED' => '此操作需要服务端开启联调模式。',
     'LOCAL_STATE_UNAVAILABLE' => '无法保存或读取本地待发记录。',
     'RETRY_PREVIOUS_MESSAGE' => '请先重试上一条待发消息。',
+    'DEVICE_KEY_MISSING' => '找不到此设备的身份密钥，请重新授权设备。',
+    'INVITE_WRONG_SERVER' => '此邀请属于另一台服务器，请先切换服务器。',
+    'INSTANCE_CHANGED' => '此地址的服务器身份已更改，连接已停止。',
+    'MLS_UNAVAILABLE' => '当前端或服务器无法建立加密会话。',
+    'MLS_ADMIN_REQUIRED' => '请先将接任者设为管理员，打开加密会话并完成成员密钥同步后，再转让所有权。',
+    'MLS_TRUST_REQUIRED' => '请核对新设备的身份指纹。',
+    'MLS_PENDING' => '正在等待成员设备或群密钥更新，可稍后重试。',
+    'MLS_INVALID' => '加密消息或成员身份校验失败。',
+    'MLS_STORAGE' => '无法访问此设备的加密会话状态。',
     'NETWORK' => '无法连接服务，请检查网络后重试。',
     'CONFIGURATION' => '请配置 HTTPS 服务地址或本地调试地址。',
     _ when status == 401 || status == 403 => '当前会话无法访问，请重新登录。',
@@ -108,10 +123,14 @@ class ImApi {
     this.enableRealtime = false,
     this.enableOfflineCache = false,
     this.localState,
+    this.instanceId,
+    this.signedDevices = false,
+    this.supportsMls = false,
+    this.legacyFixtureStorage = false,
     HttpClient? client,
   }) : _client = client ?? HttpClient() {
     if (baseUri.host.isEmpty ||
-        baseUri.userInfo.isNotEmpty ||
+        baseUri.authority.contains('@') ||
         baseUri.hasQuery ||
         baseUri.hasFragment ||
         (baseUri.path.isNotEmpty && baseUri.path != '/') ||
@@ -121,20 +140,60 @@ class ImApi {
                 _localDevHosts.contains(baseUri.host)))) {
       throw const ImApiError('CONFIGURATION');
     }
+    if (signedDevices &&
+        (allowFixture || baseUri.scheme != 'https' || instanceId == null)) {
+      throw const ImApiError('CONFIGURATION');
+    }
     _client.connectionTimeout = const Duration(seconds: 8);
   }
 
   static const _localDevHosts = {'localhost', '127.0.0.1', '::1', '10.0.2.2'};
   static const _timeout = Duration(seconds: 12);
   final Uri baseUri;
+  final String? instanceId;
+  final bool signedDevices;
+  final bool supportsMls;
+  final _mls = <String, Future<MlsClient>>{};
+  String get defaultChatMode => signedDevices ? 'MLS_1' : 'CLOUD';
+  final bool legacyFixtureStorage;
+  String get storageScope => instanceId == null || legacyFixtureStorage
+      ? baseUri.origin
+      : '${baseUri.origin}|$instanceId';
+  String _secureKey(String type, String key) =>
+      'blackhole-' +
+      sha256.convert(utf8.encode('$storageScope|$type|$key')).toString();
+  final _identityLoads = <String, Future<DeviceIdentity>>{};
+  Future<DeviceIdentity> _identity(String device, {bool create = false}) async {
+    final loading = _identityLoads.putIfAbsent(
+      device,
+      () => DeviceIdentity.load(_secureKey('ed25519', device), create: create),
+    );
+    try {
+      return await loading;
+    } catch (_) {
+      _identityLoads.remove(device);
+      rethrow;
+    }
+  }
+
+  Future<String> deviceFingerprint(String id) async =>
+      (await _identity(id)).fingerprint;
+
+  Future<JsonObject> discover() => _request('GET', '/v1/instance');
+  void _pin(HttpClientRequest request) {
+    if (instanceId != null) request.headers.set('X-IM-Instance', instanceId!);
+  }
+
   final bool allowFixture;
   final bool enableRealtime;
   final bool enableOfflineCache;
   final Future<Directory> Function()? localState;
   final HttpClient _client;
   late final ChatCache? _cache =
-      enableOfflineCache && allowFixture && localState != null
-      ? ChatCache(localState!, baseUri.origin)
+      enableOfflineCache &&
+          (allowFixture || signedDevices) &&
+          localState != null
+      ? ChatCache(localState!, storageScope)
       : null;
   int _cacheEpoch = 0;
   String? _cachedAccessToken;
@@ -150,7 +209,7 @@ class ImApi {
   int _videoGeneration = 0;
 
   String _cacheOwner(Session session) => sha256
-      .convert(utf8.encode('${baseUri.origin}|${session.deviceId}'))
+      .convert(utf8.encode('$storageScope|${session.deviceId}'))
       .toString();
 
   Future<T?> _cacheAccess<T>(Future<T?> Function(ChatCache cache) work) async {
@@ -169,7 +228,9 @@ class ImApi {
     if (raw == null) return null;
     try {
       final session = Session.fromJson(raw);
-      if (session.status != DeviceStatus.active) return null;
+      if (session.status != DeviceStatus.active &&
+          !(signedDevices && session.status == DeviceStatus.pending))
+        return null;
       _cachedAccessToken = session.accessToken;
       return session;
     } on Exception {
@@ -178,9 +239,13 @@ class ImApi {
   }
 
   Future<void> rememberSession(Session session) async {
-    if (session.status != DeviceStatus.active) return;
+    if (session.status != DeviceStatus.active &&
+        !(signedDevices && session.status == DeviceStatus.pending))
+      return;
     _cachedAccessToken = session.accessToken;
-    await _persistSession(_effectiveSession(session));
+    await _persistSession(
+      _effectiveSession(session).withStatus(session.status),
+    );
   }
 
   Future<void> _persistSession(Session active) async {
@@ -189,7 +254,9 @@ class ImApi {
         'access_token': active.accessToken,
         'refresh_token': active.refreshToken,
         'device_id': active.deviceId,
-        'device_status': 'ACTIVE',
+        'device_status': active.status == DeviceStatus.active
+            ? 'ACTIVE'
+            : 'PENDING_VERIFICATION',
       }),
     );
   }
@@ -253,6 +320,9 @@ class ImApi {
   }
 
   void close() {
+    for (final token in _mls.keys.toList()) {
+      unawaited(_closeMls(token));
+    }
     _videoGeneration++;
     _videoChunks.clear();
     _client.close(force: true);
@@ -270,6 +340,7 @@ class ImApi {
     try {
       final uri = baseUri.replace(path: path, queryParameters: query);
       final request = await _client.openUrl(method, uri).timeout(_timeout);
+      _pin(request);
       final bearer = session == null ? null : realtimeToken(session);
       request.followRedirects = false;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -299,7 +370,7 @@ class ImApi {
       if (response.statusCode < 200 || response.statusCode > 299) {
         final error = decoded['error'];
         if (retry &&
-            allowFixture &&
+            (allowFixture || signedDevices) &&
             session != null &&
             response.statusCode == HttpStatus.unauthorized &&
             error is JsonObject &&
@@ -374,7 +445,7 @@ class ImApi {
   }
 
   Future<bool> requiresRegistrationInvite() async {
-    final instance = await _request('GET', '/v1/instance');
+    final instance = await discover();
     return instance['access_mode'] == 'INVITE';
   }
 
@@ -421,14 +492,16 @@ class ImApi {
       throw const ImApiError('REQUEST_INVALID');
     final device =
         _fixtureDevices[phone] ??
-        (allowFixture ? await _readLocal('device', phone) : null);
+        (allowFixture || signedDevices
+            ? await _readLocal('device', phone)
+            : null);
     final body = <String, dynamic>{
       'username_or_phone': phone,
       'password': password,
       'device_name': Platform.isIOS ? 'Black Hole iOS' : 'Black Hole Android',
     };
-    if (allowFixture && device != null) {
-      await requireFixtureServer();
+    if ((allowFixture || signedDevices) && device != null) {
+      if (!signedDevices) await requireFixtureServer();
       body['device_id'] = device;
       body['device_proof'] = await _fixtureProof('LOGIN', device);
     }
@@ -436,7 +509,9 @@ class ImApi {
       final session = Session.fromJson(
         await _request('POST', '/v1/auth/login', body: body),
       );
-      if (allowFixture) {
+      if (signedDevices && device == null) {
+        await _writeLocal('enrolling', session.deviceId, phone);
+      } else if (allowFixture || signedDevices) {
         _fixtureDevices[phone] = session.deviceId;
         await _writeLocal('device', phone, session.deviceId);
       }
@@ -451,6 +526,7 @@ class ImApi {
   }
 
   Future<void> logout(Session session) async {
+    await _closeMls(session.accessToken);
     _videoGeneration++;
     _videoChunks.clear();
     await _forgetCachedSession(session);
@@ -467,8 +543,30 @@ class ImApi {
   String _devicePath(Session session) =>
       '/v1/devices/${session.deviceId}/verification';
 
-  Future<JsonObject> verification(Session session) async =>
-      _request('GET', _devicePath(session), session: session);
+  Future<JsonObject> verification(Session session) async {
+    final result = await _request(
+      'GET',
+      _devicePath(session),
+      session: session,
+    );
+    if (signedDevices && result['verification_id'] != null) {
+      final local = await deviceFingerprint(session.deviceId);
+      if (result['fingerprint'] != null && result['fingerprint'] != local) {
+        throw const ImApiError('VERIFICATION_INVALID');
+      }
+      await _rememberEnrollment(session);
+      return {...result, 'fingerprint': local};
+    }
+    return result;
+  }
+
+  Future<void> _rememberEnrollment(Session session) async {
+    final phone = await _readLocal('enrolling', session.deviceId);
+    if (phone == null) return;
+    await _writeLocal('device', phone, session.deviceId);
+    _fixtureDevices[phone] = session.deviceId;
+    await _writeLocal('enrolling', session.deviceId, null);
+  }
 
   Future<JsonObject> requireFixtureServer() async {
     if (!allowFixture) throw const ImApiError('FIXTURE_REQUIRED');
@@ -479,7 +577,7 @@ class ImApi {
   }
 
   Future<String> requestRecoveryEmail(Session session, String email) async {
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     return stringField(
       await _request(
         'POST',
@@ -496,7 +594,7 @@ class ImApi {
     String id,
     String code,
   ) async {
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     final proof = await _fixtureProof('MANAGE_RECOVERY', session.deviceId);
     await _request(
       'PUT',
@@ -511,7 +609,7 @@ class ImApi {
   }
 
   Future<String> issueRecoveryCode(Session session) async {
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     final proof = await _fixtureProof('MANAGE_RECOVERY', session.deviceId);
     return stringField(
       await _request(
@@ -527,7 +625,7 @@ class ImApi {
   Future<String> requestPasswordReset(String phone) async {
     if (!_phoneNumber.hasMatch(phone))
       throw const ImApiError('REQUEST_INVALID');
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     return stringField(
       await _request(
         'POST',
@@ -543,7 +641,7 @@ class ImApi {
     String code,
     String password,
   ) async {
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     await _request(
       'POST',
       '/v1/auth/password-resets/confirm',
@@ -556,6 +654,25 @@ class ImApi {
   }
 
   Future<JsonObject> activateFixtureDevice(Session session) async {
+    if (signedDevices) {
+      final identity = await _identity(session.deviceId, create: true);
+      final proof = await _fixtureProof(
+        'REGISTER_DEVICE',
+        session.deviceId,
+        binding: [identity.fingerprint],
+      );
+      final result = await _request(
+        'PUT',
+        _devicePath(session),
+        session: session,
+        body: {
+          'public_identity': base64Encode(identity.identity),
+          'device_proof': proof,
+        },
+      );
+      await _rememberEnrollment(session);
+      return {...result, 'fingerprint': identity.fingerprint};
+    }
     await requireFixtureServer();
     final proof = await _fixtureProof('REGISTER_DEVICE', session.deviceId);
     final random = Random.secure();
@@ -573,10 +690,18 @@ class ImApi {
   Future<void> approveFixtureDevice(
     Session session,
     String device,
-    String verificationId,
-  ) async {
-    await requireFixtureServer();
-    final proof = await _fixtureProof('APPROVE_DEVICE', device);
+    String verificationId, {
+    String? fingerprint,
+  }) async {
+    if (!signedDevices) await requireFixtureServer();
+    if (signedDevices && !RegExp(r'^[0-9a-f]{64}$').hasMatch(fingerprint ?? ''))
+      throw const ImApiError('REQUEST_INVALID');
+    final proof = await _fixtureProof(
+      'APPROVE_DEVICE',
+      device,
+      signer: session.deviceId,
+      binding: [verificationId, ?fingerprint],
+    );
     await _request(
       'POST',
       '/v1/devices/${Uri.encodeComponent(device)}/verify',
@@ -585,12 +710,27 @@ class ImApi {
     );
   }
 
-  Future<JsonObject> _fixtureProof(String purpose, String deviceId) async {
+  Future<JsonObject> _fixtureProof(
+    String purpose,
+    String deviceId, {
+    String? signer,
+    List<String> binding = const [],
+  }) async {
     final challenge = await _request(
       'POST',
       '/v1/auth/device-challenges',
       body: {'purpose': purpose, 'device_id': deviceId},
     );
+    if (signedDevices) {
+      final identity = await _identity(signer ?? deviceId);
+      return identity.prove(
+        challenge,
+        purpose,
+        signer ?? deviceId,
+        deviceId,
+        binding,
+      );
+    }
     return {
       'challenge_id': stringField(challenge, 'challenge_id'),
       'payload': stringField(challenge, 'nonce'),
@@ -825,9 +965,20 @@ class ImApi {
       'name': name,
       'description': description,
       'type': type,
-      'encryption_mode': 'CLOUD',
+      ..._newRoomMode(defaultChatMode),
     },
   );
+
+  JsonObject _newRoomMode(String mode) {
+    if (mode == 'MLS_1') {
+      if (!supportsMls || !signedDevices)
+        throw const ImApiError('MLS_UNAVAILABLE');
+      return {'encryption_mode': 'E2EE', 'crypto_protocol': 'MLS_1'};
+    }
+    if (mode != 'CLOUD' && (mode != 'E2EE' || !allowFixture))
+      throw const ImApiError('REQUEST_INVALID');
+    return {'encryption_mode': mode};
+  }
 
   Future<JsonObject> roomTopics(Session session, String group) =>
       _request('GET', '${_groupPath(group)}/topics', session: session);
@@ -873,6 +1024,39 @@ class ImApi {
     session: session,
     query: {'q': query},
   );
+  String roomInviteLink(String token) => Uri(
+    scheme: 'blackhole',
+    host: 'invite',
+    path: '/$token',
+    queryParameters: signedDevices && instanceId != null
+        ? {'instance': instanceId!}
+        : null,
+  ).toString();
+
+  String? roomInviteToken(String input) {
+    final tokenPattern = RegExp(r'^[\w-]{32}$');
+    if (tokenPattern.hasMatch(input)) return input;
+    final link = Uri.tryParse(input);
+    if (link == null || !link.hasScheme) return null;
+    if (link.scheme != 'blackhole' ||
+        link.authority != 'invite' ||
+        link.pathSegments.length != 1 ||
+        !tokenPattern.hasMatch(link.pathSegments.single) ||
+        link.hasFragment)
+      throw const ImApiError('REQUEST_INVALID');
+    if (link.hasQuery) {
+      final id = link.queryParametersAll['instance'];
+      if (link.queryParametersAll.length != 1 ||
+          id == null ||
+          id.length != 1 ||
+          id.single.isEmpty)
+        throw const ImApiError('REQUEST_INVALID');
+      if (id.single != instanceId)
+        throw const ImApiError('INVITE_WRONG_SERVER');
+    }
+    return link.pathSegments.single;
+  }
+
   Future<JsonObject> previewRoomLink(Session session, String token) => _request(
     'GET',
     '/v1/room-links/${Uri.encodeComponent(token)}',
@@ -1101,7 +1285,7 @@ class ImApi {
   Future<String> openDirect(
     Session session,
     String peer, {
-    String encryptionMode = 'CLOUD',
+    String encryptionMode = '',
   }) async => stringField(
     await _request(
       'POST',
@@ -1110,7 +1294,9 @@ class ImApi {
       body: {
         'type': 'DIRECT',
         'peer_user_id': peer,
-        'encryption_mode': encryptionMode,
+        ..._newRoomMode(
+          encryptionMode.isEmpty ? defaultChatMode : encryptionMode,
+        ),
       },
     ),
     'conversation_id',
@@ -1182,6 +1368,7 @@ class ImApi {
     final random = Random.secure();
     final key = base64Encode(List.generate(16, (_) => random.nextInt(256)));
     final request = await _client.getUrl(baseUri.replace(path: '/v1/ws'));
+    _pin(request);
     request.followRedirects = false;
     request.headers
       ..set(HttpHeaders.connectionHeader, 'Upgrade')
@@ -1224,6 +1411,12 @@ class ImApi {
         body: {'read_through_seq': seq},
       );
 
+  Future<void> requireMessageMode(String mode) async {
+    if (signedDevices && (mode == 'CLOUD' || supportsMls && mode == 'MLS_1'))
+      return;
+    await requireFixtureServer();
+  }
+
   Future<JsonObject> fixtureMessage(
     Session session,
     String conversation,
@@ -1233,7 +1426,19 @@ class ImApi {
     String? replyTo,
     String? topicId,
   }) async {
-    await requireFixtureServer();
+    await requireMessageMode(encryptionMode);
+    if (encryptionMode == 'MLS_1') {
+      if (replyTo != null || topicId != null)
+        throw const ImApiError('REQUEST_INVALID');
+      // Local outbox only. _sendMls submits the authenticated ciphertext.
+      return {
+        'client_message_id': fixtureUuid(),
+        'conversation_id': conversation,
+        'crypto_protocol': 'MLS_1',
+        'local_text': text,
+        if (attachmentId != null) 'attachment_ids': [attachmentId],
+      };
+    }
     if (encryptionMode == 'CLOUD') {
       return {
         'client_message_id': fixtureUuid(),
@@ -1304,6 +1509,7 @@ class ImApi {
       final request = await (client ?? _client)
           .openUrl(method, url)
           .timeout(_timeout);
+      _pin(request);
       request.followRedirects = false;
       if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
       if (bytes != null) {
@@ -1353,7 +1559,7 @@ class ImApi {
     String? replyTo,
     String? topicId,
   }) async {
-    await requireFixtureServer();
+    await requireMessageMode(encryptionMode);
     if (plain.length > maxAttachmentSize)
       throw const ImApiError('PAYLOAD_TOO_LARGE');
     final attachment = await sealFixtureAttachment(
@@ -1430,7 +1636,7 @@ class ImApi {
 
     JsonObject data;
     try {
-      await requireFixtureServer();
+      if (!signedDevices) await requireFixtureServer();
       data = await _request(
         'GET',
         '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
@@ -1499,7 +1705,7 @@ class ImApi {
     FixtureAttachment item,
   ) async {
     if (!item.chunkedVideo) throw const ImApiError('ATTACHMENT_NOT_READY');
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     final client = HttpClient()..autoUncompress = false;
     void close() => client.close(force: true);
     try {
@@ -1629,21 +1835,26 @@ class ImApi {
     JsonObject body,
     String key,
   ) async {
+    final mls = supportsMls && body['crypto_protocol'] == 'MLS_1';
+    if (signedDevices && !mls && body['encryption_mode'] != 'CLOUD')
+      throw const ImApiError('FIXTURE_REQUIRED');
     final encoded = jsonEncode(body);
     final existing = await _readLocal('outbox', key);
     if (existing != null && existing != encoded) {
       throw const ImApiError('RETRY_PREVIOUS_MESSAGE');
     }
     if (existing == null) await _writeLocal('outbox', key, encoded);
-    await requireFixtureServer();
+    if (!signedDevices) await requireFixtureServer();
     JsonObject ack;
     try {
-      ack = await _request(
-        'POST',
-        '/v1/messages',
-        session: session,
-        body: body,
-      );
+      ack = mls
+          ? await _sendMls(session, body)
+          : await _request(
+              'POST',
+              '/v1/messages',
+              session: session,
+              body: body,
+            );
     } on ImApiError catch (error) {
       if (error.status != null &&
           error.status! >= 400 &&
@@ -1687,6 +1898,8 @@ class ImApi {
       '${session.deviceId}|$conversation${scope == null ? '' : '|$scope'}';
 
   String fixtureDraftText(JsonObject draft) {
+    if (draft['crypto_protocol'] == 'MLS_1')
+      return stringField(draft, 'local_text');
     if (draft['cloud_content'] case final String content) return content;
     final envelope = (draft['envelopes'] as List).first as JsonObject;
     return utf8.decode(base64Decode(stringField(envelope, 'ciphertext')));
@@ -1761,7 +1974,7 @@ class ImApi {
     if (!allowFixture || localState == null) return null;
     try {
       final directory = await localState!();
-      final hash = sha256.convert(utf8.encode('${baseUri.origin}|$type|$key'));
+      final hash = sha256.convert(utf8.encode('$storageScope|$type|$key'));
       return File('${directory.path}${Platform.pathSeparator}blackhole-$hash');
     } on Exception {
       throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
@@ -1769,6 +1982,7 @@ class ImApi {
   }
 
   Future<String?> _readLocal(String type, String key) async {
+    if (signedDevices) return deviceStorage.read(key: _secureKey(type, key));
     final file = await _localFile(type, key);
     try {
       if (file == null || !await file.exists()) return null;
@@ -1779,6 +1993,15 @@ class ImApi {
   }
 
   Future<void> _writeLocal(String type, String key, String? value) async {
+    if (signedDevices) {
+      final name = _secureKey(type, key);
+      if (value == null) {
+        await deviceStorage.delete(key: name);
+      } else {
+        await deviceStorage.write(key: name, value: value);
+      }
+      return;
+    }
     final file = await _localFile(type, key);
     if (file == null) return;
     try {

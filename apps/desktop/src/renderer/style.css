@@ -39,6 +39,14 @@
 ::selection { background: var(--accent-soft); color: var(--ink); }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+#choose-server { max-width: min(40vw, 420px); overflow: hidden; text-overflow: ellipsis; }
+#discover-server { display: grid; gap: 8px; }
+#saved-servers { display: grid; gap: 4px; max-height: 32vh; overflow: auto; }
+#saved-servers button { white-space: normal; overflow-wrap: anywhere; }
+#pending-device-fingerprint, #server-feedback { overflow-wrap: anywhere; user-select: text; }
+#trust-devices { display: grid; gap: 10px; max-height: 45vh; overflow: auto; }
+.trust-device { display: flex; gap: 8px; align-items: flex-start; overflow-wrap: anywhere; user-select: text; }
+.trust-device input { flex: none; width: auto; }
 body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
 button, input, select, textarea { font: inherit; }
 button {

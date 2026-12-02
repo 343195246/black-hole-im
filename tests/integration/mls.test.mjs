@@ -1,0 +1,278 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import worker from '../../apps/desktop/src/mls-worker.cjs';
+
+test('native MLS clients exchange messages through the HTTP relay', { timeout: 180000 }, async (t) => {
+  assert.ok(
+    process.env.IM_DATABASE_URL &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.IM_DATABASE_URL).hostname)
+  );
+  const app = 'native-mls-' + randomUUID();
+  const env = {
+    ...process.env,
+    IM_APP_ID: app,
+    IM_ADDR: '127.0.0.1:0',
+    IM_DEV_FIXTURES: '1',
+    IM_SIGNING_KEY: randomUUID(),
+    IM_DEV_SMS_CODE: '012345',
+  };
+  const server = spawn(process.execPath, ['dist/main.js', '--local-strict'], {
+    cwd: fileURLToPath(new URL('../../backend/', import.meta.url)),
+    env,
+  });
+  const exit = once(server, 'exit');
+  t.after(async () => {
+    server.kill();
+    await exit;
+  });
+  let url;
+  for await (const line of createInterface({ input: server.stdout })) {
+    url = line.match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (url) break;
+  }
+  assert.ok(url, 'Start PostgreSQL and apply all migrations before running this test.');
+  async function api(method, path, body, token) {
+    const res = await fetch(url + path, {
+      method,
+      headers: { 'content-type': 'application/json', ...(token && { authorization: 'Bearer ' + token }) },
+      body: body == null ? undefined : JSON.stringify(body),
+    });
+    if (res.status === 204) return;
+    const value = await res.json();
+    if (!res.ok)
+      throw Object.assign(new Error(method + ' ' + path + ' ' + value.error.code), {
+        code: value.error.code,
+      });
+    return value.data;
+  }
+  const { instance_id: instanceId } = await api('GET', '/v1/instance');
+  const temp = await mkdtemp(join(tmpdir(), 'bh-mls-test-'));
+  const clients = [];
+  let lostAck, invalidateEpoch;
+  t.after(async () => {
+    for (const c of clients) {
+      try {
+        await c.run('close');
+      } finally {
+        c.stop();
+      }
+    }
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  const bundle = fileURLToPath(
+    new URL('../../packages/mls_client/build/cli/windows_x64/bundle/', import.meta.url)
+  );
+  async function enroll(username, phone) {
+    const { verification_id } = await api('POST', '/v1/auth/sms-verifications', { phone_number: phone });
+    const password = 'test-secret';
+    const { user_id: userId } = await api('POST', '/v1/auth/register', {
+      username,
+      password,
+      verification_code: env.IM_DEV_SMS_CODE,
+      verification_id,
+    });
+    const { access_token: token, device_id: deviceId } = await api('POST', '/v1/auth/login', {
+      username_or_phone: phone,
+      password,
+      device_name: 'test',
+    });
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+    const identity = Buffer.concat([Buffer.from('BHDP1'), raw]);
+    const fingerprint = createHash('sha256').update(identity).digest('hex');
+    const c = await api('POST', '/v1/auth/device-challenges', {
+      purpose: 'REGISTER_DEVICE',
+      device_id: deviceId,
+    });
+    const signed = Buffer.from(
+      JSON.stringify([
+        'blackhole-device-proof-v1',
+        app,
+        'REGISTER_DEVICE',
+        c.challenge_id,
+        deviceId,
+        deviceId,
+        fingerprint,
+        c.nonce,
+      ])
+    );
+    await api(
+      'PUT',
+      '/v1/devices/' + deviceId + '/verification',
+      {
+        public_identity: identity.toString('base64'),
+        device_proof: {
+          challenge_id: c.challenge_id,
+          payload: Buffer.concat([Buffer.from(c.nonce, 'base64'), sign(null, signed, privateKey)]).toString(
+            'base64'
+          ),
+        },
+      },
+      token
+    );
+    const request = async (method, path, body) => {
+      if (invalidateEpoch && path.endsWith('/mls/messages')) {
+        const invalidate = invalidateEpoch;
+        invalidateEpoch = null;
+        await invalidate();
+      }
+      const value = await api(method, path, body, token);
+      if (path === '/v1/keys/bundles/claim') assert.deepEqual(await api(method, path, body, token), value);
+      if (lostAck && body?.request_id === lostAck && path.endsWith('/mls/messages')) {
+        lostAck = null;
+        throw Object.assign(new Error('Synthetic lost ACK'), { code: 'NETWORK' });
+      }
+      return value;
+    };
+    const device = worker.startMlsWorker(
+      process.env.IM_TEST_MLS_WORKER || join(bundle, 'bin', 'worker.exe'),
+      request
+    );
+    clients.push(device);
+    const open = {
+      instanceId,
+      userId,
+      deviceId,
+      signingSeed: Buffer.from(privateKey.export({ format: 'jwk' }).d, 'base64url').toString('base64'),
+      signingPublicKey: raw.toString('base64'),
+      storageKey: randomBytes(32).toString('base64'),
+      directory: temp,
+      libraryPath: process.env.IM_TEST_MLS_LIBRARY || join(bundle, 'lib', 'openmls_frb.dll'),
+    };
+    await device.run('open', open);
+    await device.run('replenish');
+    return {
+      userId,
+      deviceId,
+      fingerprint,
+      request,
+      run: device.run,
+      reopen: async () => {
+        await device.run('close');
+        await device.run('open', open);
+      },
+    };
+  }
+  const alice = await enroll('Alice', '+12025550101');
+  const bob = await enroll('Bob', '+12025550102');
+  const friend = await alice.request('POST', '/v1/friend-requests', { target_user_id: bob.userId });
+  await bob.request('POST', '/v1/friend-requests/' + friend.request_id + '/decision', { decision: 'ACCEPT' });
+  for (const type of ['DIRECT', 'GROUP', 'CHANNEL']) {
+    const mode = { type, encryption_mode: 'E2EE', crypto_protocol: 'MLS_1' };
+    const room = await alice.request(
+      'POST',
+      type === 'DIRECT' ? '/v1/conversations' : '/v1/groups',
+      type === 'DIRECT' ? { ...mode, peer_user_id: bob.userId } : { ...mode, name: 'Test ' + type }
+    );
+    const id = room.conversation_id;
+    if (type !== 'DIRECT') {
+      const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', {
+        user_id: bob.userId,
+      });
+      await bob.request('POST', '/v1/group-invites/' + invite.invite_id + '/decision', {
+        decision: 'ACCEPT',
+      });
+    }
+    await assert.rejects(alice.run('prepare', { conversationId: id }), { code: 'MLS_TRUST_REQUIRED' });
+    for (const [self, other] of [
+      [alice, bob],
+      [bob, alice],
+    ]) {
+      const reviewed = await self.run('unverified', { conversationId: id });
+      assert.deepEqual(reviewed, [
+        { deviceId: other.deviceId, userId: other.userId, fingerprint: other.fingerprint },
+      ]);
+      await self.run('trust', { conversationId: id, reviewed });
+    }
+    const clientId = randomUUID();
+    const msg = 'synthetic offline ' + type;
+    const args = { conversationId: id, message: msg, clientId };
+    if (type === 'DIRECT') {
+      lostAck = clientId;
+      await assert.rejects(alice.run('sendText', args), { code: 'NETWORK' });
+      await alice.reopen();
+    }
+    const ack = await alice.run('sendText', args);
+    assert.deepEqual(await alice.run('sendText', args), ack);
+    const feed = await bob.request('GET', '/v1/conversations/' + id + '/mls/updates?after=0');
+    const message = feed.items.find((e) => e.request_id === clientId);
+    assert.ok(message);
+    assert.equal(Buffer.from(message.ciphertext, 'base64').includes(Buffer.from(msg)), false);
+    assert.equal(await bob.run('readText', { conversationId: id, message }), msg);
+    const history = '/v1/conversations/' + id + '/messages';
+    const received = (await bob.request('GET', history)).items.find(row => row.message_id === ack.message_id);
+    assert.equal(received.receipt_pending, type !== 'CHANNEL');
+    if (type === 'DIRECT') {
+      await bob.request('PUT', '/v1/conversations/' + id + '/read-cursor', { read_through_seq: ack.seq });
+      const sent = (await alice.request('GET', history)).items.find(row => row.message_id === ack.message_id);
+      assert.equal(sent.read_by_peer, true);
+    }
+    await assert.rejects(
+      bob.run('readText', { conversationId: id, message: { ...message, sender_user_id: 'wrong' } }),
+      { code: 'MLS_INVALID' }
+    );
+    if (type === 'CHANNEL')
+      await assert.rejects(
+        bob.run('sendText', { conversationId: id, message: 'subscriber', clientId: randomUUID() })
+      );
+    if (type !== 'DIRECT') {
+      // Remove a member after the next message was sealed but before admission.
+      invalidateEpoch = () =>
+        alice.request('DELETE', '/v1/groups/' + room.group_id + '/members/' + bob.userId);
+      const next = await alice.run('sendText', {
+        conversationId: id,
+        message: 'after removal',
+        clientId: randomUUID(),
+      });
+      assert.ok(next.epoch > ack.epoch);
+      await assert.rejects(bob.request('GET', '/v1/conversations/' + id + '/mls/updates?after=0'));
+      const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', {
+        user_id: bob.userId,
+      });
+      await bob.request('POST', '/v1/group-invites/' + invite.invite_id + '/decision', {
+        decision: 'ACCEPT',
+      });
+      const again = randomUUID();
+      await alice.run('sendText', { conversationId: id, message: 'after rejoin', clientId: again });
+      const events = await bob.request('GET', '/v1/conversations/' + id + '/mls/updates?after=0');
+      const rejoined = events.items.find((e) => e.request_id === again);
+      assert.ok(rejoined);
+      assert.equal(
+        events.items.some((e) => e.position === next.position),
+        false
+      );
+      assert.equal(await bob.run('readText', { conversationId: id, message: rejoined }), 'after rejoin');
+      const transfer = () =>
+        alice.request('POST', '/v1/groups/' + room.group_id + '/transfer', { new_owner_user_id: bob.userId });
+      await assert.rejects(transfer(), { code: 'MLS_ADMIN_REQUIRED' });
+      await alice.request('PUT', '/v1/groups/' + room.group_id + '/members/' + bob.userId + '/role', {
+        role: 'ADMIN',
+      });
+      await assert.rejects(transfer(), { code: 'MLS_ADMIN_REQUIRED' });
+      await assert.rejects(bob.run('prepare', { conversationId: id }), { code: 'MLS_PENDING' });
+      await alice.run('prepare', { conversationId: id });
+      assert.equal((await transfer()).owner_user_id, bob.userId);
+      const publication = randomUUID();
+      await bob.run('sendText', { conversationId: id, message: 'new owner', clientId: publication });
+      const timeline = await alice.request(
+        'GET',
+        '/v1/conversations/' + id + '/mls/updates?after=' + rejoined.position
+      );
+      assert.equal(
+        await alice.run('readText', {
+          conversationId: id,
+          message: timeline.items.find((e) => e.request_id === publication),
+        }),
+        'new owner'
+      );
+    }
+  }
+});

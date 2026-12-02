@@ -18,8 +18,10 @@ import {
 import { Identity, IdentityModule } from './identity.js';
 import { boolean, bytes, fields, integer, optional, requestBody, string } from './input.js';
 import { Media, MediaModule } from './media.js';
+import { MlsRelay, MlsRelayModule, commitInput, mlsMessageInput } from './mls-relay.js';
 import { Groups, GroupsModule } from './groups.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
+import { packageInput, packageTargets } from './key-packages.js';
 import { PushModule, PushRegistration } from './push.js';
 import { Reports, ReportsModule } from './reports.js';
 import { ServiceConfigAdmin, ServiceConfigModule, serviceKind } from './service-config.js';
@@ -331,7 +333,7 @@ class SocialController {
   }
 }
 
-const groupInput = fields({ name: string, description: string, type: optional(string), encryption_mode: optional(string) });
+const groupInput = fields({ name: string, description: string, type: optional(string), encryption_mode: optional(string), crypto_protocol: optional(string) });
 const roomSettings = fields({ public_name: optional(string), full_history: optional(boolean), members_can_send: optional(boolean),
   slow_seconds: optional(integer), join_approval: optional(boolean), discussion_group_id: optional(string), avatar_png: optional(string) });
 const topicInput = fields({ name: string });
@@ -349,7 +351,7 @@ class GroupsController {
 
   @Post('groups')
   create(@User() p: Principal, @JsonBody(groupInput) req: ReturnType<typeof groupInput>) {
-    return this.groups.create(p, req.name, req.description, req.encryption_mode, req.type);
+    return this.groups.create(p, req.name, req.description, req.encryption_mode, req.type, req.crypto_protocol);
   }
 
   @Get('room-directory')
@@ -443,9 +445,9 @@ class GroupsController {
   }
 }
 
-const conversationInput = fields({ type: string, peer_user_id: string, encryption_mode: optional(string) });
+const conversationInput = fields({ type: string, peer_user_id: string, encryption_mode: optional(string), crypto_protocol: optional(string) });
 const settingsInput = fields({ pinned: boolean, muted: boolean });
-const claimInput = fields({ conversation_id: string, claim_id: string });
+const claimInput = fields({ conversation_id: string, claim_id: string, package_kind: optional(string), target_device_ids: optional(packageTargets) });
 const readInput = fields({ read_through_seq: string });
 
 @Controller('v1')
@@ -455,7 +457,7 @@ class MessagesController {
 
   @Post('conversations')
   async open(@User() p: Principal, @JsonBody(conversationInput) req: ReturnType<typeof conversationInput>, @Res({ passthrough: true }) res: Response) {
-    const { created, value } = await this.messages.open(p, req.type, req.peer_user_id, req.encryption_mode);
+    const { created, value } = await this.messages.open(p, req.type, req.peer_user_id, req.encryption_mode, req.crypto_protocol);
     res.status(created ? 201 : 200);
     return value;
   }
@@ -472,9 +474,17 @@ class MessagesController {
     return this.messages.settings(p, id, req.pinned, req.muted);
   }
 
+  @Post('keys/packages')
+  publish(@User() p: Principal, @JsonBody(packageInput) req: ReturnType<typeof packageInput>) {
+    return this.messages.publishKeys(p, req);
+  }
+
+  @Get('keys/packages')
+  packageCount(@User() p: Principal) { return this.messages.packageCount(p); }
+
   @Post('keys/bundles/claim') @HttpCode(200)
   claim(@User() p: Principal, @JsonBody(claimInput) req: ReturnType<typeof claimInput>) {
-    return this.messages.claimKeys(p, req.conversation_id, req.claim_id);
+    return this.messages.claimKeys(p, req.conversation_id, req.claim_id, req.package_kind, req.target_device_ids);
   }
 
   @Get('keys/devices/:id')
@@ -518,6 +528,32 @@ class MessagesController {
   @Put('conversations/:id/read-cursor')
   read(@User() p: Principal, @Param('id') id: string, @JsonBody(readInput) req: ReturnType<typeof readInput>) {
     return this.messages.markRead(p, id, req.read_through_seq);
+  }
+}
+
+@Controller('v1/conversations/:id/mls')
+@Access('active')
+class MlsController {
+  constructor(private readonly relay: MlsRelay) {}
+
+  @Get('state')
+  state(@User() p: Principal, @Param('id') id: string) {
+    return this.relay.state(p, id);
+  }
+
+  @Get('updates')
+  updates(@User() p: Principal, @Param('id') id: string, @QueryParams() query: URLSearchParams) {
+    return this.relay.updates(p, id, query);
+  }
+
+  @Post('commits') @HttpCode(200)
+  commit(@User() p: Principal, @Param('id') id: string, @JsonBody(commitInput) body: ReturnType<typeof commitInput>) {
+    return this.relay.commit(p, id, body);
+  }
+
+  @Post('messages') @HttpCode(200)
+  message(@User() p: Principal, @Param('id') id: string, @JsonBody(mlsMessageInput) body: ReturnType<typeof mlsMessageInput>) {
+    return this.relay.message(p, id, body);
   }
 }
 
@@ -738,7 +774,7 @@ class StatusController {
     const { rows } = await this.db.pool.query(
       'SELECT instance_id,name,access_mode FROM im.applications WHERE id=$1', [this.config.app]);
     if (!rows.length) throw unavailable();
-    return rows[0];
+    return { ...rows[0], ...(this.config.production ? { device_proof: 'ED25519_V1', encryption_protocols: ['MLS_1'] } : {}) };
   }
 
   @Get('healthz')
@@ -747,8 +783,8 @@ class StatusController {
     const probe = { text: 'SELECT 1', query_timeout: 2000 };
     await this.db.pool.query(probe);
     return { data: {
-      service: 'black-hole-im', app_id: this.config.app, status: 'ok', fixture_mode: true,
-      fixture_profile: this.config.profile,
+      service: 'black-hole-im', app_id: this.config.app, status: 'ok', fixture_mode: !this.config.production,
+      ...(this.config.production ? {} : { fixture_profile: this.config.profile }),
     } };
   }
 
@@ -817,8 +853,8 @@ class CallsController {
 }
 
 @Module({
-  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule],
-  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, CallsController, StatusController],
+  imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule, MlsRelayModule],
+  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, MlsController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, CallsController, StatusController],
   providers: [
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },

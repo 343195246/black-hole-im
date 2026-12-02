@@ -429,6 +429,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
         final self = group['self_user_id'];
         final channel = group['type'] == 'CHANNEL';
         final cloud = group['encryption_mode'] == 'CLOUD';
+        final mls = group['crypto_protocol'] == 'MLS_1';
         final enabled =
             !_busy && snapshot.connectionState == ConnectionState.done;
         return ListView(
@@ -447,26 +448,28 @@ class _GroupDetailsState extends State<_GroupDetails> {
                 padding: EdgeInsets.only(top: 12),
                 child: LinearProgressIndicator(semanticsLabel: '正在更新资料'),
               ),
-            if (!cloud)
+            if (!cloud && !mls)
               _Status(
                 group['crypto_state'] == 'READY'
                     ? '当前版本提供群成员管理，群消息收发尚未开放。'
                     : '正在等待群密钥。当前可管理群成员。',
               ),
-            if (cloud && widget.showOpen && widget.openConversation != null)
+            if ((cloud || mls) &&
+                widget.showOpen &&
+                widget.openConversation != null)
               FilledButton(
                 onPressed: enabled
                     ? () => widget.openConversation!(group)
                     : null,
                 child: Text(channel ? '打开频道' : '打开聊天'),
               ),
-            if (cloud && manager) ...[
+            if ((cloud || mls) && manager) ...[
               _sectionTitle('邀请与审批'),
               ListTile(
                 title: const Text('加入审批'),
                 onTap: !enabled ? null : _requests,
               ),
-              if (!channel)
+              if (cloud && !channel)
                 ListTile(
                   title: const Text('新建话题'),
                   onTap: !enabled
@@ -496,8 +499,9 @@ class _GroupDetailsState extends State<_GroupDetails> {
                         );
                         await Clipboard.setData(
                           ClipboardData(
-                            text:
-                                'blackhole://invite/${stringField(link, 'token')}',
+                            text: widget.api.roomInviteLink(
+                              stringField(link, 'token'),
+                            ),
                           ),
                         );
                       }, notice: '已复制邀请链接，有效期 24 小时'),
@@ -520,7 +524,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                       },
               ),
             ],
-            if (cloud && owner) ...[
+            if ((cloud || mls) && owner) ...[
               _sectionTitle(channel ? '频道设置' : '群设置'),
               ListTile(
                 title: const Text('更换头像'),
@@ -564,7 +568,7 @@ class _GroupDetailsState extends State<_GroupDetails> {
                         ),
                       ),
               ),
-              if (channel)
+              if (cloud && channel)
                 ListTile(
                   title: const Text('绑定讨论群'),
                   onTap: !enabled ? null : _bindDiscussion,
@@ -595,19 +599,20 @@ class _GroupDetailsState extends State<_GroupDetails> {
                       },
               ),
               if (!channel) ...[
-                SwitchListTile(
-                  title: const Text('新成员可查看历史'),
-                  value: group['full_history'] == true,
-                  onChanged: !enabled
-                      ? null
-                      : (value) => _run(
-                          () => widget.api.configureRoom(
-                            widget.session,
-                            widget.id,
-                            {'full_history': value},
+                if (cloud)
+                  SwitchListTile(
+                    title: const Text('新成员可查看历史'),
+                    value: group['full_history'] == true,
+                    onChanged: !enabled
+                        ? null
+                        : (value) => _run(
+                            () => widget.api.configureRoom(
+                              widget.session,
+                              widget.id,
+                              {'full_history': value},
+                            ),
                           ),
-                        ),
-                ),
+                  ),
                 SwitchListTile(
                   title: const Text('允许成员发言'),
                   value: group['members_can_send'] == true,
@@ -621,28 +626,29 @@ class _GroupDetailsState extends State<_GroupDetails> {
                           ),
                         ),
                 ),
-                ListTile(
-                  title: const Text('慢速模式'),
-                  subtitle: Text('${group['slow_seconds'] ?? 0} 秒'),
-                  onTap: !enabled
-                      ? null
-                      : () async {
-                          final value = await _roomText(
-                            context,
-                            '发言间隔秒数（0 为关闭）',
-                            initial: '${group['slow_seconds'] ?? 0}',
-                          );
-                          final seconds = int.tryParse(value ?? '');
-                          if (seconds != null && mounted)
-                            await _run(
-                              () => widget.api.configureRoom(
-                                widget.session,
-                                widget.id,
-                                {'slow_seconds': seconds},
-                              ),
+                if (cloud)
+                  ListTile(
+                    title: const Text('慢速模式'),
+                    subtitle: Text('${group['slow_seconds'] ?? 0} 秒'),
+                    onTap: !enabled
+                        ? null
+                        : () async {
+                            final value = await _roomText(
+                              context,
+                              '发言间隔秒数（0 为关闭）',
+                              initial: '${group['slow_seconds'] ?? 0}',
                             );
-                        },
-                ),
+                            final seconds = int.tryParse(value ?? '');
+                            if (seconds != null && mounted)
+                              await _run(
+                                () => widget.api.configureRoom(
+                                  widget.session,
+                                  widget.id,
+                                  {'slow_seconds': seconds},
+                                ),
+                              );
+                          },
+                  ),
               ],
             ],
             if (cloud && !channel && widget.openConversation != null)

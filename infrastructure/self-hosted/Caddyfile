@@ -1,0 +1,11 @@
+{$IM_DOMAIN} {
+  @backend path /v1 /v1/* /admin/auth/* /docs /docs/* /openapi.json /healthz
+  handle @backend {
+    reverse_proxy api:8080
+  }
+  handle {
+    root * /srv/admin
+    try_files {path} /index.html
+    file_server
+  }
+}

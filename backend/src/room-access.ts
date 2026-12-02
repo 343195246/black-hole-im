@@ -4,6 +4,7 @@ export type ConversationAccess = {
   id: string; kind: 'DIRECT' | 'GROUP' | 'CHANNEL'; group_id: string | null;
   user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string;
   encryption_mode: 'CLOUD' | 'E2EE'; role: 'OWNER' | 'ADMIN' | 'MEMBER' | null;
+  crypto_protocol: string | null;
   members_can_send: boolean | null; slow_seconds: number | null;
 };
 
@@ -12,11 +13,11 @@ export const counterpart = (room: ConversationAccess, user: string) =>
 
 export function conversationAccess(q: Queryable, app: string, p: Principal, id: string) {
   return required<ConversationAccess>(q, `SELECT c.id,c.kind,c.group_id,c.user_low_id,c.user_high_id,c.last_seq,
-    c.device_set_version,c.encryption_mode,m.role,g.members_can_send,g.slow_seconds FROM im.conversations c
+    c.device_set_version,c.encryption_mode,c.crypto_protocol,m.role,g.members_can_send,g.slow_seconds FROM im.conversations c
     LEFT JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
     LEFT JOIN im.group_members m ON m.app_id=c.app_id AND m.group_id=c.group_id AND m.user_id=$3 AND m.state='ACTIVE'
     WHERE c.app_id=$1 AND c.id=$2 AND ((c.kind='DIRECT' AND $3 IN (c.user_low_id,c.user_high_id)) OR
-      (c.kind IN ('GROUP','CHANNEL') AND c.encryption_mode='CLOUD' AND m.role IS NOT NULL AND EXISTS (
+      (c.kind IN ('GROUP','CHANNEL') AND (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1') AND m.role IS NOT NULL AND EXISTS (
         SELECT 1 FROM im.conversation_members cm WHERE cm.app_id=c.app_id AND cm.conversation_id=c.id
           AND cm.user_id=$3 AND cm.to_seq IS NULL)))`, [app, id, p.user_id]);
 }

@@ -33,6 +33,10 @@ npm --prefix backend run db:init
 | [0015 用户个人资料](../../backend/migrations/0015_user_profiles.sql) | 增加个人简介与头像字段，已有账号默认简介为空且无新头像 |
 | [0016 通话](../../backend/migrations/0016_calls.sql) | 通话会话与成员 |
 | [0017 实例与注册邀请](../../backend/migrations/0017_instance_admission.sql) | 实例 UUID、准入策略以及与验证请求绑定的限次邀请 |
+| [0018 自托管实例](../../backend/migrations/0018_instance_runtime.sql) | 隔离联调与正式实例，为注册短信投递增加预算索引 |
+| [0019 设备密钥包](../../backend/migrations/0019_key_package_directory.sql) | 设备签名、有效期和一次性领取记录 |
+| [0020 MLS 会话](../../backend/migrations/0020_mls_relay.sql) | 会话协议、每一代的成员设备清单和按序持久化的提交及密文消息 |
+| [0021 MLS 附件顺序](../../backend/migrations/0021_mls_attachment_order.sql) | 保存发送端认证的附件顺序，供接收端校验 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

@@ -1,0 +1,9 @@
+name: black_hole_mls
+description: Black Hole IM client-side MLS session handling.
+publish_to: none
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+dependencies:
+  crypto: ^3.0.8
+  cryptography: ^2.9.0
+  openmls: 4.0.0

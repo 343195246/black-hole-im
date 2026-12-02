@@ -61,13 +61,25 @@ window.addEventListener('storage', event => {
 });
 
 const errors = {
+  INVALID_ENDPOINT: '请输入有效的 HTTPS 服务器地址。',
+  INVALID_SERVER: '该地址未提供有效的服务器资料。',
+  INSTANCE_CHANGED: '此地址的实例身份已变更。请核实服务器地址和身份后重新添加。',
+  SERVER_REQUIRED: '请先打开服务器。',
+  MLS_WORKER_UNAVAILABLE: '本机加密组件无法启动。请检查客户端安装。',
+  MLS_TRUST_REQUIRED: '请在会话中核验参与设备的指纹。',
+  WRONG_INVITE_SERVER: '此邀请属于另一个服务器，请切换到对应服务器后重试。',
+  MLS_ADMIN_REQUIRED: '请先将该成员提升为管理员，在会话中核验设备并完成密钥更新后再转让。',
+  MLS_PENDING: '正在等待获授权的设备更新会话密钥。',
+  MLS_INVALID: '密文或成员证明无效，无法解密消息。',
+  MLS_STORAGE: '无法读取或保存本机加密状态。',
+  PROTOCOL_UNSUPPORTED: '当前服务器未启用此加密协议。',
   AUTH_REQUIRED: '请重新登录。',
   TOKEN_EXPIRED: '会话已过期，请重新登录。',
   DEVICE_REVOKED: '当前设备已被撤销，请退出并重新登录。',
   DEVICE_NOT_VERIFIED: '请先验证设备。',
-  NETWORK_UNAVAILABLE: '无法连接服务器，请检查联调服务。',
+  NETWORK_UNAVAILABLE: '无法连接服务器，请检查服务器地址和网络。',
   FIXTURE_SERVER_REQUIRED: '需要启用测试模式的本地服务器。',
-  CRYPTO_NOT_CONFIGURED: '设备加密适配器尚未接入。',
+  CRYPTO_NOT_CONFIGURED: '服务器与此客户端未协商到可用的加密协议。',
   REQUEST_INVALID: '请检查输入内容。',
   PHONE_INVALID: '请选择区号，并输入纯数字手机号。完整号码最多 15 位数字。',
   VERIFICATION_INVALID: '验证码不正确或已过期。',
@@ -76,7 +88,7 @@ const errors = {
   RATE_LIMITED: '操作过于频繁，请稍后重试。',
   CONTACT_REQUIRED: '成为好友后可以发起聊天。',
   RECALL_WINDOW_EXPIRED: '消息已超过撤回时限。',
-  TEMPORARILY_UNAVAILABLE: '当前联调服务未启用此能力，请检查服务配置。',
+  TEMPORARILY_UNAVAILABLE: '服务器暂时无法提供此功能，请检查服务配置。',
   KEY_PACKAGE_UNAVAILABLE: '对方暂无可接收消息的设备。',
   DEVICE_SET_STALE: '接收设备已变化，请重新发送。',
   RETRY_PREVIOUS_MESSAGE: '请先按原内容重试上一条待确认消息。',
@@ -233,18 +245,19 @@ function setAuth(view) {
   element('my-profile').hidden = true;
   element('manage-recovery').hidden = true;
   element('settings-cache').hidden = true;
-  element('forgot-password').hidden = view !== 'login' || !state.mode.fixtures;
+  element('forgot-password').hidden = view !== 'login' || !(state.mode.fixtures || state.mode.signedDevices);
   feedback('auth-feedback');
 }
 
 function showAccount(result) {
+  if (result.signed_devices) Object.assign(state.mode, { signedDevices: true, mls: result.mls });
   if (state.account !== result) peerAvatars.clear();
   state.account = result;
   window.dispatchEvent(new Event('blackhole:call-context'));
   if (result.device_status !== 'ACTIVE') {
     setAuth('verify');
-    element('activate-device').disabled = !state.mode.fixtures;
-    element('verification-label').textContent = !state.mode.fixtures ? '此构建尚未接入正式设备证明。' :
+    element('activate-device').disabled = !(state.mode.fixtures || state.mode.signedDevices);
+    element('verification-label').textContent = !(state.mode.fixtures || state.mode.signedDevices) ? '此构建尚未接入正式设备证明。' :
       result.verification_id && state.mode.fixtureProfile !== 'development'
         ? '请在另一台已授权设备上审核，然后查看状态。' : '验证此设备后，即可查看会话。';
     paintPendingDevice(result);
@@ -256,8 +269,12 @@ function showAccount(result) {
   element('workspace').hidden = false;
   element('logout').hidden = false;
   element('my-profile').hidden = false;
-  element('manage-recovery').hidden = !state.mode.fixtures;
-  element('settings-cache').hidden = !state.mode.fixtures;
+  element('manage-recovery').hidden = !(state.mode.fixtures || state.mode.signedDevices);
+  element('settings-cache').hidden = !(state.mode.fixtures || state.mode.signedDevices);
+  element('my-fingerprint').hidden = !state.mode.signedDevices;
+  if (state.mode.mls) void call('replenishKeys').catch(error => {
+    feedback('directory-feedback', operationError(error, '暂时无法发布本机加密公钥包。'), true);
+  });
   void selectSection('conversations');
   if (window.blackhole?.startRealtime) void call('startRealtime').catch(() => {});
 }
@@ -632,7 +649,8 @@ function paintSocialItem(kind, item, list) {
       await openThread({ ...conversation, peer_user_id: user }, name);
     };
     if (blocked) actions.append(button('解除拉黑', unblock));
-    else if (known) actions.append(button('云聊天', openContact('CLOUD'), true));
+    else if (known) actions.append(state.mode.signedDevices ? button('加密聊天', openContact('E2EE'), true) :
+      button('云聊天', openContact('CLOUD'), true));
     else {
       const pending = pendingFriendRequests.get(user);
       if (pending && !(pending.expires <= Date.now())) {
@@ -660,7 +678,7 @@ function paintSocialItem(kind, item, list) {
     summary.dataset.socialFocus = key + ':更多操作';
     const secondary = node('div', 'menu-items');
     if (!blocked) secondary.append(button('资料', () => openProfile(user, summary)));
-    if (known && !blocked) secondary.append(button('秘密聊天（联调）', openContact('E2EE')));
+    if (known && !blocked && state.mode.fixtures) secondary.append(button('秘密聊天（联调）', openContact('E2EE')));
     if (known) secondary.append(button('移除好友', async stillCurrent => {
       if (!await confirmAction('移除 ' + name + '？', {
         label: '移除', destructive: true, detail: '移除后将停止后续私聊发送。重新建立好友关系需要再次发送好友申请。',
@@ -1015,14 +1033,15 @@ function updateSelectedConversation() {
 function paintConversationRow(item, list) {
   conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
   const label = conversationLabel(item);
-  const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD'
+  const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD' && item.crypto_protocol !== 'MLS_1'
     ? openGroup(item.group_id, control) : openThread(item, label));
   control.className = 'row conversation-row';
   control.dataset.conversationId = item.conversation_id;
   control.dataset.unread = String(item.unread_count > 0);
   if (item.conversation_id === state.selected?.conversation_id) control.setAttribute('aria-current', 'true');
   const identity = node('div', 'row-primary');
-  const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
+  const mode = item.type === 'DIRECT' ? (item.encryption_mode === 'CLOUD' ? '云聊天' :
+    item.crypto_protocol === 'MLS_1' ? '加密聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
   const details = node('p', 'meta conversation-meta');
   details.append(node('span', 'conversation-type', mode));
   if (item.pinned) details.append(node('span', 'conversation-state', '已置顶'));
@@ -1057,12 +1076,15 @@ function paintPendingDevice(result) {
   const id = element('pending-device-verification-id');
   const info = element('pending-device-verification');
   const expiry = element('pending-device-verification-expiry');
-  const verification = state.mode.fixtures && result?.verification_id;
+  const verification = result?.verification_id;
   const expires = Date.parse(result?.expires_at);
   const expired = Number.isFinite(expires) && expires <= Date.now();
   const value = verification && !expired ? verification : '';
   info.hidden = !verification;
   id.value = value;
+  const key = element('pending-device-fingerprint');
+  key.hidden = !value || !result?.fingerprint;
+  key.textContent = key.hidden ? '' : '设备指纹 ' + result.fingerprint;
   id.hidden = !value;
   info.querySelector('p.meta').hidden = expired;
   expiry.hidden = !verification || !Number.isFinite(expires);
@@ -1093,7 +1115,7 @@ async function verifyPendingDevice(method) {
   } finally {
     if (pendingDeviceOperation === operation) {
       pendingDeviceOperation = undefined;
-      activate.disabled = !state.mode.fixtures;
+      activate.disabled = !(state.mode.fixtures || state.mode.signedDevices);
       check.disabled = false;
     }
   }
@@ -1145,7 +1167,7 @@ function paintDeviceRow(list, page, item) {
   const own = item.device_id === state.account?.device_id;
   const name = item.device_name || item.device_id;
   const actions = [];
-  const approve = !own && item.status === 'PENDING_VERIFICATION' && state.mode.fixtures;
+  const approve = !own && item.status === 'PENDING_VERIFICATION' && (state.mode.fixtures || state.mode.signedDevices);
   const revoke = !own && item.status === 'ACTIVE';
   if (approve || revoke) {
     const button = node('button', revoke ? 'quiet danger' : '', approve ? '批准' : '撤销');
@@ -1229,9 +1251,9 @@ async function manageDevice(page, item, approve) {
   page.pending.add(id);
   page.results.delete(id);
   renderDevices(page);
-  const perform = async verificationId => {
+  const perform = async (verificationId, fingerprint) => {
     if (!currentDevice()) throw new Error('STATE_CONFLICT');
-    if (approve) await call('approve', { deviceId: id, verificationId });
+    if (approve) await call('approve', { deviceId: id, verificationId, fingerprint });
     else await call('revoke', id);
     if (!accountCurrent()) return;
     page.items.set(id, { ...item, ...page.items.get(id), status: approve ? 'ACTIVE' : 'REVOKED' });
@@ -1272,6 +1294,8 @@ function openDeviceApproval(item, perform) {
   fingerprint.hidden = !item.fingerprint;
   fingerprint.textContent = item.fingerprint ? '设备指纹 ' + item.fingerprint : '';
   form.reset();
+  element('device-fingerprint-field').hidden = !state.mode.signedDevices;
+  element('device-fingerprint-input').required = Boolean(state.mode.signedDevices);
   feedback('device-approval-feedback');
   dialog.showModal();
   input.focus();
@@ -1315,7 +1339,7 @@ function bindDeviceApproval() {
     setDeviceApprovalBusy(true);
     feedback('device-approval-feedback', '正在批准设备…');
     try {
-      await approval.perform(verification);
+      await approval.perform(verification, element('device-fingerprint-input').value.trim().toLowerCase());
       if (deviceApproval === approval && dialog.open) dialog.close();
     } catch (error) {
       if (deviceApproval !== approval || !dialog.open) return;
@@ -1570,7 +1594,7 @@ async function loadGroupDetails(view) {
     const channel = detail.type === 'CHANNEL';
     const cloud = detail.encryption_mode === 'CLOUD';
     const work = [];
-    if (cloud) {
+    if (cloud || detail.crypto_protocol === 'MLS_1') {
       const chat = element('group-chat-actions');
       chat.hidden = false;
       chat.append(groupButton(view, channel ? '打开频道' : '打开聊天', 'chat', async () => {
@@ -1583,7 +1607,7 @@ async function loadGroupDetails(view) {
         work.push(loadGroupRequests(view));
       }
       if (detail.role === 'OWNER') renderGroupSettings(view);
-      if (!channel) work.push(loadGroupTopics(view));
+      if (!channel && cloud) work.push(loadGroupTopics(view));
     }
     if (manager) {
       element('group-invitations-section').hidden = false;
@@ -1679,8 +1703,8 @@ function groupButton(view, label, key, perform, feedbackId = 'group-feedback') {
 function renderGroupInviteActions(view) {
   element('group-invite-actions').append(
     groupButton(view, '生成邀请链接', 'links', async current => {
-      const { token } = await call('room', { operation: 'link', target: view.id, body: { hours: 24 } });
-      if (current()) await roomInput('邀请链接 · 24 小时有效', 'blackhole://invite/' + token, true);
+      const { token, url } = await call('room', { operation: 'link', target: view.id, body: { hours: 24 } });
+      if (current()) await roomInput('邀请链接 · 24 小时有效', url ?? 'blackhole://invite/' + token, true);
     }),
     groupButton(view, '撤销邀请链接', 'links', async current => {
       if (!await confirmAction('撤销所有邀请链接？', { label: '撤销', destructive: true }) || !current()) return;
@@ -1781,7 +1805,9 @@ function renderGroupSettings(view) {
     }),
     button(detail.join_approval ? '关闭加入审批' : '开启加入审批', current => configure({ join_approval: !detail.join_approval }, current)),
   );
+  const cloud = detail.encryption_mode === 'CLOUD';
   if (detail.type === 'CHANNEL') {
+    if (!cloud) return;
     management.append(button('绑定讨论群', async current => {
       const groups = await readDirectoryPages(pageToken => call('listGroups', { pageToken }), 'conversation_id', new Map(),
         undefined, Infinity, current);
@@ -1796,9 +1822,10 @@ function renderGroupSettings(view) {
       if (chosen !== null && chosen !== selected) await configure({ discussion_group_id: chosen }, current);
     }));
   } else {
+    management.append(button(detail.members_can_send ? '仅管理员可发言' : '允许成员发言', current => configure({ members_can_send: !detail.members_can_send }, current)));
+    if (!cloud) return;
     management.append(
       button(detail.full_history ? '仅显示加入后的历史' : '允许新成员查看历史', current => configure({ full_history: !detail.full_history }, current)),
-      button(detail.members_can_send ? '仅管理员可发言' : '允许成员发言', current => configure({ members_can_send: !detail.members_can_send }, current)),
       button('设置慢速模式', async current => {
         const seconds = await roomInput('发言间隔秒数（0 为关闭）', String(detail.slow_seconds ?? 0));
         if (seconds !== null) await configure({ slow_seconds: Number(seconds) }, current);
@@ -1912,7 +1939,8 @@ async function openThread(conversation, label) {
   state.retryDraft = null;
   const version = ++state.historyView;
   element('thread-title').textContent = label;
-  element('thread-meta').textContent = conversation.type !== 'DIRECT' ? (conversation.type === 'CHANNEL' ? '频道' : '云群聊') :
+  element('thread-meta').textContent = conversation.crypto_protocol === 'MLS_1' ? '端到端加密' :
+    conversation.type !== 'DIRECT' ? (conversation.type === 'CHANNEL' ? '频道' : '云群聊') :
     conversation.encryption_mode === 'CLOUD' ? '云聊天 · 历史按账号同步' : '秘密聊天（联调）';
   const avatar = element('thread-avatar');
   setAvatar(avatar, label, conversation.type === 'GROUP', conversation.peer_user_id);
@@ -1954,14 +1982,17 @@ function updateThreadRoom() {
   element('thread-origin').hidden = !conversation?.reply_to || !conversation.parent;
   element('thread-pin').hidden = !conversation?.pinned_message_id;
   element('mention-options').hidden = true;
-  element('composer').hidden = !state.mode.fixtures || !conversation ||
-    (conversation.type !== 'DIRECT' && (conversation.encryption_mode !== 'CLOUD' || !conversation.can_send || conversation.roomPermissionsPending));
+  const encrypted = state.mode.mls && conversation?.crypto_protocol === 'MLS_1';
+  element('verify-members').hidden = !encrypted;
+  element('composer').hidden = !(encrypted || state.mode.fixtures || (state.mode.signedDevices && conversation?.encryption_mode === 'CLOUD')) || !conversation ||
+    (conversation.type !== 'DIRECT' && (!encrypted && conversation.encryption_mode !== 'CLOUD' || !conversation.can_send || conversation.roomPermissionsPending));
   sendingAllowed = !element('composer').hidden;
   const blocked = element('composer-blocked');
   blocked.hidden = !conversation || sendingAllowed;
   if (!blocked.hidden) {
     blocked.textContent = conversation.roomPermissionsPending ? '正在核对会话权限…' :
-      !state.mode.fixtures ? '此版本未启用消息发送。' :
+      !(state.mode.fixtures || state.mode.signedDevices) ? '此版本未启用消息发送。' :
+      !state.mode.fixtures && !encrypted && conversation.encryption_mode === 'E2EE' ? '此设备尚未配置会话加密协议。' :
       conversation.type === 'CHANNEL' ? '你可以阅读此频道的消息。' : '当前无法在此会话发送消息。';
   }
   if (!sendingAllowed && !conversation?.roomPermissionsPending) clearVoiceComposer();
@@ -2816,7 +2847,8 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
   for (let index = start; index < end; index++) {
     const entry = timelineRows[index];
     const attachment = entry.fixture_attachment;
-    const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' : (entry.fixture_text ?? '此设备无法读取消息内容。');
+      const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' :
+        (entry.fixture_text ?? errors[entry.crypto_error] ?? '此设备无法读取消息内容。');
     const receipt = entry.content_state === 'RECALLED' ? '' :
       entry.read_by_peer ? '已读' : entry.delivered_at ? '已送达' : '';
     const dateLabel = rowDates.get(entry.message_id);
@@ -2886,7 +2918,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
           paintHistory(false);
         }, 'thread-feedback'));
       }
-      if (entry.content_state !== 'RECALLED' && state.selected.group_id) {
+      if (entry.content_state !== 'RECALLED' && state.selected.group_id && state.selected.crypto_protocol !== 'MLS_1') {
         if (state.selected.type === 'GROUP' && sendingAllowed && !state.selected.reply_to) actions.append(makeButton('回复', () => {
           setReply(entry);
           element('message').focus();
@@ -3471,8 +3503,9 @@ function clearRecoveryInput() {
 }
 
 function openRecovery(mode, opener) {
-  if (!state.mode.fixtures || recoveryDialog.open || mode === 'manage' && state.account?.device_status !== 'ACTIVE') return;
+  if (!(state.mode.fixtures || state.mode.signedDevices) || recoveryDialog.open || mode === 'manage' && state.account?.device_status !== 'ACTIVE') return;
   clearRecoveryInput();
+  recoveryDialog.querySelector('.recovery-fixture-note').hidden = !state.mode.fixtures;
   const controls = recoveryForms[mode];
   const view = { mode, opener, controls, account: state.account, revision: 0 };
   recoveryView = view;
@@ -3734,10 +3767,11 @@ for (const drawer of document.querySelectorAll('dialog.detail-panel')) {
 
 submit('create-group', 'room-flow-feedback', async fields => {
   const account = state.account;
-  const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim(), type: fields.type, encryptionMode: 'CLOUD' });
+  const group = await call('createGroup', { name: fields.name.trim(), description: fields.description.trim(), type: fields.type,
+    encryptionMode: state.mode.signedDevices ? 'E2EE' : 'CLOUD' });
   if (state.account !== account || !element('room-flow-dialog').open) return;
   element('room-flow-dialog').close();
-  if (group.encryption_mode === 'CLOUD' && group.conversation_id) {
+  if ((group.encryption_mode === 'CLOUD' || group.crypto_protocol === 'MLS_1') && group.conversation_id) {
     await selectSection('conversations');
     if (state.account === account) await openThread({
       ...group, group_name: fields.name.trim(), role: 'OWNER', can_send: true,
@@ -3749,7 +3783,7 @@ submit('create-group', 'room-flow-feedback', async fields => {
 });
 submit('join-room', 'room-flow-feedback', async fields => {
   const query = fields.query.trim();
-  const token = /^(?:blackhole:\/\/invite\/)?([\w-]{32})$/.exec(query)?.[1];
+  const token = query.includes('://') || /^[\w-]{32}$/.test(query) ? query : undefined;
   const room = token ? await call('room', { operation: 'preview', target: token }) :
     (await call('room', { operation: 'discover', query })).items[0];
   if (!element('room-flow-dialog').open) return;
@@ -4287,7 +4321,7 @@ click('profile-chat', 'profile-feedback', async () => {
   }
   let opened;
   try {
-    opened = await call('open', { userId: view.userId, encryptionMode: 'CLOUD' });
+    opened = await call('open', { userId: view.userId, encryptionMode: state.mode.signedDevices ? 'E2EE' : 'CLOUD' });
   } catch (error) {
     if (profileCurrent(view)) feedback('profile-feedback', errors[error.message] ?? '无法打开聊天，请重试。', true);
     return;
@@ -4299,7 +4333,7 @@ click('profile-chat', 'profile-feedback', async () => {
   const navigation = directoryNavigation;
   await directory;
   if (view.account !== state.account || navigation !== directoryNavigation) return;
-  await openThread({ ...opened, peer_user_id: view.userId, type: 'DIRECT', encryption_mode: 'CLOUD' },
+  await openThread({ ...opened, peer_user_id: view.userId, type: 'DIRECT' },
     view.profile.display_name || view.profile.username);
   if (view.account === state.account && navigation === directoryNavigation &&
       state.selected?.conversation_id === opened.conversation_id && !element('composer').hidden) element('message').focus();
@@ -4709,13 +4743,113 @@ click('save-viewer-media', 'viewer-feedback', async () => {
   }
 });
 
+const serverDialog = element('server-dialog');
+click('my-fingerprint', 'directory-feedback', async () => {
+  await roomInput('本机设备指纹', await call('deviceFingerprint'), true);
+});
+let trustReview;
+click('verify-members', 'thread-feedback', async () => {
+  const selected = state.selected;
+  const devices = await call('unverifiedDevices', selected.conversation_id);
+  if (state.selected !== selected) return;
+  trustReview = { selected, devices };
+  const list = element('trust-devices');
+  list.replaceChildren();
+  for (const device of devices) {
+    const label = node('label', 'trust-device');
+    const checkbox = node('input');
+    checkbox.type = 'checkbox';
+    checkbox.required = true;
+    label.append(checkbox, node('span', '', [device.userId, device.deviceId, device.fingerprint].join(' · ')));
+    list.append(label);
+  }
+  feedback('trust-feedback', devices.length ? '' : '所有已列出的设备均已核验。');
+  element('trust-dialog').showModal();
+});
+element('trust-dialog').addEventListener('close', () => { trustReview = null; });
+submit('trust-form', 'trust-feedback', async () => {
+  const review = trustReview;
+  if (!review || review.selected !== state.selected) return;
+  await call('trustDevices', { conversationId: review.selected.conversation_id, reviewed: review.devices });
+  if (review !== trustReview || review.selected !== state.selected) return;
+  element('trust-dialog').close();
+  await refreshHistory();
+});
+let serverCandidate;
+let serverLookup = 0;
+async function chooseServer() {
+  const { current, saved } = await call('servers');
+  const list = element('saved-servers');
+  list.replaceChildren();
+  for (const server of saved) {
+    const selected = current.url === server.url && current.instanceId === server.instanceId;
+    const button = node('button', 'directory-link', server.name + ' · ' + server.url);
+    button.type = 'button';
+    button.disabled = selected;
+    button.addEventListener('click', () => void action(button, 'server-feedback', async () => {
+      await call('openServer', { url: server.url, instanceId: server.instanceId });
+      serverDialog.close();
+    }));
+    list.append(button);
+  }
+  element('server-address').value = current.instanceId ? '' : current.url;
+  serverCandidate = null;
+  element('server-open').hidden = true;
+  feedback('server-feedback');
+  serverDialog.showModal();
+  element('server-address').focus();
+}
+element('choose-server').onclick = () => void chooseServer();
+element('server-close').onclick = () => serverDialog.close();
+element('server-address').addEventListener('input', () => {
+  serverLookup++;
+  serverCandidate = null;
+  element('server-open').hidden = true;
+  feedback('server-feedback');
+});
+element('discover-server').addEventListener('submit', async event => {
+  event.preventDefault();
+  const lookup = ++serverLookup;
+  serverCandidate = null;
+  element('server-open').hidden = true;
+  feedback('server-feedback', '正在读取服务器资料…');
+  try {
+    const server = await call('discoverServer', element('server-address').value.trim());
+    if (lookup !== serverLookup || !serverDialog.open) return;
+    serverCandidate = server;
+    feedback('server-feedback', [server.name, server.url, server.accessMode === 'INVITE' ? '邀请注册' : '公开注册',
+      server.instanceId].join(' · '));
+    element('server-open').hidden = false;
+  } catch (error) {
+    if (lookup === serverLookup) feedback('server-feedback', operationError(error, '未找到服务器。'), true);
+  }
+});
+click('server-open', 'server-feedback', async () => {
+  if (serverCandidate) {
+    await call('openServer', { url: serverCandidate.url, instanceId: serverCandidate.instanceId });
+    serverDialog.close();
+  }
+});
+serverDialog.addEventListener('close', () => {
+  serverLookup++;
+  element('choose-server').focus();
+});
+void call('servers').then(({ current }) => {
+  element('choose-server').textContent = current.instanceId ? current.name + ' · ' + new URL(current.url).host : '添加服务器';
+  element('choose-server').title = current.url;
+  if (!current.instanceId) {
+    element('auth').hidden = true;
+    void chooseServer();
+  }
+}).catch(() => {});
+
 void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(([mode, session]) => {
-  if (session) mode.fixtures = true;
+
   state.mode = mode;
   element('fixture-banner').hidden = !mode.fixtures;
-  element('forgot-password').hidden = !mode.fixtures || element('login-form').hidden || element('auth').hidden;
-  element('manage-recovery').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
-  element('settings-cache').hidden = !mode.fixtures || state.account?.device_status !== 'ACTIVE';
+  element('forgot-password').hidden = !(mode.fixtures || mode.signedDevices) || element('login-form').hidden || element('auth').hidden;
+  element('manage-recovery').hidden = !(mode.fixtures || mode.signedDevices) || state.account?.device_status !== 'ACTIVE';
+  element('settings-cache').hidden = !(mode.fixtures || mode.signedDevices) || state.account?.device_status !== 'ACTIVE';
   element('connection').textContent = mode.connected ? '服务已连接' : '服务未连接';
   element('connection').dataset.connected = mode.connected;
   if (session && !state.account) showAccount(session);

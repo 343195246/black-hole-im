@@ -1,7 +1,8 @@
 import { Injectable, Module } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
 import { deviceFingerprint, isSigningIdentity, signedDeviceNonce } from './device-proof.js';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { ServiceConfigAdmin, ServiceConfigModule } from './service-config.js';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, first, identifier, invalid, newId, nowSeconds,
   required, sqlState, unauthorized, unavailable, type Principal, type Queryable,
@@ -22,7 +23,8 @@ const recoveryEmailPattern = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]+(?:[
 
 @Injectable()
 export class Identity {
-  constructor(private readonly db: Database, private readonly config: FixtureConfig, private readonly tokens: Tokens) {}
+  constructor(private readonly db: Database, private readonly config: FixtureConfig, private readonly tokens: Tokens,
+    private readonly delivery: ServiceConfigAdmin) {}
 
   async authenticate(token: string, active: boolean) {
     const claim = this.tokens.unseal<AccessClaim>('access', token);
@@ -62,6 +64,7 @@ export class Identity {
     const app = this.config.app;
     const id = newId('verify');
     const expires = later(5);
+    const code = this.config.production ? this.randomCode() : this.config.sms;
     await this.db.mutate(async tx => {
       let inviteId: string | undefined;
       if (await this.requiresInvite(tx)) {
@@ -90,17 +93,22 @@ export class Identity {
           ) AS recent`, [app, phone]);
         if (retry_after > 0) throw new ApiError(429, 'RATE_LIMITED', 'Retry later.', retry_after);
       }
+      if (this.config.production) {
+        const budget = await first(tx, `SELECT 1 FROM im.auth_verification_requests WHERE app_id=$1
+          AND purpose='REGISTER_PHONE' AND created_at>now()-interval '1 hour' OFFSET $2 LIMIT 1`, [app, this.config.smsHourlyLimit - 1]);
+        if (budget) throw new ApiError(429, 'RATE_LIMITED', 'Retry later.', 3600);
+      }
       await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now()
         WHERE app_id=$1 AND phone_e164=$2 AND purpose='REGISTER_PHONE' AND consumed_at IS NULL`, [app, phone]);
       await tx.query(`INSERT INTO im.auth_verification_requests(app_id,id,purpose,phone_e164,code_digest,expires_at,invite_id)
-        VALUES($1,$2,'REGISTER_PHONE',$3,$4,$5,$6)`, [app, id, phone, this.tokens.digest('sms:' + id, this.config.sms), expires, inviteId]);
+        VALUES($1,$2,'REGISTER_PHONE',$3,$4,$5,$6)`, [app, id, phone, this.tokens.digest('sms:' + id, code), expires, inviteId]);
     });
+    if (this.config.production) await this.deliverCode('sms', id, phone, code);
     return { verification_id: id, expires_at: expires, resend_after_seconds: this.config.profile === 'strict' ? 60 : 0 };
   }
 
   async register(id: string, code: string, username: string, password: string) {
     if (!identifier.test(id) || !smsPattern.test(code) || !usernamePattern.test(username) || !validPassword(password)) throw invalid();
-    const hash = await bcrypt.hash(passwordInput(password), 10);
     const app = this.config.app;
     const user = newId('usr');
     const accepted = await this.db.mutate(async tx => {
@@ -124,6 +132,7 @@ export class Identity {
         if (!consumed.rowCount) throw invalidInvite();
       }
       await tx.query('UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND id=$2', [app, id]);
+      const hash = await bcrypt.hash(passwordInput(password), 10);
       try {
         await tx.query(`INSERT INTO im.users(app_id,id,username,username_normalized,phone_e164,phone_verified_at,password_hash,display_name)
           VALUES($1,$2,$3,$4,$5,now(),$6,$3)`, [app, user, username, username.toLowerCase(), verification.phone_e164, hash]);
@@ -138,9 +147,24 @@ export class Identity {
     return { user_id: user, username };
   }
 
-  private fixtureMailCode() {
+  private randomCode() {
+    return String(randomInt(0, 1_000_000)).padStart(6, '0');
+  }
+
+  private mailCode() {
+    if (this.config.production) return this.randomCode();
     if (!this.config.recoveryMailCode) throw unavailable();
     return this.config.recoveryMailCode;
+  }
+
+  private async deliverCode(kind: 'sms' | 'smtp', id: string, recipient: string, code: string) {
+    try {
+      await this.delivery.deliverCode(kind, recipient, code);
+    } catch (error) {
+      await this.db.pool.query('UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND id=$2 AND consumed_at IS NULL',
+        [this.config.app, id]);
+      throw error;
+    }
   }
 
   private async issueRecoveryVerification(
@@ -152,7 +176,7 @@ export class Identity {
       AND purpose=$3 AND created_at>now()-interval '1 hour'`, [app, user, purpose]);
     if (count >= 3) {
       if (purpose === 'BIND_RECOVERY_EMAIL') throw new ApiError(429, 'RATE_LIMITED', 'Retry later.', 3600);
-      return; // Public request response remains identical even when delivery is throttled.
+      return false;
     }
     await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now()
       WHERE app_id=$1 AND user_id=$2 AND purpose=$3 AND consumed_at IS NULL`, [app, user, purpose]);
@@ -160,12 +184,13 @@ export class Identity {
       (app_id,id,purpose,email_normalized,user_id,requester_device_id,code_digest,expires_at)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
     [app, id, purpose, email, user, device ?? null, this.tokens.digest('fixture-mail:' + purpose + ':' + id, code), expires]);
+    return true;
   }
 
   async requestRecoveryEmail(p: Principal, value: string) {
     const email = value.trim().toLowerCase();
     if (Buffer.byteLength(email) > 254 || !recoveryEmailPattern.test(email) || email.split('@')[0].length > 64) throw invalid();
-    const code = this.fixtureMailCode();
+    const code = this.mailCode();
     const id = newId('verify');
     const expires = later(10);
     await this.db.mutate(async tx => {
@@ -175,21 +200,27 @@ export class Identity {
       if (row.bound) throw fail(409, 'STATE_CONFLICT', 'The recovery email has already been bound.');
       await this.issueRecoveryVerification(tx, 'BIND_RECOVERY_EMAIL', id, expires, p.user_id, email, code, p.device_id);
     });
+    if (this.config.production) await this.deliverCode('smtp', id, email, code);
     return { verification_id: id, expires_at: expires };
   }
 
   async requestPasswordReset(account: string) {
     if (!phoneNumber.test(account) && !usernamePattern.test(account)) throw invalid();
-    const code = this.fixtureMailCode();
+    const code = this.mailCode();
     const id = newId('verify');
     const expires = later(10);
-    await this.db.mutate(async tx => {
+    const recipient = await this.db.mutate(async tx => {
       const row = await first<{ id: string; recovery_email_normalized: string }>(tx, `
         SELECT id,recovery_email_normalized FROM im.users WHERE app_id=$1
         AND (phone_e164=$2 OR username_normalized=$2) AND phone_verified_at IS NOT NULL
         AND recovery_email_verified_at IS NOT NULL`, [this.config.app, account.toLowerCase()]);
-      if (row) await this.issueRecoveryVerification(tx, 'RESET_PASSWORD', id, expires, row.id, row.recovery_email_normalized, code);
+      if (row && await this.issueRecoveryVerification(tx, 'RESET_PASSWORD', id, expires, row.id, row.recovery_email_normalized, code)) {
+        return row.recovery_email_normalized;
+      }
     });
+    if (this.config.production && recipient) {
+      void this.deliverCode('smtp', id, recipient, code).catch(() => console.warn('Password reset delivery unavailable.'));
+    }
     return { verification_id: id, expires_at: expires };
   }
 
@@ -210,7 +241,7 @@ export class Identity {
 
   async bindRecoveryEmail(p: Principal, id: string, code: string, proof?: DeviceProof) {
     if (!identifier.test(id) || !smsPattern.test(code)) throw invalid();
-    this.fixtureMailCode();
+    if (!this.config.production) this.mailCode();
     const app = this.config.app;
     const accepted = await this.db.mutate(async tx => {
       await this.sessionPrincipal(tx, p.session_id);
@@ -227,7 +258,7 @@ export class Identity {
   }
 
   async issueRecoveryCode(p: Principal, proof?: DeviceProof) {
-    this.fixtureMailCode();
+    if (!this.config.production) this.mailCode();
     const app = this.config.app;
     const code = randomBytes(16).toString('base64url');
     await this.db.mutate(async tx => {
@@ -250,7 +281,7 @@ export class Identity {
 
   async confirmPasswordReset(id: string, code: string, password: string) {
     if (!identifier.test(id) || !smsPattern.test(code) || !validPassword(password)) throw invalid();
-    this.fixtureMailCode();
+    if (!this.config.production) this.mailCode();
     const app = this.config.app;
     const accepted = await this.db.mutate(async tx => {
       const mark = await this.checkRecoveryVerification(tx, 'RESET_PASSWORD', id, code);
@@ -369,7 +400,7 @@ export class Identity {
       ]);
       if (!verified) throw bad();
       nonce = verified;
-    } else if (options.requireSigned) {
+    } else if (this.config.production || options.requireSigned) {
       throw bad();
     }
     const result = await tx.query(`UPDATE im.device_auth_challenges SET consumed_at=now()
@@ -385,10 +416,10 @@ export class Identity {
 
   async verification(p: Principal, device: string) {
     this.assertCurrentDevice(p, device);
-    const row = await first<{ verification_id: string; expires_at: Date }>(this.db.pool, `
-      SELECT id AS verification_id,expires_at FROM im.device_verifications WHERE app_id=$1 AND device_id=$2
+    const row = await first<{ verification_id: string; expires_at: Date; fingerprint: string }>(this.db.pool, `
+      SELECT id AS verification_id,expires_at,fingerprint FROM im.device_verifications WHERE app_id=$1 AND device_id=$2
       ORDER BY expires_at DESC,id DESC LIMIT 1`, [this.config.app, device]);
-    return { status: p.status, verification_id: row?.verification_id ?? null, expires_at: row?.expires_at ?? null };
+    return { status: p.status, verification_id: row?.verification_id ?? null, expires_at: row?.expires_at ?? null, fingerprint: row?.fingerprint ?? null };
   }
 
   async submitDevice(p: Principal, identity: Buffer, proof?: DeviceProof) {
@@ -472,5 +503,5 @@ export class Identity {
   }
 }
 
-@Module({ providers: [Identity], exports: [Identity] })
+@Module({ imports: [ServiceConfigModule], providers: [Identity], exports: [Identity] })
 export class IdentityModule {}

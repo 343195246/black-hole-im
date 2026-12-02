@@ -148,6 +148,7 @@ export function eventFrame(event: StreamEvent) {
         ...(m.edited_at && { editedAt: timestamp(m.edited_at) }),
         ...(m.reply_message_id && { replyMessageId: m.reply_message_id }),
         ...(m.topic_id && { topicId: m.topic_id }),
+        ...(m.mls_position && { mlsPosition: m.mls_position }),
       } }, undefined, event);
     }
     case 'message.read': {

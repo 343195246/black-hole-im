@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { Database, FixtureConfig, fail, first, invalid, missing, required, unauthorized, type Queryable } from './core.js';
-import { normalizeSettings, prepareProbe, serviceKinds, type ServiceKind, type Settings } from './service-probes.js';
+import { normalizeSettings, prepareProbe, prepareVerificationDelivery, serviceKinds, type ServiceKind, type Settings } from './service-probes.js';
 
 const cookieName = 'im_service_config_session';
 const sessionAge = 30 * 60 * 1000;
@@ -40,6 +40,20 @@ export class ServiceConfigAdmin {
 
   private get app() { return this.config.app; }
 
+  async deliverCode(kind: 'sms' | 'smtp', recipient: string, code: string) {
+    const row = await first<Revision>(this.db.pool,
+      'SELECT revision,settings,credential FROM im.service_config_revisions WHERE app_id=$1 AND kind=$2 AND active', [this.app, kind]);
+    try {
+      if (row) {
+        await prepareVerificationDelivery(kind, row.settings, this.readCredential(kind, row), recipient, code)();
+        return;
+      }
+    } catch {
+      // Provider responses can contain recipient details.
+    }
+    throw fail(503, 'DELIVERY_UNAVAILABLE', 'Verification delivery is unavailable.');
+  }
+
   async attachmentStorage(q: Queryable, revision?: number) {
     const row = await first<Revision>(q, `SELECT revision,settings,credential FROM im.service_config_revisions
       WHERE app_id=$1 AND kind='minio' AND
@@ -60,7 +74,7 @@ export class ServiceConfigAdmin {
   private checkOrigin(req: Request) {
     const received = req.get('origin');
     if (received) {
-      const expected = this.origin || 'http://' + req.get('host');
+      const expected = this.origin || (this.config.production ? process.env.IM_MEDIA_ORIGIN : 'http://' + req.get('host'));
       try {
         const origin = new URL(received);
         if (origin.origin === received && received === expected) {

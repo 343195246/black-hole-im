@@ -4,7 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import type { Server } from 'node:http';
 import type { NextFunction, Request, Response } from 'express';
-import { CoreModule, FixtureConfig } from './core.js';
+import { CoreModule, Database, FixtureConfig, newId } from './core.js';
 import { BinaryWsAdapter, GatewayModule } from './gateway.js';
 import { HttpModule } from './http.js';
 import { configureLocalApi, isDevelopmentCommand } from './local-config.js';
@@ -28,16 +28,22 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule, adapter, { bodyParser: false, abortOnError: false, logger: ['error', 'warn'] });
   try {
     const config = app.get(FixtureConfig);
+    const db = app.get(Database);
     const server: Server = app.getHttpServer();
     server.headersTimeout = 5000;
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (req.path.startsWith('/v1/') && req.path !== '/v1/ws') res.set('Cache-Control', 'no-store');
+      const expected = req.headers['x-im-instance'];
+      if (expected !== undefined && req.path.startsWith('/v1/') && expected !== db.instanceId) {
+        res.status(409).json({ error: { code: 'INSTANCE_CHANGED', message: 'The server instance changed.', request_id: newId('req') } });
+        return;
+      }
       next();
     });
-    app.useWebSocketAdapter(new BinaryWsAdapter(app));
+    app.useWebSocketAdapter(new BinaryWsAdapter(app, db));
     app.enableShutdownHooks();
     await app.listen(config.port, config.host);
-    console.log('Black Hole IM NestJS %s fixture server listening at %s', config.profile, await app.getUrl());
+    console.log('Black Hole IM NestJS %s server listening at %s', config.production ? 'self-hosted' : config.profile + ' fixture', await app.getUrl());
   } catch (error) {
     await app.close();
     throw error;

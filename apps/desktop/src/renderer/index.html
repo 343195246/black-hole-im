@@ -14,9 +14,38 @@
   <header class="topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
     <div class="top-actions">
+      <button type="button" class="quiet" id="choose-server" aria-haspopup="dialog">服务器</button>
       <span class="connection" id="connection">正在检查连接</span>
     </div>
   </header>
+  <dialog id="server-dialog" class="account-dialog compact-dialog" aria-labelledby="server-title">
+    <div class="confirm-body">
+      <h2 id="server-title">服务器</h2>
+      <div id="saved-servers"></div>
+      <form id="discover-server">
+        <label for="server-address">服务器地址</label>
+        <input type="url" id="server-address" placeholder="https://chat.example.org" autocomplete="url" required>
+        <button type="submit">查找服务器</button>
+      </form>
+      <p id="server-feedback" class="feedback" role="status"></p>
+      <div class="confirm-actions">
+        <button type="button" id="server-close">关闭</button>
+        <button type="button" class="primary" id="server-open" hidden>在新窗口打开</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="trust-dialog" class="account-dialog" aria-labelledby="trust-title">
+    <form id="trust-form" class="confirm-body">
+      <h2 id="trust-title">核验会话设备</h2>
+      <p>请通过其他可信渠道，让对方打开「设置 → 本机设备指纹」。逐一比对完整指纹后勾选对应设备。</p>
+      <div id="trust-devices"></div>
+      <p id="trust-feedback" class="feedback" role="status"></p>
+      <div class="confirm-actions">
+        <button type="button" data-close-dialog>关闭</button>
+        <button type="submit" class="primary">确认并更新密钥</button>
+      </div>
+    </form>
+  </dialog>
   <p id="fixture-banner" class="fixture-banner" hidden>开发联调 · 仅使用合成消息，消息内容未经加密。</p>
   <main id="auth" class="auth">
     <section class="auth-panel" aria-labelledby="auth-title">
@@ -62,6 +91,7 @@
           <h2 id="pending-device-verification-title">验证 ID</h2>
           <p class="meta">在已授权设备的「登录设备」中，选择此设备并输入以下 ID。</p>
           <input id="pending-device-verification-id" type="text" aria-labelledby="pending-device-verification-title" readonly spellcheck="false">
+          <p id="pending-device-fingerprint" class="meta" hidden></p>
           <p id="pending-device-verification-expiry" class="meta" hidden></p>
         </div>
         <div class="form-inline">
@@ -143,6 +173,7 @@
         <section class="settings-group" aria-labelledby="settings-security-title">
           <h2 id="settings-security-title" class="settings-group-title">账号与安全</h2>
           <button type="button" id="settings-devices" data-section="devices" class="directory-link">登录设备 <span class="settings-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="my-fingerprint" class="directory-link" hidden>本机设备指纹</button>
           <button type="button" data-section="blocks" class="directory-link">黑名单 <span class="settings-chevron" aria-hidden="true">›</span></button>
           <button type="button" id="manage-recovery" class="directory-link" hidden>账号恢复 <span class="settings-chevron" aria-hidden="true">›</span></button>
         </section>
@@ -167,6 +198,7 @@
           <span class="thread-label"><span id="thread-title" role="heading" aria-level="1" tabindex="-1">消息</span><span id="thread-meta" class="meta"></span></span>
         </button>
         <button type="button" id="thread-parent" class="quiet" hidden>返回频道</button>
+        <button type="button" id="verify-members" class="quiet" hidden>核验设备</button>
         <details id="call-menu" class="action-menu" hidden>
           <summary aria-label="音视频通话" title="音视频通话">通话<span class="call-chevron" aria-hidden="true"></span></summary>
           <div class="menu-items">
@@ -261,6 +293,7 @@
       </div>
       <label for="device-approval-id">待验证设备上的验证 ID</label>
       <input id="device-approval-id" name="verification_id" maxlength="128" autocomplete="off" spellcheck="false" required autofocus>
+      <label id="device-fingerprint-field" hidden>待验证设备上的指纹<input id="device-fingerprint-input" pattern="[A-Fa-f0-9]{64}" maxlength="64" autocomplete="off" spellcheck="false"></label>
       <p id="device-approval-feedback" class="feedback recovery-feedback" role="status"></p>
       <div class="confirm-actions">
         <button type="button" id="device-approval-cancel">取消</button>

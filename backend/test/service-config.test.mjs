@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { ServiceConfigAdmin } from '../dist/service-config.js';
-import { normalizeSettings, prepareProbe } from '../dist/service-probes.js';
+import { normalizeSettings, prepareProbe, prepareVerificationDelivery } from '../dist/service-probes.js';
 
 test('config sessions reject another origin and require their own CSRF token', async () => {
   const password = 'synthetic admin password';
@@ -47,4 +47,16 @@ test('config probes validate required values and allowlisted targets before disp
   assert.throws(() => prepareProbe('smtp', { ...smtp, port: '25' }, 'password', 'sink@example.invalid'),
     { code: 'TEST_DESTINATION_UNAVAILABLE' });
   assert.throws(() => prepareProbe('sms', normalizeSettings('sms', {}), '', ''), { status: 400 });
+});
+
+test('registration SMS delivers the code generated for the account challenge', async t => {
+  const sid = 'AC' + '0'.repeat(32);
+  const send = t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    assert.equal(url, 'https://api.twilio.com/2010-04-01/Accounts/' + sid + '/Messages.json');
+    assert.deepEqual(Object.fromEntries(opts.body), { From: '+12025550100', To: '+12025550101', Body: 'Use 005678.' });
+    return new Response(null, { status: 201 });
+  });
+  await prepareVerificationDelivery('sms', { account_sid: sid, sender: '+12025550100', template: 'Use {code}.' },
+    'synthetic', '+12025550101', '005678')();
+  assert.equal(send.mock.callCount(), 1);
 });

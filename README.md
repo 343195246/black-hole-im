@@ -1,6 +1,6 @@
 # Black Hole IM
 
-Black Hole IM 的首发目标为 Flutter Android/iOS 与 Electron Windows。当前开发入口使用本机 PostgreSQL，验证手机号注册、设备授权、好友、直接会话和消息传输。产品范围、协议与验收见 [项目文档](docs/README.md)。
+Black Hole IM 是可独立部署的加密聊天系统。Flutter 移动端与 Electron Windows 客户端可以保存多个服务器地址，并分别管理各实例的账号和设备密钥。实例支持公开注册或凭邀请码注册。新建单聊、群组和频道默认使用 MLS 端到端加密。部署自己的服务器见[自托管指南](docs/engineering/self-hosting.md)，产品范围、协议与验收见[项目文档](docs/README.md)。
 
 ## 项目结构
 
@@ -46,7 +46,7 @@ npm --prefix backend run dev
 | --- | --- |
 | `pnpm dev` | 本机开发。可连续获取短信验证码，仍需输入联调码。客户端自动提交设备证明，后端在联调验证成功后激活该设备 |
 | `pnpm dev:strict` | 严格联调。启用短信限流和验证码输错次数上限，新增设备由已授权设备审批。跑完整冒烟测试时使用此模式 |
-| `pnpm start:prod`（也可用 `pnpm start`） | 生产入口。当前尚未接入正式短信投递和设备证明，命令会报错退出 |
+| `pnpm start:prod`（也可用 `pnpm start`） | 自托管入口，读取进程环境，使用随机验证码和 Ed25519 设备签名。[部署步骤](docs/engineering/self-hosting.md) |
 
 回环地址已有健康的本地联调服务时，重复运行 `pnpm dev` 会报告该服务已运行。在受信任的局域网联调时，从 `backend/` 运行 `pnpm dev --host`，让测试 API 在当前终端监听所有 IPv4 网卡（`0.0.0.0`），按 `Ctrl+C` 可停止。该命令沿用 `IM_ADDR` 配置的端口。如果已有实例占用端口，启动器会报错。可在原终端按 `Ctrl+C` 停止已有实例，或运行 `pnpm dev --host --port 8081` 启动独立实例。修改数据库连接或其他服务端配置后，重启原实例才会应用配置。
 
@@ -80,7 +80,7 @@ npm --prefix backend run instance -- mode INVITE
 npm --prefix backend run instance -- issue 1 24
 ```
 
-第二条命令签发一张 24 小时内可注册 1 个账号的邀请，返回管理用的 `id` 和给受邀者的 `invite_code`。请通过私密渠道发送邀请码。运行 `npm --prefix backend run instance -- revoke <id>` 可撤销邀请，运行 `npm --prefix backend run instance -- mode PUBLIC` 可恢复公开注册。以上命令适用于当前联调版本，生产服务的启动条件见上文。
+第二条命令签发一张 24 小时内可注册 1 个账号的邀请，返回管理用的 `id` 和给受邀者的 `invite_code`。请通过私密渠道发送邀请码。运行 `npm --prefix backend run instance -- revoke <id>` 可撤销邀请，运行 `npm --prefix backend run instance -- mode PUBLIC` 可恢复公开注册。Compose 部署在 API 容器中执行相同的管理操作。[自托管部署](docs/engineering/self-hosting.md)
 
 ## 启动客户端
 

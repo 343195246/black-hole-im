@@ -3,7 +3,9 @@ const { join } = require('node:path');
 const protobuf = require('protobufjs');
 
 function loadFrames() {
-  const root = protobuf.loadSync(join(__dirname, '../../../contracts/protobuf/blackhole/im/v1/ws.proto'));
+  const shipped = process.resourcesPath && join(process.resourcesPath, 'protobuf/blackhole/im/v1/ws.proto');
+  const file = shipped && require('node:fs').existsSync(shipped) ? shipped : join(__dirname, '../../../contracts/protobuf/blackhole/im/v1/ws.proto');
+  const root = protobuf.loadSync(file);
   return {
     client: root.lookupType('blackhole.im.v1.ClientFrame'),
     server: root.lookupType('blackhole.im.v1.ServerFrame'),

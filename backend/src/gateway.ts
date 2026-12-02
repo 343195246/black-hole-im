@@ -1,4 +1,4 @@
-import { Module, OnModuleDestroy } from '@nestjs/common';
+import { Module, OnModuleDestroy, type INestApplication } from '@nestjs/common';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { OnGatewayConnection, WebSocketGateway } from '@nestjs/websockets';
 import { WebSocket, type RawData, type ServerOptions } from 'ws';
@@ -9,22 +9,33 @@ import { Outbox, OutboxModule } from './outbox.js';
 import { Sync, SyncModule } from './sync.js';
 import { ackFrame, decodeCommand, directFromWire, errorFrame, eventFrame, frame } from './wire.js';
 
-const verifyClient: NonNullable<ServerOptions['verifyClient']> = (info, done) => {
-  if (!info.origin) return done(true);
-  try {
-    if (new URL(info.origin).host.toLowerCase() === info.req.headers.host?.toLowerCase()) return done(true);
-  } catch {
-    // Invalid origins fail the same check as cross-origin upgrades.
-  }
-  done(false, 403, 'Forbidden');
-};
+function verifyClient(db: Database): NonNullable<ServerOptions['verifyClient']> {
+  return (info, done) => {
+    const pins = new URLSearchParams((info.req.url ?? '').split('?')[1]).getAll('instance_id');
+    const header = info.req.headers['x-im-instance'];
+    if ((header !== undefined && header !== db.instanceId) || pins.some(pin => pin !== db.instanceId)) {
+      return done(false, 409, 'INSTANCE_CHANGED');
+    }
+    if (!info.origin) return done(true);
+    try {
+      if (new URL(info.origin).host.toLowerCase() === info.req.headers.host?.toLowerCase()) return done(true);
+    } catch {
+      // Invalid origins fail the same check as cross-origin upgrades.
+    }
+    done(false, 403, 'Forbidden');
+  };
+}
 
 // The gateway consumes ordered binary commands directly from each connection.
 export class BinaryWsAdapter extends WsAdapter {
+  constructor(app: INestApplication, private readonly db: Database) { super(app); }
+  override create(port: number, options?: Parameters<WsAdapter['create']>[1]) {
+    return super.create(port, { ...options, verifyClient: verifyClient(this.db) });
+  }
   override bindMessageHandlers() {}
 }
 
-@WebSocketGateway({ path: '/v1/ws', maxPayload: payloadLimit, perMessageDeflate: false, verifyClient, handleProtocols: () => false })
+@WebSocketGateway({ path: '/v1/ws', maxPayload: payloadLimit, perMessageDeflate: false, handleProtocols: () => false })
 export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
   private readonly sockets = new Set<WebSocket>();
 

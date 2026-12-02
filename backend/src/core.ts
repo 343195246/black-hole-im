@@ -83,6 +83,9 @@ const databaseTypes: NonNullable<pg.PoolConfig['types']> = {
 
 @Injectable()
 export class FixtureConfig {
+  readonly production = process.argv[2] === '--production';
+  readonly smsHourlyLimit = Number(process.env.IM_SMS_HOURLY_LIMIT || 60);
+  readonly initialAccessMode = process.env.IM_INITIAL_ACCESS_MODE || 'PUBLIC';
   readonly app = process.env.IM_APP_ID || 'local';
   readonly database = process.env.IM_DATABASE_URL || '';
   readonly sms = process.env.IM_DEV_SMS_CODE || '012345';
@@ -97,10 +100,19 @@ export class FixtureConfig {
   constructor() {
     const mode = process.argv[2];
     const development = isDevelopmentCommand(mode);
-    if (process.env.NODE_ENV === 'production' || (!development && mode !== '--local-dev' && mode !== '--local-strict')) {
-      throw new Error('Production startup is unavailable until real SMS delivery and device proof are implemented. Use the local development launcher for fixtures.');
-    }
-    if (process.env.IM_DEV_FIXTURES !== '1') {
+    if (!['INVITE', 'PUBLIC'].includes(this.initialAccessMode)) throw new Error('Invalid IM_INITIAL_ACCESS_MODE.');
+    if (this.production) {
+      if (!Number.isSafeInteger(this.smsHourlyLimit) || this.smsHourlyLimit < 1 || this.smsHourlyLimit > 10000) {
+        throw new Error('IM_SMS_HOURLY_LIMIT must be between 1 and 10000.');
+      }
+      const origin = URL.parse(process.env.IM_MEDIA_ORIGIN || '');
+      if (process.env.IM_DEV_FIXTURES === '1' || process.env.IM_DEV_SMS_CODE || this.recoveryMailCode) {
+        throw new Error('Remove development fixtures and fixed verification codes from the production environment.');
+      }
+      if (!this.cloudContentKey || origin?.protocol !== 'https:' || origin.origin !== process.env.IM_MEDIA_ORIGIN) {
+        throw new Error('Configure a stable IM_CLOUD_CONTENT_KEY and the public HTTPS IM_MEDIA_ORIGIN.');
+      }
+    } else if (process.env.NODE_ENV === 'production' || (!development && mode !== '--local-dev' && mode !== '--local-strict') || process.env.IM_DEV_FIXTURES !== '1') {
       throw new Error('This build requires IM_DEV_FIXTURES=1 and is for local fixture testing.');
     }
     if (this.recoveryMailCode && !/^[0-9]{6}$/.test(this.recoveryMailCode)) {
@@ -111,7 +123,7 @@ export class FixtureConfig {
     }
     const options = development ? developmentOptions(mode) : undefined;
     this.profile = options?.profile ?? (mode === '--local-dev' ? 'development' : 'strict');
-    const { host, port } = parseFixtureAddress(process.env.IM_ADDR || '127.0.0.1:8080', 0, options?.listenOnAllInterfaces);
+    const { host, port } = parseFixtureAddress(process.env.IM_ADDR || '127.0.0.1:8080', 0, this.production || options?.listenOnAllInterfaces);
     this.host = host;
     this.port = port;
     if (!/^postgres(?:ql)?:\/\//.test(this.database) || !identifier.test(this.app)
@@ -124,7 +136,7 @@ export class FixtureConfig {
     } catch {
       throw new Error('Invalid PostgreSQL connection configuration.');
     }
-    if (databaseHost !== 'localhost' && !isLoopbackIp(databaseHost)) {
+    if (!this.production && databaseHost !== 'localhost' && !isLoopbackIp(databaseHost)) {
       throw new Error('The fixture service requires a loopback PostgreSQL host.');
     }
   }
@@ -133,6 +145,7 @@ export class FixtureConfig {
 @Injectable()
 export class Database implements OnModuleInit, OnApplicationShutdown {
   readonly pool: pg.Pool;
+  instanceId?: string;
 
   constructor(private readonly config: FixtureConfig) {
     try {
@@ -156,11 +169,17 @@ export class Database implements OnModuleInit, OnApplicationShutdown {
       if (code === '3D000') throw new Error('PostgreSQL database does not exist; check IM_DATABASE_URL.');
       throw new Error('PostgreSQL connection failed; check IM_DATABASE_URL and the PostgreSQL server log.');
     }
+    const runtime = this.config.production ? 'SELF_HOSTED' : 'FIXTURE';
     try {
-      await this.pool.query('INSERT INTO im.applications(id,name) VALUES($1,$1) ON CONFLICT (id) DO NOTHING', [this.config.app]);
+      const bound = await this.pool.query<{ instance_id: string }>(`INSERT INTO im.applications(id,name,runtime_kind,access_mode) VALUES($1,$1,$2,$3)
+        ON CONFLICT (id) DO UPDATE SET runtime_kind=excluded.runtime_kind
+        WHERE im.applications.runtime_kind IS NULL OR im.applications.runtime_kind=excluded.runtime_kind RETURNING instance_id`,
+      [this.config.app, runtime, this.config.initialAccessMode]);
+      this.instanceId = bound.rows[0]?.instance_id;
     } catch {
       throw new Error('PostgreSQL schema is unavailable; apply the repository migrations.');
     }
+    if (!this.instanceId) throw new Error('This instance belongs to another runtime. Use a separate IM_APP_ID or database for self-hosted deployments.');
   }
 
   async onApplicationShutdown() {

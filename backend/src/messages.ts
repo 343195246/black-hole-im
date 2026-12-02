@@ -9,6 +9,8 @@ import { array, bytes, fields, integer, optional, string } from './input.js';
 import { conversationList, loadMessage, messageHistory, type Ack } from './projections.js';
 import { cloudMessageKey, sealText } from './sealed-text.js';
 import { Social, SocialModule } from './social.js';
+import { claimPackages, packageKind, publishPackages, type packageInput } from './key-packages.js';
+import { loadMlsState } from './mls-state.js';
 import { Sync, SyncModule } from './sync.js';
 import { assertRoomPublisher, conversationAccess, counterpart, roomRecipients } from './room-access.js';
 
@@ -79,7 +81,11 @@ export class Messages {
       WHERE app_id=$1 AND id=$2 AND kind='DIRECT' AND (user_low_id=$3 OR user_high_id=$3)`, [this.config.app, conversation, user]);
   }
 
-  async open(p: Principal, type: string, target: string, mode = 'CLOUD') {
+  async open(p: Principal, type: string, target: string, requestedMode?: string, protocol?: string) {
+    const mode = requestedMode ?? (this.config.production ? 'E2EE' : 'CLOUD');
+    if (this.config.production && requestedMode === undefined && protocol === undefined) protocol = 'MLS_1';
+    if (protocol !== undefined && (protocol !== 'MLS_1' || mode !== 'E2EE')) throw invalid();
+    if (!protocol && mode === 'E2EE' && this.config.production) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Fixture envelopes are disabled in production.');
     if (type !== 'DIRECT' || target === p.user_id || !identifier.test(target) || (mode !== 'CLOUD' && mode !== 'E2EE')) throw invalid();
     if (mode === 'CLOUD' && !this.cloudKey) throw fail(503, 'CLOUD_KEY_UNAVAILABLE', 'Cloud message storage is unavailable.');
     const app = this.config.app;
@@ -87,12 +93,13 @@ export class Messages {
     const { id, created } = await this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
       await this.social.assertFriends(tx, p.user_id, target);
-      const existing = await first<{ id: string }>(tx,
-        'SELECT id FROM im.conversations WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3 AND encryption_mode=$4', [app, ...pair, mode]);
+      const existing = await first<{ id: string; crypto_protocol: string | null }>(tx,
+        'SELECT id,crypto_protocol FROM im.conversations WHERE app_id=$1 AND user_low_id=$2 AND user_high_id=$3 AND encryption_mode=$4', [app, ...pair, mode]);
+      if (existing && existing.crypto_protocol !== (protocol ?? null)) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Existing conversation uses a different protocol.');
       if (existing) return { id: existing.id, created: false };
       const id = newId('conv');
-      await tx.query(`INSERT INTO im.conversations(app_id,id,kind,user_low_id,user_high_id,encryption_mode,device_set_version)
-        VALUES($1,$2,'DIRECT',$3,$4,$5,$6)`, [app, id, ...pair, mode, mode === 'E2EE' ? 1 : 0]);
+      await tx.query(`INSERT INTO im.conversations(app_id,id,kind,user_low_id,user_high_id,encryption_mode,device_set_version,crypto_protocol,mls_creator)
+        VALUES($1,$2,'DIRECT',$3,$4,$5,$6,$7,$8)`, [app, id, ...pair, mode, mode === 'E2EE' ? 1 : 0, protocol, protocol ? p.device_id : null]);
       await tx.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,1),($1,$2,$4,1)',
         [app, id, ...pair]);
       await tx.query('INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id) VALUES($1,$2,$3),($1,$2,$4)',
@@ -100,7 +107,7 @@ export class Messages {
       await this.sync.emit(tx, 'conversation.updated', id, { conversation_id: id, visible: true, version: '1' }, ...pair);
       return { id, created: true };
     });
-    return { created, value: { conversation_id: id, type, encryption_mode: mode } };
+    return { created, value: { conversation_id: id, type, encryption_mode: mode, ...(protocol && { crypto_protocol: protocol }) } };
   }
 
   conversations(p: Principal, after: string, limit: number) {
@@ -129,29 +136,70 @@ export class Messages {
     if (!rows.some(row => row.user_id !== p.user_id)) {
       throw fail(409, 'KEY_PACKAGE_UNAVAILABLE', 'The recipient has no authorized device.');
     }
-    return rows.map(({ user_id, ...key }) => key);
+    return rows;
   }
 
-  async claimKeys(p: Principal, conversation: string, claimId: string) {
+  publishKeys(p: Principal, input: ReturnType<typeof packageInput>) {
+    return this.db.mutate(async tx => {
+      await this.identity.sessionPrincipal(tx, p.session_id);
+      return publishPackages(tx, this.config.app, p, input);
+    });
+  }
+
+  packageCount(p: Principal) {
+    return required(this.db.pool, `SELECT count(*)::int AS remaining FROM im.key_packages
+      WHERE app_id=$1 AND device_id=$2 AND kind=$3 AND claim_id IS NULL AND expires_at>clock_timestamp()`,
+    [this.config.app,p.device_id,packageKind]);
+  }
+
+  async claimKeys(p: Principal, conversation: string, claimId: string, kind?: string, targetDevices?: string[]) {
+    if ((kind !== undefined && kind !== packageKind) || (kind === packageKind && !targetDevices)) throw invalid();
+    if (targetDevices && (!kind || !targetDevices.length || targetDevices.length > 200 ||
+        targetDevices.some(d => !identifier.test(d) || d === p.device_id) || new Set(targetDevices).size !== targetDevices.length)) throw invalid();
     const claim = uuid(claimId);
     const app = this.config.app;
     return this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
+      if (kind && targetDevices) {
+        const state = await loadMlsState(tx, app, p, conversation, this.social);
+        if (!state.can_commit || state.epoch < 0) {
+          throw fail(403, 'FORBIDDEN', 'Only an authorized MLS committer may claim key packages.');
+        }
+        const targets = [...targetDevices].sort();
+        const peers = targets.map(id => state.roster.find(row => row.device_id === id));
+        if (peers.some(row => !row) || targets.some(id => state.committed_devices.includes(id))) throw invalid();
+        const fresh = await tx.query(`INSERT INTO im.key_bundle_claims
+          (app_id,requester_device_id,claim_id,conversation_id,device_set_version,expires_at,package_kind,target_devices)
+          VALUES($1,$2,$3,$4,0,now()+interval '15 minutes',$5,$6) ON CONFLICT DO NOTHING`,
+        [app, p.device_id, claim, conversation, kind, targets]);
+        if (!fresh.rowCount && !await first(tx, `SELECT 1 FROM im.key_bundle_claims
+          WHERE app_id=$1 AND requester_device_id=$2 AND claim_id=$3 AND conversation_id=$4
+          AND package_kind=$5 AND target_devices=$6 AND expires_at>clock_timestamp()`, [app, p.device_id, claim, conversation, kind, targets])) {
+          throw fail(409, 'DEVICE_SET_STALE', 'Claim a new device set.');
+        }
+        const packages = await claimPackages(tx, app, p.device_id, claim, targets, !!fresh.rowCount);
+        return { device_set_version: '0', bundles: peers.map(row => ({
+          device_id: row!.device_id, user_id: row!.user_id, public_identity: row!.public_identity,
+          fingerprint: row!.fingerprint, protocol_version: 1, packages: [packages.get(row!.device_id)!],
+        })) };
+      }
       const d = await this.direct(tx, p.user_id, conversation);
       await this.social.assertFriends(tx, p.user_id, peer(d, p.user_id));
       if (d.encryption_mode !== 'E2EE') throw invalid();
-      const result = await tx.query(`INSERT INTO im.key_bundle_claims(app_id,requester_device_id,claim_id,conversation_id,device_set_version,expires_at)
-        VALUES($1,$2,$3,$4,$5,now()+interval '15 minutes') ON CONFLICT DO NOTHING`, [app, p.device_id, claim, d.id, d.device_set_version]);
+      const result = await tx.query(`INSERT INTO im.key_bundle_claims(app_id,requester_device_id,claim_id,conversation_id,device_set_version,expires_at,package_kind)
+        VALUES($1,$2,$3,$4,$5,now()+interval '15 minutes',$6) ON CONFLICT DO NOTHING`, [app, p.device_id, claim, d.id, d.device_set_version, kind]);
       if (result.rowCount === 0) {
-        const row = await required<{ conversation_id: string; device_set_version: string; valid: boolean }>(tx,
-          `SELECT conversation_id,device_set_version,expires_at>now() AS valid FROM im.key_bundle_claims
+        const row = await required<{ conversation_id: string; device_set_version: string; valid: boolean; package_kind: string | null }>(tx,
+          `SELECT conversation_id,device_set_version,package_kind,expires_at>now() AS valid FROM im.key_bundle_claims
           WHERE app_id=$1 AND requester_device_id=$2 AND claim_id=$3`, [app, p.device_id, claim]);
-        if (row.conversation_id !== d.id || row.device_set_version !== d.device_set_version || !row.valid) {
+        if (row.conversation_id !== d.id || row.device_set_version !== d.device_set_version || row.package_kind !== (kind ?? null) || !row.valid) {
           throw fail(409, 'DEVICE_SET_STALE', 'Claim a new device set.');
         }
       }
       const keys = await this.keys(tx, d, p);
-      return { device_set_version: d.device_set_version, bundles: keys.map(key => ({ ...publicKey(key), packages: [] })) };
+      if (keys.length > 64) throw fail(409, 'STATE_CONFLICT', 'Too many recipient devices.');
+      const bundles = keys.map(({ user_id: _user, ...key }) => ({ ...publicKey(key), packages: [] }));
+      return { device_set_version: d.device_set_version, bundles };
     });
   }
 
@@ -167,6 +215,7 @@ export class Messages {
   }
 
   async send(p: Principal, req: SendMessage): Promise<{ created: boolean; value: Ack }> {
+    if (req.encryption_mode === 'E2EE' && this.config.production) throw fail(400, 'PROTOCOL_UNSUPPORTED', 'Fixture envelopes are disabled in production.');
     const direct = req.encryption_mode === 'E2EE' ? canonicalDirect(req) : undefined;
     const cloud = req.encryption_mode === 'CLOUD' ? canonicalCloud(req, this.cloudKey) : undefined;
     const canonical = direct ?? cloud;
@@ -184,6 +233,7 @@ export class Messages {
         return { created: false, value: { ...ack, client_message_id: clientId } };
       }
       const d = await conversationAccess(tx, app, p, req.conversation_id);
+      if (d.crypto_protocol) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Use the MLS message endpoint.');
       if (d.kind === 'DIRECT') await this.social.assertFriends(tx, p.user_id, counterpart(d, p.user_id));
       else assertRoomPublisher(d);
       if (d.encryption_mode !== req.encryption_mode) throw fail(409, 'STATE_CONFLICT', 'Message mode differs from the conversation mode.');
@@ -289,7 +339,7 @@ export class Messages {
       if (m.recalled_at) return m.recalled_at;
       if (!manager && Date.now() - m.committed_at.getTime() > 120000) throw fail(409, 'RECALL_WINDOW_EXPIRED', 'Recall window expired.');
       const { recalled_at } = await required<{ recalled_at: Date }>(tx,
-        'UPDATE im.messages SET recalled_at=now(),cloud_content=NULL WHERE app_id=$1 AND id=$2 RETURNING recalled_at', [app, id]);
+        'UPDATE im.messages SET recalled_at=now(),cloud_content=NULL,group_ciphertext=NULL WHERE app_id=$1 AND id=$2 RETURNING recalled_at', [app, id]);
       await tx.query('DELETE FROM im.message_envelopes WHERE app_id=$1 AND message_id=$2', [app, id]);
       if (d.group_id) await tx.query('UPDATE im.groups SET pinned_message_id=NULL WHERE app_id=$1 AND id=$2 AND pinned_message_id=$3', [app, d.group_id, id]);
       await this.sync.emit(tx, 'message.recall', id, { message_id: id, conversation_id: m.conversation_id, seq: m.seq, recalled_at },
@@ -309,7 +359,7 @@ export class Messages {
       const m = await loadMessage(tx, app, p, id);
       if (!m || m.recalled_at || m.attachment_ids?.length) throw missing();
       const d = await conversationAccess(tx, app, p, m.conversation_id);
-      if (d.kind !== 'CHANNEL') throw missing();
+      if (d.kind !== 'CHANNEL' || d.crypto_protocol) throw missing();
       assertRoomPublisher(d);
       await tx.query('UPDATE im.messages SET cloud_content=$3,edited_at=now() WHERE app_id=$1 AND id=$2', [app, id, sealText(key, content, id)]);
       await this.sync.emit(tx, 'message.edited', id, { editor_user_id: p.user_id }, ...await roomRecipients(tx, app, d));
