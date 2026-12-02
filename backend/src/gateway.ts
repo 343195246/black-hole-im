@@ -64,6 +64,11 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
     let idle: ReturnType<typeof setTimeout> | undefined;
     const deadline = setTimeout(() => socket.terminate(), 5000);
     const live = () => socket.readyState === WebSocket.OPEN;
+    const closeDisabled = (error: unknown) => {
+      if (!(error instanceof ApiError) || error.code !== 'ACCOUNT_DISABLED') return false;
+      if (live()) socket.close(4403, 'ACCOUNT_DISABLED');
+      return true;
+    };
 
     const send = (value: Uint8Array) => {
       if (!live()) return;
@@ -95,8 +100,8 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
           position = await this.sync.position(this.db.pool, principal);
           send(frame({ syncRequired: { reason: 'CURSOR_EXPIRED' } }));
         }
-      } catch {
-        if (live()) socket.close(1008, 'Session unavailable');
+      } catch (error) {
+        if (!closeDisabled(error) && live()) socket.close(1008, 'Session unavailable');
       } finally {
         polling = false;
         if (wakePending && live()) {
@@ -155,14 +160,14 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
             poll = setInterval(() => void deliverEvents(), 1000);
           } catch (error) {
             send(errorFrame(error, request));
-            socket.close(1008, 'Authentication failed');
+            if (!closeDisabled(error) && live()) socket.close(1008, 'Authentication failed');
           }
           return;
         }
         try {
           await this.identity.authenticate(token, true);
-        } catch {
-          socket.close(1008, 'Session unavailable');
+        } catch (error) {
+          if (!closeDisabled(error) && live()) socket.close(1008, 'Session unavailable');
           return;
         }
         if (!live()) return;
@@ -170,6 +175,7 @@ export class MessageGateway implements OnGatewayConnection, OnModuleDestroy {
           send(await this.command(principal, command));
         } catch (error) {
           send(errorFrame(error, request));
+          closeDisabled(error);
         }
       }).catch(() => socket.terminate()).finally(() => {
         queuedCommands--;

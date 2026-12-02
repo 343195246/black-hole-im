@@ -3,6 +3,36 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const { Realtime, loadFrames } = require('../src/realtime.cjs');
 
+test('a node disablement closes realtime once and a transient disconnect stays retryable', () => {
+  let socket;
+  class TestSocket extends EventTarget {
+    constructor() { super(); socket = this; }
+    close() {}
+    serverClose(code, reason) {
+      this.dispatchEvent(Object.assign(new Event('close'), { code, reason }));
+    }
+  }
+  const updates = [];
+  const realtime = new Realtime({
+    realtimeCredentials: () => ({ url: 'ws://127.0.0.1/v1/ws' }),
+    syncSnapshot: () => new Promise(() => {}),
+  }, update => updates.push(update), { WebSocketType: TestSocket, frames: loadFrames() });
+  try {
+    realtime.start();
+    socket.serverClose(1008, 'Session unavailable');
+    assert.ok(realtime.run.reconnect);
+    const oldSocket = socket;
+    realtime.stop();
+    realtime.start();
+    oldSocket.serverClose(4403, 'ACCOUNT_DISABLED');
+    assert.ok(realtime.run);
+    socket.serverClose(4403, 'ACCOUNT_DISABLED');
+    socket.serverClose(4403, 'ACCOUNT_DISABLED');
+    assert.equal(realtime.run, undefined);
+    assert.deepEqual(updates.filter(update => update.error), [{ error: 'ACCOUNT_DISABLED' }]);
+  } finally { realtime.stop(); }
+});
+
 test('binary realtime authenticates, resumes through REST, deduplicates and resets stale cursors', async t => {
   const frames = loadFrames();
   const sockets = [];

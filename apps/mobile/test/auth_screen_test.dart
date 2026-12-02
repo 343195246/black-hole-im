@@ -558,6 +558,43 @@ class _RecoveryApi extends _PhoneApi {
   }
 }
 
+class _DisabledAccountApi extends _PhoneApi {
+  _DisabledAccountApi({this.pending = false})
+    : super(includeHistory: true, realtime: pending);
+  final bool pending;
+  bool disabled = true;
+  int logins = 0;
+  int localExits = 0;
+  late Session latest;
+
+  @override
+  Future<Session> login(String account, String password) async {
+    if (disabled) throw const ImApiError('ACCOUNT_DISABLED', status: 403);
+    return latest = Session(
+      'access-${++logins}',
+      'device',
+      pending ? DeviceStatus.pending : DeviceStatus.active,
+    );
+  }
+
+  @override
+  Future<JsonObject> verification(Session session) async {
+    if (disabled) {
+      onAccountDisabled?.call(session);
+      throw const ImApiError('ACCOUNT_DISABLED', status: 403);
+    }
+    return {'status': 'PENDING_VERIFICATION'};
+  }
+
+  @override
+  Future<void> logout(Session session, {bool localOnly = false}) async {
+    expect(localOnly, isTrue);
+    localExits++;
+    await super.logout(session, localOnly: localOnly);
+    if (pending) throw const ImApiError('LOCAL_STATE_UNAVAILABLE');
+  }
+}
+
 void main() {
   Future<_PhoneApi> openAuth(
     WidgetTester tester, {
@@ -578,6 +615,85 @@ void main() {
     await tester.pumpAndSettle();
     return api;
   }
+
+  testWidgets(
+    'disabled login and live disable return to the same login after confirmation',
+    (tester) async {
+      final api = _DisabledAccountApi();
+      await openAuth(tester, source: api);
+      Future<void> enterCredentials() async {
+        await tester.enterText(
+          find.widgetWithText(TextFormField, '手机号'),
+          '12345678901',
+        );
+        await tester.enterText(
+          find.widgetWithText(TextFormField, '密码'),
+          'abcdef',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, '登录'));
+        await tester.pumpAndSettle();
+      }
+
+      await enterCredentials();
+      expect(
+        find.text(const ImApiError('ACCOUNT_DISABLED').message),
+        findsOneWidget,
+      );
+      expect(find.byType(AlertDialog), findsNothing);
+      api.disabled = false;
+      await enterCredentials();
+      final old = api.latest;
+      await tester.tap(find.text('测试好友'));
+      await tester.pumpAndSettle();
+      expect(find.text('消息 100'), findsOneWidget);
+      api.onAccountDisabled!(old);
+      api.onAccountDisabled!(old);
+      await tester.pumpAndSettle();
+      expect(api.localExits, 1);
+      expect(find.text('账号已停用'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, '登录'), findsNothing);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('账号已停用'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, '确定'));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
+      expect(find.text('消息 100'), findsNothing);
+      await enterCredentials();
+      api.onAccountDisabled!(old);
+      await tester.pumpAndSettle();
+      expect(api.localExits, 1);
+      expect(find.text('测试好友'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a pending device detects a disabled account while waiting for approval',
+    (tester) async {
+      final api = _DisabledAccountApi(pending: true)..disabled = false;
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      expect(find.text('刷新验证状态'), findsOneWidget);
+      api.disabled = true;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('账号已停用'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, '确定'));
+      await tester.pumpAndSettle();
+      expect(api.localExits, 1);
+      expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
+    },
+  );
 
   Future<void> openContacts(WidgetTester tester, _ContactSearchApi api) async {
     await openAuth(tester, source: api);

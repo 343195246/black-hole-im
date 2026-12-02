@@ -86,6 +86,7 @@ class ImApiError implements Exception {
   final int? retryAfter;
 
   String get message => switch (code) {
+    'ACCOUNT_DISABLED' => '此账号已被管理员停用，请联系本节点管理员。',
     'DEVICE_REVOKED' => '此设备已撤销，请重新登录。',
     'DEVICE_NOT_VERIFIED' => '设备尚未获授权。',
     'AUTH_REQUIRED' || 'INVALID_CREDENTIALS' => '请检查账号与密码，或重新登录。',
@@ -209,6 +210,7 @@ class ImApi {
   final bool allowFixture;
   final bool enableRealtime;
   final bool enableOfflineCache;
+  void Function(Session)? onAccountDisabled;
   final Future<Directory> Function()? localState;
   final HttpClient _client;
   late final ChatCache? _cache =
@@ -286,8 +288,10 @@ class ImApi {
   Future<void> _forgetCachedSession(Session session) async {
     _cacheEpoch++;
     _cachedAccessToken = null;
-    await _cacheAccess((cache) => cache.saveSession(null));
-    await _cacheAccess((cache) => cache.clear(_cacheOwner(session)));
+    await Future.wait([
+      _cacheAccess((cache) => cache.saveSession(null)),
+      _cacheAccess((cache) => cache.clear(_cacheOwner(session))),
+    ]);
   }
 
   Future<JsonObject?> cachedConversations(Session session) => _cachedRead(
@@ -430,6 +434,11 @@ class ImApi {
       final data = decoded['data'];
       if (data is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
       return data;
+    } on ImApiError catch (error) {
+      if (session != null && error.code == 'ACCOUNT_DISABLED') {
+        onAccountDisabled?.call(session);
+      }
+      rethrow;
     } on TimeoutException {
       throw const ImApiError('NETWORK');
     } on IOException {
@@ -469,7 +478,9 @@ class ImApi {
         _rotatedSession = refreshed;
         if (hasCachedSession(original)) await _persistSession(refreshed);
       }
-    })().whenComplete(() => _refreshing.remove(family));
+    })().whenComplete(() {
+      _refreshing.remove(family);
+    });
   }
 
   Future<bool> requiresRegistrationInvite() async {
@@ -577,13 +588,17 @@ class ImApi {
   String pushPreferenceKey(Session session) =>
       _secureKey('push-notifications', session.deviceId);
 
-  Future<void> logout(Session session) async {
-    await _closeMls(session.accessToken);
+  Future<void> logout(Session session, {bool localOnly = false}) async {
     _videoGeneration++;
     _videoChunks.clear();
-    await _forgetCachedSession(session);
     try {
-      await _request('POST', '/v1/auth/logout', session: session);
+      await Future.wait([
+        _forgetCachedSession(session),
+        _closeMls(session.accessToken),
+      ]);
+      if (!localOnly) {
+        await _request('POST', '/v1/auth/logout', session: session);
+      }
     } finally {
       if (_refreshFamily == session.accessToken) {
         _refreshFamily = null;

@@ -3,6 +3,55 @@ const { createHash, generateKeyPairSync, randomBytes, randomUUID, verify } = req
 const test = require('node:test');
 const { DesktopApi } = require('../src/api.cjs');
 
+test('disabled credentials show a login error, while a disabled refresh invalidates only its own session', async t => {
+  let notices = 0;
+  let saved;
+  let mode = 'reject-login';
+  let delayed;
+  let unblock;
+  const holdingRequest = new Promise(resolve => { delayed = resolve; });
+  const blockedResponse = new Promise(resolve => { unblock = resolve; });
+  const disabled = () => Response.json({ error: { code: 'ACCOUNT_DISABLED' } }, { status: 403 });
+  const data = payload => Response.json({ data: payload });
+  t.mock.method(globalThis, 'fetch', async value => {
+    switch (new URL(value).pathname) {
+      case '/healthz': return data({ fixture_mode: true });
+      case '/v1/auth/login': return mode === 'reject-login' ? disabled() :
+        data({ access_token: 'access', refresh_token: 'refresh', device_id: 'same_device', device_status: 'ACTIVE' });
+      case '/v1/users/me': {
+        if (mode === 'hold') { delayed(); await blockedResponse; return disabled(); }
+        if (mode === 'refresh') return Response.json({ error: { code: 'TOKEN_EXPIRED' } }, { status: 401 });
+        return data({ user_id: 'current' });
+      }
+      case '/v1/auth/device-challenges': return data({ challenge_id: 'proof', nonce: 'test' });
+      case '/v1/auth/refresh': return disabled();
+      default: assert.fail('Unexpected desktop route');
+    }
+  });
+  const api = new DesktopApi({ url: 'http://127.0.0.1:10101', fixtures: true, deviceStore: { get() {} },
+    cache: { saveSession(_scope, value) { saved = value; }, session() { return saved; }, clear() {} },
+    onAccountDisabled() { notices++; } });
+  const credentials = { phone: '+12025550100', password: 'test-password' };
+  await assert.rejects(api.login(credentials), { code: 'ACCOUNT_DISABLED' });
+  assert.equal(notices, 0);
+  mode = 'hold';
+  await api.login(credentials);
+  const stale = api.profile();
+  await holdingRequest;
+  mode = 'refresh';
+  await assert.rejects(api.profile(), { code: 'ACCOUNT_DISABLED' });
+  assert.equal(notices, 1);
+  assert.equal(saved, null);
+  assert.equal(await api.restoreSession(), null);
+  assert.throws(() => api.realtimeCredentials(), { code: 'AUTH_REQUIRED' });
+  mode = 'enabled';
+  await api.login(credentials);
+  unblock();
+  await assert.rejects(stale, { code: 'ACCOUNT_DISABLED' });
+  assert.equal(notices, 1);
+  assert.equal(api.realtimeCredentials().device, 'same_device');
+});
+
 test('production enrollment signs bound challenges and pins all authenticated requests', async t => {
   const instanceId = randomUUID();
   const keys = new Map();

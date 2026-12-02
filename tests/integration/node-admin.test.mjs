@@ -7,18 +7,22 @@ import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import protobuf from 'protobufjs';
 
 const backend = fileURLToPath(new URL('../../backend/', import.meta.url));
 const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url));
 const bcrypt = backendRequire('bcryptjs');
 const { Client } = backendRequire('pg');
+const WebSocket = backendRequire('ws');
 
-async function startNode(t, database, mediaUrl, passwordHash) {
-  const app = 'node-admin-' + randomUUID();
+async function startNode(t, database, mediaUrl, passwordHash, replica) {
+  const app = replica?.app ?? 'node-admin-' + randomUUID();
+  const signingKey = replica?.signingKey ?? randomUUID();
+  const cloudKey = replica?.cloudKey ?? randomBytes(32).toString('hex');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(IM_|LIVEKIT_)/.test(key)));
   Object.assign(env, {
     IM_APP_ID: app, IM_DATABASE_URL: database, IM_ADDR: '127.0.0.1:0', IM_DEV_FIXTURES: '1',
-    IM_DEV_SMS_CODE: '012345', IM_SIGNING_KEY: randomUUID(), IM_CLOUD_CONTENT_KEY: randomBytes(32).toString('hex'),
+    IM_DEV_SMS_CODE: '012345', IM_SIGNING_KEY: signingKey, IM_CLOUD_CONTENT_KEY: cloudKey,
     IM_SERVICE_ADMIN_USER: 'operator',
     IM_SERVICE_ADMIN_PASSWORD_HASH: passwordHash, IM_SERVICE_CONFIG_KEY: randomBytes(32).toString('base64'),
     IM_CALLS_URL: mediaUrl, LIVEKIT_API_KEY: 'test', LIVEKIT_API_SECRET: 'isolated-test-key-for-media-service',
@@ -35,11 +39,24 @@ async function startNode(t, database, mediaUrl, passwordHash) {
   async function request(path, { method = 'GET', body, headers = {}, status = 200 } = {}) {
     const res = await fetch(origin + '/v1/' + path, { method, headers: { 'Content-Type': 'application/json', origin, ...headers },
       ...(body !== undefined && { body: JSON.stringify(body) }) });
-    const json = await res.json();
+    const json = res.status === 204 ? {} : await res.json();
     assert.equal(res.status, status, method + ' ' + path + ': ' + (json.error?.code ?? res.status));
     return { data: json.data ?? json.error, cookie: res.headers.get('set-cookie')?.split(';')[0] };
   }
-  return { app, request };
+  return { app, request, origin, signingKey, cloudKey };
+}
+
+async function onlineSocket(t, node, member) {
+  const schema = await protobuf.load(fileURLToPath(new URL('../../contracts/protobuf/blackhole/im/v1/ws.proto', import.meta.url)));
+  const socket = new WebSocket(node.origin.replace('http:', 'ws:') + '/v1/ws');
+  t.after(() => socket.terminate());
+  const ready = once(socket, 'message', { signal: AbortSignal.timeout(5000) });
+  await once(socket, 'open', { signal: AbortSignal.timeout(5000) });
+  const auth = { version: 1, requestId: 'auth', connectionAuth: { accessToken: member.headers.authorization.slice(7) } };
+  socket.send(schema.lookupType('blackhole.im.v1.ClientFrame').encode(auth).finish());
+  const [response] = await ready;
+  assert.equal(schema.lookupType('blackhole.im.v1.ServerFrame').decode(response).connectionAuthenticated.deviceId, member.device_id);
+  return socket;
 }
 
 async function signIn(node, password) {
@@ -67,7 +84,7 @@ async function register(node, username, phone) {
     public_identity: randomBytes(32).toString('base64'),
     device_proof: { challenge_id: challenge.data.challenge_id, payload: challenge.data.nonce },
   } });
-  return { id, headers, refresh_token, password };
+  return { id, headers, device_id, refresh_token, password };
 }
 
 test('channel administration operates only on local channels and preserves published history', { timeout: 90000 }, async t => {
@@ -276,16 +293,34 @@ test('node administrator controls local accounts and active calls independently 
   assert.equal((await put(true)).data.enabled, true);
   assert.notEqual((await start(a, alice, groupA, 'VIDEO')).id, callA.id);
 
+  const login = { username_or_phone: phone, password: alice.password, device_name: 'again' };
+  const signedOut = (await a.request('auth/login', { method: 'POST', body: login })).data;
+  const oldHeaders = { authorization: 'Bearer ' + signedOut.access_token };
+  await a.request('auth/logout', { method: 'POST', headers: oldHeaders, status: 204 });
+  const replica = await startNode(t, database, address, hash, a);
+  const [socket, replicaSocket, otherNodeSocket] = await Promise.all([
+    onlineSocket(t, a, alice), onlineSocket(t, replica, alice), onlineSocket(t, b, bob),
+  ]);
+  const closed = Promise.all([socket, replicaSocket].map(s => once(s, 'close', { signal: AbortSignal.timeout(5000) })));
   await patch({ account_enabled: false });
   assert.equal((await a.request(users + '?search=owner', { headers: adminA })).data.items[0].account_enabled, false);
-  await a.request('conversations', { headers: alice.headers, status: 401 });
-  await a.request('auth/refresh', { method: 'POST', status: 401, body: { refresh_token: alice.refresh_token } });
-  const login = { username_or_phone: phone, password: alice.password, device_name: 'again' };
-  await a.request('auth/login', { method: 'POST', body: login, status: 401 });
+  assert.equal((await a.request('conversations', { headers: alice.headers, status: 403 })).data.code, 'ACCOUNT_DISABLED');
+  assert.equal((await a.request('auth/refresh', { method: 'POST', status: 400, body: { refresh_token: alice.refresh_token } })).data.code, 'VERIFICATION_INVALID');
+  const refreshChallenge = (await a.request('auth/device-challenges', { method: 'POST', status: 201, body: { purpose: 'REFRESH', device_id: alice.device_id } })).data;
+  assert.equal((await a.request('auth/refresh', { method: 'POST', status: 403, body: { refresh_token: alice.refresh_token,
+    device_proof: { challenge_id: refreshChallenge.challenge_id, payload: refreshChallenge.nonce } } })).data.code, 'ACCOUNT_DISABLED');
+  assert.equal((await a.request('auth/login', { method: 'POST', body: login, status: 403 })).data.code, 'ACCOUNT_DISABLED');
+  assert.equal((await a.request('auth/login', { method: 'POST', body: { ...login, password: randomUUID() }, status: 401 })).data.code, 'AUTH_REQUIRED');
+  assert.equal((await a.request('conversations', { headers: oldHeaders, status: 401 })).data.code, 'AUTH_REQUIRED');
   await b.request('conversations', { headers: bob.headers });
   assert.equal((await b.request(users, { headers: adminB })).data.items[0].account_enabled, true);
   await patch({ account_enabled: true });
-  await a.request('conversations', { headers: alice.headers, status: 401 });
+  assert.equal((await a.request('conversations', { headers: alice.headers, status: 403 })).data.code, 'ACCOUNT_DISABLED');
+  for (const [code, reason] of await closed) {
+    assert.equal(code, 4403);
+    assert.equal(reason.toString(), 'ACCOUNT_DISABLED');
+  }
+  assert.equal(otherNodeSocket.readyState, WebSocket.OPEN);
   await a.request('auth/login', { method: 'POST', body: login });
 
   const db = new Client({ connectionString: database });
@@ -301,5 +336,5 @@ test('node administrator controls local accounts and active calls independently 
   assert.deepEqual(await queryUsers(b, adminB, '?scope=archived'), []);
   await a.request(users + '?scope=anything', { headers: adminA, status: 400 });
   await patch({ account_enabled: true }, 404);
-  await a.request('auth/login', { method: 'POST', body: login, status: 401 });
+  assert.equal((await a.request('auth/login', { method: 'POST', body: login, status: 403 })).data.code, 'ACCOUNT_DISABLED');
 });

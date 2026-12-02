@@ -8,6 +8,62 @@ import 'package:black_hole_im/api/im_api.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'a disabled refresh notifies the workspace for the original session',
+    () async {
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final paths = <String>[];
+      upstream.listen((request) async {
+        paths.add(request.uri.path);
+        await request.drain<void>();
+        final response = request.response;
+        response.headers.contentType = ContentType.json;
+        switch (request.uri.path) {
+          case '/v1/devices':
+            response.statusCode = 401;
+            response.write('{"error":{"code":"TOKEN_EXPIRED"}}');
+          case '/v1/auth/device-challenges':
+            response.write(
+              '{"data":{"challenge_id":"challenge","nonce":"proof"}}',
+            );
+          case '/v1/auth/refresh':
+            response.statusCode = 403;
+            response.write('{"error":{"code":"ACCOUNT_DISABLED"}}');
+        }
+        await response.close();
+      });
+      final api = ImApi(
+        baseUri: Uri.parse('http://127.0.0.1:${upstream.port}'),
+        allowFixture: true,
+      );
+      final disabled = <Session>[];
+      api.onAccountDisabled = disabled.add;
+      const session = Session(
+        'expired',
+        'device',
+        DeviceStatus.active,
+        refreshToken: 'refresh',
+      );
+      try {
+        await expectLater(
+          api.devices(session),
+          throwsA(
+            isA<ImApiError>().having((e) => e.code, 'code', 'ACCOUNT_DISABLED'),
+          ),
+        );
+        expect(disabled, [session]);
+        expect(paths, [
+          '/v1/devices',
+          '/v1/auth/device-challenges',
+          '/v1/auth/refresh',
+        ]);
+      } finally {
+        api.close();
+        await upstream.close(force: true);
+      }
+    },
+  );
+
   for (final rangeSupported in [true, false])
     test(
       'native video yields and caches verified bytes with Range support=$rangeSupported',

@@ -10,6 +10,7 @@ import {
 
 export type DeviceProof = { challenge_id: string; payload: Buffer };
 type AccessClaim = { App: string; Session: string; Expires: number };
+type SessionState = Principal & { revoked: boolean; disabled: boolean };
 const phoneNumber = /^\+[1-9][0-9]{1,14}$/;
 const usernamePattern = /^[A-Za-z][A-Za-z0-9_]{2,31}$/;
 const smsPattern = /^[0-9]{6}$/;
@@ -19,11 +20,12 @@ const later = (minutes: number) => new Date(Date.now() + minutes * 60000);
 type RecoveryPurpose = 'BIND_RECOVERY_EMAIL' | 'RESET_PASSWORD';
 const badVerification = () => fail(400, 'VERIFICATION_INVALID', 'The verification code is invalid or expired.');
 const invalidInvite = () => fail(403, 'INVITE_REQUIRED', 'Request a valid server invitation.');
+const accountDisabled = () => fail(403, 'ACCOUNT_DISABLED', 'This account was disabled by the node administrator.');
 const recoveryEmailPattern = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*\.[A-Za-z]{2,}$/;
 
-export async function revokeAccountSessions(tx: Queryable, app: string, user: string) {
-  await tx.query(`UPDATE im.auth_sessions s SET revoked_at=now() FROM im.user_devices d
-    WHERE s.app_id=$1 AND d.app_id=s.app_id AND d.id=s.device_id AND d.user_id=$2 AND s.revoked_at IS NULL`, [app, user]);
+export async function revokeAccountSessions(tx: Queryable, app: string, user: string, reason: 'ACCOUNT_DISABLED' | null = null) {
+  await tx.query(`UPDATE im.auth_sessions s SET revoked_at=now(),revocation_reason=$3 FROM im.user_devices d
+    WHERE s.app_id=$1 AND d.app_id=s.app_id AND d.id=s.device_id AND d.user_id=$2 AND s.revoked_at IS NULL`, [app, user, reason]);
   await tx.query(`UPDATE im.device_push_registrations r SET disabled_at=now(),token_ciphertext=NULL FROM im.user_devices d
     WHERE r.app_id=$1 AND d.app_id=r.app_id AND d.id=r.device_id AND d.user_id=$2 AND r.disabled_at IS NULL`, [app, user]);
 }
@@ -41,14 +43,24 @@ export class Identity {
   }
 
   async sessionPrincipal(q: Queryable, sessionId: string, active = true): Promise<Principal> {
-    const row = await first<Principal & { revoked: boolean }>(q, `
-      SELECT d.user_id,d.id AS device_id,d.status,a.id AS session_id,a.revoked_at IS NOT NULL AS revoked
+    return this.checkSession(await this.sessionState(q, sessionId), active);
+  }
+
+  private async sessionState(q: Queryable, sessionId: string) {
+    const row = await first<SessionState>(q, `
+      SELECT d.user_id,d.id AS device_id,d.status,a.id AS session_id,a.revoked_at IS NOT NULL AS revoked,
+        coalesce(a.revocation_reason='ACCOUNT_DISABLED',false) OR (a.revoked_at IS NULL AND NOT u.account_enabled) AS disabled
       FROM im.auth_sessions a JOIN im.user_devices d ON d.app_id=a.app_id AND d.id=a.device_id
-      JOIN im.users u ON u.app_id=d.app_id AND u.id=d.user_id AND u.account_enabled
+      JOIN im.users u ON u.app_id=d.app_id AND u.id=d.user_id
       WHERE a.app_id=$1 AND a.id=$2 AND a.expires_at>now()`, [this.config.app, sessionId]);
     if (!row) throw unauthorized();
     if (row.status === 'REVOKED') throw fail(403, 'DEVICE_REVOKED', 'Device revoked.');
-    if (row.revoked) throw unauthorized();
+    if (row.revoked && !row.disabled) throw unauthorized();
+    return row;
+  }
+
+  private checkSession(row: SessionState, active: boolean): Principal {
+    if (row.disabled) throw accountDisabled();
     if (active && row.status !== 'ACTIVE') throw fail(403, 'DEVICE_NOT_VERIFIED', 'Verify this device first.');
     return row;
   }
@@ -318,9 +330,10 @@ export class Identity {
     const id = newId('session');
     const refresh = newId('refresh');
     const { deviceId, status } = await this.db.mutate(async tx => {
-      const current = await first(tx, 'SELECT 1 FROM im.users WHERE app_id=$1 AND id=$2 AND password_hash=$3 AND account_enabled',
+      const current = await first<{ account_enabled: boolean }>(tx, 'SELECT account_enabled FROM im.users WHERE app_id=$1 AND id=$2 AND password_hash=$3',
         [app, user.id, user.password_hash]);
       if (!current) throw unauthorized();
+      if (!current.account_enabled) throw accountDisabled();
       const deviceId = device || newId('dev');
       let status = 'PENDING_VERIFICATION';
       if (!device) {
@@ -352,10 +365,11 @@ export class Identity {
       const row = await first<{ id: string }>(tx, 'SELECT id FROM im.auth_sessions WHERE app_id=$1 AND refresh_token_digest=$2 FOR UPDATE',
         [app, this.tokens.digest('refresh', token)]);
       if (!row) throw unauthorized();
-      const p = await this.sessionPrincipal(tx, row.id, false);
+      const state = await this.sessionState(tx, row.id);
       const { present } = await required<{ present: boolean }>(tx,
-        'SELECT EXISTS(SELECT 1 FROM im.device_verifications WHERE app_id=$1 AND device_id=$2) AS present', [app, p.device_id]);
-      if (present || proof) await this.useProof(tx, 'REFRESH', p.device_id, proof);
+        'SELECT EXISTS(SELECT 1 FROM im.device_verifications WHERE app_id=$1 AND device_id=$2) AS present', [app, state.device_id]);
+      if (present || proof) await this.useProof(tx, 'REFRESH', state.device_id, proof);
+      const p = this.checkSession(state, false);
       await tx.query('UPDATE im.auth_sessions SET refresh_token_digest=$3 WHERE app_id=$1 AND id=$2',
         [app, p.session_id, this.tokens.digest('refresh', newToken)]);
       return p;

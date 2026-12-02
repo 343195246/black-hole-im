@@ -285,6 +285,13 @@
       <div class="confirm-actions"><button value="cancel" autofocus>取消</button><button value="confirm" id="confirm-action" class="primary">确认</button></div>
     </form>
   </dialog>
+  <dialog id="account-disabled-dialog" class="account-dialog compact-dialog" role="alertdialog" aria-labelledby="account-disabled-title" aria-describedby="account-disabled-detail">
+    <div class="confirm-body">
+      <h2 id="account-disabled-title">账号已停用</h2>
+      <p id="account-disabled-detail">此账号已被节点管理员停用，当前会话已结束。</p>
+      <div class="confirm-actions"><button type="button" id="acknowledge-account-disabled" class="primary" autofocus>确定</button></div>
+    </div>
+  </dialog>
   <dialog id="device-approval-dialog" class="account-dialog compact-dialog" aria-labelledby="device-approval-title">
     <form id="device-approval-form" class="confirm-body">
       <h2 id="device-approval-title">批准登录设备</h2>

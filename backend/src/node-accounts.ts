@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Database, FixtureConfig, identifier, invalid, required } from './core.js';
 import { revokeAccountSessions } from './identity.js';
+import { outboxChannel } from './outbox.js';
 
 export type AccountPermissions = {
   account_enabled: boolean;
@@ -35,7 +36,10 @@ export class NodeAccounts {
         UPDATE im.users SET account_enabled=coalesce($3,account_enabled),
           can_create_groups=coalesce($4,can_create_groups),can_create_channels=coalesce($5,can_create_channels)
         WHERE app_id=$1 AND id=$2 AND test_archived_at IS NULL RETURNING ${columns}`, [app, id, account_enabled, can_create_groups, can_create_channels]);
-      if (account_enabled === false) await revokeAccountSessions(tx, app, id);
+      if (account_enabled === false) {
+        await revokeAccountSessions(tx, app, id, 'ACCOUNT_DISABLED');
+        await tx.query('SELECT pg_notify($1,$2)', [outboxChannel(app), 'user:' + id]);
+      }
       await tx.query(`INSERT INTO im.audit_logs(app_id,actor_subject,action,target_id,result)
         VALUES($1,$2,'ACCOUNT_PERMISSIONS_UPDATED',$3,'SUCCESS')`, [app, 'service-admin:' + actor, id]);
       return account;

@@ -167,11 +167,14 @@ class _AccountWorkspace extends StatefulWidget {
 
 class _AccountWorkspaceState extends State<_AccountWorkspace> {
   Session? _session;
+  bool _disabled = false;
+  int _sessionRevision = 0;
   late bool _restoringSession = widget.api.supportsOfflineCache;
 
   @override
   void initState() {
     super.initState();
+    widget.api.onAccountDisabled = _accountDisabled;
     if (_restoringSession) unawaited(_restoreSession());
   }
 
@@ -185,26 +188,80 @@ class _AccountWorkspaceState extends State<_AccountWorkspace> {
   }
 
   Future<void> _useSession(Session session) async {
+    if (_disabled) return;
+    final revision = _sessionRevision;
     await widget.api.rememberSession(session);
-    if (mounted) setState(() => _session = session);
+    if (mounted && !_disabled && revision == _sessionRevision) {
+      setState(() => _session = session);
+    }
+  }
+
+  void _accountDisabled(Session session) {
+    if (!mounted || _disabled || _session?.accessToken != session.accessToken) {
+      return;
+    }
+    _sessionRevision++;
+    setState(() {
+      _session = null;
+      _disabled = true;
+    });
+    unawaited(_discardDisabledSession(session));
+    final workspace = Navigator.of(context);
+    final root = Navigator.of(context, rootNavigator: true);
+    if (root != workspace && (_ServerScope.of(context)?.selected ?? true)) {
+      root.popUntil((route) => route.isFirst);
+    }
+    workspace.popUntil((route) => route.isFirst);
+    unawaited(_showDisabledNotice());
+  }
+
+  Future<void> _discardDisabledSession(Session session) async {
+    try {
+      await widget.api.logout(session, localOnly: true);
+    } catch (_) {
+      // The server has revoked the session. Local storage can be unavailable.
+    }
+  }
+
+  Future<void> _showDisabledNotice() async {
+    await showDialog<void>(
+      context: context,
+      useRootNavigator: false,
+      barrierDismissible: false,
+      builder: (dialog) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('账号已停用'),
+          content: const Text('此账号已被本节点管理员停用。点击确定返回登录页。'),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(dialog).pop(),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted) setState(() => _disabled = false);
   }
 
   @override
   void dispose() {
+    widget.api.onAccountDisabled = null;
     widget.api.close();
     super.dispose();
   }
 
   Future<void> _logout() async {
     final session = _session;
+    if (session == null) return;
+    _sessionRevision++;
     final api = widget.api;
     setState(() => _session = null);
-    if (session != null) {
-      try {
-        await api.logout(session);
-      } on ImApiError {
-        // The local session is already discarded.
-      }
+    try {
+      await api.logout(session);
+    } on ImApiError {
+      // The local session is already discarded.
     }
   }
 
@@ -212,6 +269,7 @@ class _AccountWorkspaceState extends State<_AccountWorkspace> {
   Widget build(BuildContext context) {
     final api = widget.api;
     final session = _session;
+    if (_disabled) return const Scaffold();
     return _restoringSession
         ? const Scaffold(body: Center(child: CircularProgressIndicator()))
         : session == null
@@ -739,8 +797,10 @@ class _DeviceGate extends StatefulWidget {
   State<_DeviceGate> createState() => _DeviceGateState();
 }
 
-class _DeviceGateState extends State<_DeviceGate> {
+class _DeviceGateState extends State<_DeviceGate> with WidgetsBindingObserver {
   bool _busy = false;
+  bool _polling = false;
+  Timer? _statusTimer;
   String? _message;
   String? _verificationId;
   String? _fingerprint;
@@ -750,6 +810,48 @@ class _DeviceGateState extends State<_DeviceGate> {
   void initState() {
     super.initState();
     if (widget.api.allowFixture) unawaited(_autoActivate());
+    if (widget.api.enableRealtime) {
+      WidgetsBinding.instance.addObserver(this);
+      _watchStatus(WidgetsBinding.instance.lifecycleState);
+    }
+  }
+
+  void _watchStatus(AppLifecycleState? state) {
+    _statusTimer?.cancel();
+    if (state == null || state == AppLifecycleState.resumed) {
+      _statusTimer = Timer.periodic(
+        const Duration(seconds: 5),
+        (_) => unawaited(_pollStatus()),
+      );
+    }
+  }
+
+  Future<void> _pollStatus() async {
+    if (_busy || _polling) return;
+    _polling = true;
+    try {
+      final verification = await widget.api.verification(widget.session);
+      final status = DeviceStatus.fromJson(verification['status']);
+      if (mounted && !_busy && status != DeviceStatus.pending)
+        widget.onStatus(status);
+    } on ImApiError {
+      // Authenticated requests deliver account stops to the workspace.
+    } finally {
+      _polling = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _watchStatus(state);
+    if (state == AppLifecycleState.resumed) unawaited(_pollStatus());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _statusTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _autoActivate() async {

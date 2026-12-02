@@ -383,7 +383,7 @@ class _ServerWorkspacesState extends State<_ServerWorkspaces> {
                     onPopWithResult: (result) {
                       if (profile.id == selected &&
                           nav.currentState?.canPop() == true)
-                        nav.currentState!.pop(result);
+                        unawaited(nav.currentState!.maybePop(result));
                     },
                     child: Navigator(
                       key: nav,

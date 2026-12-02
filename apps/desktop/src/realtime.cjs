@@ -76,6 +76,11 @@ class Realtime {
       try {
         const frame = this.frames.server.decode(new Uint8Array(data));
         if (frame.version !== 1) return socket.close();
+        if (frame.error?.code === 'ACCOUNT_DISABLED') {
+          this.stop();
+          this.publish({ error: 'ACCOUNT_DISABLED' });
+          return;
+        }
         run.lastFrame = Date.now();
         if (frame.connectionAuthenticated) {
           if (frame.connectionAuthenticated.deviceId !== credentials.device) return socket.close();
@@ -109,8 +114,13 @@ class Realtime {
       }
     });
     socket.addEventListener('error', () => socket.close());
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', ({ code, reason }) => {
       if (!current()) return;
+      if (code === 4403 && reason === 'ACCOUNT_DISABLED') {
+        this.stop();
+        this.publish({ error: 'ACCOUNT_DISABLED' });
+        return;
+      }
       clearInterval(run.heartbeat);
       clearTimeout(run.deadline);
       run.socket = undefined;
@@ -274,7 +284,7 @@ class Realtime {
           run.liveHints.clear();
           run.caughtUp = false;
           run.dirty = true;
-        } else if (['AUTH_REQUIRED', 'DEVICE_REVOKED', 'DEVICE_NOT_VERIFIED', 'TOKEN_EXPIRED'].includes(error.code)) {
+        } else if (['ACCOUNT_DISABLED', 'AUTH_REQUIRED', 'DEVICE_REVOKED', 'DEVICE_NOT_VERIFIED', 'TOKEN_EXPIRED'].includes(error.code)) {
           this.stop();
           this.publish({ error: error.code });
         }

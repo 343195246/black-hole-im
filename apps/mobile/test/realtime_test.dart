@@ -7,6 +7,49 @@ import 'package:black_hole_im/api/realtime.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'disabled WebSocket close stops retries and identifies only its session',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var connections = 0;
+      server.listen((request) async {
+        if (request.uri.path == '/v1/ws') {
+          connections++;
+          final socket = await WebSocketTransformer.upgrade(request);
+          socket.listen((_) => socket.close(4403, 'ACCOUNT_DISABLED'));
+        } else {
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            '{"data":{"items":[],"sync_cursor":"start","has_more":false}}',
+          );
+          await request.response.close();
+        }
+      });
+      final api = ImApi(
+        baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        allowFixture: true,
+      );
+      const session = Session('token', 'device', DeviceStatus.active);
+      final realtime = RealtimeSession(api, session);
+      final stop = Completer<Session>();
+      api.onAccountDisabled = stop.complete;
+      try {
+        realtime.setForeground(true);
+        expect(
+          await stop.future.timeout(const Duration(seconds: 5)),
+          same(session),
+        );
+        realtime.setForeground(true);
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        expect(connections, 1);
+      } finally {
+        realtime.close();
+        api.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
   test('authenticates the socket and restores a paginated snapshot after reconnect', () async {
     final directory = await Directory.systemTemp.createTemp(
       'blackhole-sync-test-',

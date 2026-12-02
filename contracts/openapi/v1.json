@@ -508,6 +508,7 @@
           },
           "400": {"$ref":"#/components/responses/BadRequest"},
           "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/SessionForbidden"},
           "429": {"$ref":"#/components/responses/RateLimited"},
           "503": {"$ref":"#/components/responses/Unavailable"}
         }
@@ -548,6 +549,7 @@
           },
           "400": {"$ref":"#/components/responses/BadRequest"},
           "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/SessionForbidden"},
           "429": {"$ref":"#/components/responses/RateLimited"},
           "503": {"$ref":"#/components/responses/Unavailable"}
         }
@@ -3341,6 +3343,7 @@
         "content": {"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/UserProfile"}}}}}
       },
       "Unauthorized": {"description":"身份认证失败","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "SessionForbidden": {"description":"账号已停用或该会话因停用而撤销时返回 ACCOUNT_DISABLED。设备已撤销时返回 DEVICE_REVOKED。","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "Forbidden": {"description":"权限或参与关系无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "NotFound": {"description":"资源不存在或不可见","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "Conflict": {"description":"业务状态冲突","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},

@@ -22,6 +22,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
   let callWindow;
   let callContext;
   let cameraPreviewUntil = 0;
+  let accountDisabledNotice = false;
   let pickedAttachment;
   let serverCandidate;
   const inlineTransfers = new Map();
@@ -90,7 +91,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
   }
 
   function updateCallWindow(state, choices, show) {
-    if (!state?.is_this_device || state.state === 'ENDED' || state.participation === 'LEFT') {
+    if (accountDisabledNotice || !state?.is_this_device || state.state === 'ENDED' || state.participation === 'LEFT') {
       closeCallWindow();
       return;
     }
@@ -181,7 +182,15 @@ function createServerWindow(profile, { directory, openServer, cache }) {
   }
   const api = profile.instanceId && new DesktopApi({ url: profile.url, fixtures, instanceId: profile.instanceId, legacyStorage: profile.legacyStorage,
     accessKey: () => directory.accessKey(profile),
-    deviceStore: localDevices(), localState: localOutbox(), cache, trace, mlsFactory });
+    deviceStore: localDevices(), localState: localOutbox(), cache, trace, mlsFactory, onAccountDisabled() {
+      accountDisabledNotice = true;
+      stopSessionActivity();
+      if (window && !window.isDestroyed()) {
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.webContents.send('blackhole:realtime', { error: 'ACCOUNT_DISABLED' });
+      }
+    } });
   const notificationSettings = new Map();
   let ringNotice;
   let notifiedOffer;
@@ -207,7 +216,21 @@ function createServerWindow(profile, { directory, openServer, cache }) {
       ...notificationSettings.get(data.conversation_id), ...data,
     });
   }
+  function stopSessionActivity() {
+    cameraPreviewUntil = 0;
+    closeCallWindow();
+    ringNotice?.close();
+    notifiedOffer = undefined;
+    realtime.stop();
+    notificationSettings.clear();
+    pickedAttachment = undefined;
+    releaseVideos();
+  }
   const realtime = new Realtime(api, update => {
+    if (update.error === 'ACCOUNT_DISABLED') {
+      api.disableSession();
+      return;
+    }
     if (update.error) {
       api.clearCachedSession();
       closeCallWindow();
@@ -311,6 +334,9 @@ function createServerWindow(profile, { directory, openServer, cache }) {
         return { ok: true };
       }
       if (!profile.instanceId) throw new DesktopError('SERVER_REQUIRED');
+      if (accountDisabledNotice && (command === 'restoreSession' || command === 'login')) {
+        throw new DesktopError('ACCOUNT_DISABLED', 403);
+      }
       if (command === 'copyUsername') {
         if (typeof args !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{2,31}$/.test(args)) throw new DesktopError('REQUEST_INVALID');
         clipboard.writeText(args);
@@ -412,14 +438,8 @@ function createServerWindow(profile, { directory, openServer, cache }) {
         return { ok: true, data: true };
       }
       if (command === 'logout') {
-        cameraPreviewUntil = 0;
-        closeCallWindow();
-        ringNotice?.close();
-        notifiedOffer = undefined;
-        realtime.stop();
-        notificationSettings.clear();
-        pickedAttachment = undefined;
-        releaseVideos();
+        accountDisabledNotice = false;
+        stopSessionActivity();
       }
       if (command === 'startRealtime') {
         try { api.realtimeCredentials(); }

@@ -95,6 +95,7 @@ class DesktopApi {
   #cacheEpoch = 0;
   #cacheDisabled = false;
   #trace;
+  #onAccountDisabled;
   #loginPhone;
   #session;
   #sessionGeneration = 0;
@@ -105,7 +106,7 @@ class DesktopApi {
   #attachments = new Map();
   #videoChunks = new Map();
 
-  constructor({ url, fixtures, instanceId, accessKey, legacyStorage = false, deviceStore, localState, cache, trace, mlsFactory }) {
+  constructor({ url, fixtures, instanceId, accessKey, legacyStorage = false, deviceStore, localState, cache, trace, mlsFactory, onAccountDisabled }) {
     this.#origin = endpoint(url, fixtures);
     this.#instanceId = instanceId;
     this.#accessKey = accessKey;
@@ -115,6 +116,7 @@ class DesktopApi {
     this.#localState = localState;
     this.#cache = cache;
     this.#trace = trace;
+    this.#onAccountDisabled = onAccountDisabled;
     this.#mlsFactory = mlsFactory;
   }
 
@@ -122,6 +124,7 @@ class DesktopApi {
     if (this.#instanceId && (auth || body !== undefined) && !this.#verified) await this.instance();
     const headers = { Accept: 'application/json', ...this.#instanceHeaders(includeKey, pin) };
     const session = this.#session;
+    const generation = this.#sessionGeneration;
     if (auth) {
       if (!session) throw new DesktopError('AUTH_REQUIRED', 401);
       headers.Authorization = 'Bearer ' + session.access_token;
@@ -150,10 +153,14 @@ class DesktopApi {
     }
     if (!response.ok) {
       const code = shape?.error?.code;
+      if (auth && response.status === 403 && code === 'ACCOUNT_DISABLED' && generation === this.#sessionGeneration) {
+        this.disableSession();
+      }
       if (code === 'INSTANCE_CHANGED') this.#verified = false;
       if (auth && retry && response.status === 401 && code === 'TOKEN_EXPIRED') {
+        if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED', 401);
         if (this.#session === session) await this.#refresh(session);
-        if (this.#session?.device_id !== session.device_id) throw new DesktopError('AUTH_REQUIRED', 401);
+        if (generation !== this.#sessionGeneration || !this.#session) throw new DesktopError('AUTH_REQUIRED', 401);
         return this.#request(path, { method, body, auth, retry: false });
       }
       const header = response.status === 429 ? response.headers.get('Retry-After') : null;
@@ -167,6 +174,7 @@ class DesktopApi {
       }
       throw error;
     }
+    if (auth && generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED', 401);
     return shape.data;
   }
 
@@ -224,7 +232,8 @@ class DesktopApi {
 
   async #refresh(session) {
     if (!this.#refreshing) {
-      this.#refreshing = (async () => {
+      const generation = this.#sessionGeneration;
+      const refreshing = (async () => {
         const refreshed = await this.#request('/v1/auth/refresh', {
           method: 'POST', body: {
             refresh_token: session.refresh_token,
@@ -235,7 +244,13 @@ class DesktopApi {
           this.#session = refreshed;
           this.#saveSession();
         }
-      })().finally(() => { this.#refreshing = undefined; });
+      })().catch(error => {
+        if (error.status === 403 && error.code === 'ACCOUNT_DISABLED' && generation === this.#sessionGeneration) {
+          this.disableSession();
+        }
+        throw error;
+      }).finally(() => { if (this.#refreshing === refreshing) this.#refreshing = undefined; });
+      this.#refreshing = refreshing;
     }
     await this.#refreshing;
   }
@@ -486,13 +501,25 @@ class DesktopApi {
     try {
       if (this.#session) await this.#request('/v1/auth/logout', { method: 'POST', auth: true });
     } finally {
-      this.#sessionGeneration++;
-      this.#session = this.#loginPhone = undefined;
-      this.#pending.clear();
-      this.#local.clear();
-      this.#attachments.clear();
-      this.#videoChunks.clear();
+      this.#forgetSession();
     }
+  }
+
+  disableSession() {
+    if (!this.#session || this.#cacheDisabled) return;
+    this.clearCachedSession();
+    this.#forgetSession();
+    this.#onAccountDisabled?.();
+  }
+
+  #forgetSession() {
+    this.#sessionGeneration++;
+    this.#refreshing = undefined;
+    this.#session = this.#loginPhone = undefined;
+    this.#pending.clear();
+    this.#local.clear();
+    this.#attachments.clear();
+    this.#videoChunks.clear();
   }
 
   #saveSession() {

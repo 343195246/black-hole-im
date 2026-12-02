@@ -76,6 +76,7 @@ const errors = {
   MLS_STORAGE: '无法读取或保存本机加密状态。',
   PROTOCOL_UNSUPPORTED: '当前服务器未启用此加密协议。',
   AUTH_REQUIRED: '请重新登录。',
+  ACCOUNT_DISABLED: '账号已停用，请联系本节点管理员。',
   TOKEN_EXPIRED: '会话已过期，请重新登录。',
   DEVICE_REVOKED: '当前设备已被撤销，请退出并重新登录。',
   DEVICE_NOT_VERIFIED: '请先验证设备。',
@@ -130,9 +131,12 @@ function feedback(id, value = '', error = false) {
   box.dataset.error = error;
 }
 
+let accountSuspensions = 0;
 async function call(method, args) {
   if (!window.blackhole) throw new Error('NETWORK_UNAVAILABLE');
+  const generation = accountSuspensions;
   const response = await window.blackhole[method](args);
+  if (generation !== accountSuspensions && method !== 'mode') throw new Error('ACCOUNT_DISABLED');
   if (!response.ok) throw Object.assign(new Error(response.error), { retryAfter: response.retryAfter, instanceId: response.instanceId });
   return response.data;
 }
@@ -252,6 +256,7 @@ function setAuth(view) {
 }
 
 function showAccount(result) {
+  if (element('account-disabled-dialog').open) return;
   if (result.signed_devices) Object.assign(state.mode, { signedDevices: true, mls: result.mls });
   if (state.account !== result) peerAvatars.clear();
   state.account = result;
@@ -1065,6 +1070,7 @@ const deviceNames = { ACTIVE: '已授权', PENDING_VERIFICATION: '待验证', RE
 const deviceDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
 let devicePage;
 let pendingDeviceOperation;
+let pollingVerification = false;
 let pendingDeviceTimer;
 let deviceApproval;
 
@@ -3008,6 +3014,10 @@ function paintHistory(followLatest) {
 }
 
 window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
+  if (error === 'ACCOUNT_DISABLED') {
+    showAccountDisabled();
+    return;
+  }
   if (state.account?.device_status !== 'ACTIVE') return;
   if (typeof ready === 'boolean') realtimeReady = ready;
   if (error) {
@@ -3379,6 +3389,35 @@ click('toggle-auth', 'auth-feedback', async () => {
 });
 element('activate-device').onclick = () => void verifyPendingDevice('activate');
 element('check-device').onclick = () => void verifyPendingDevice('verification');
+function showAccountDisabled() {
+  const dialog = element('account-disabled-dialog');
+  if (dialog.open) return;
+  accountSuspensions++;
+  pendingDeviceOperation = undefined;
+  state.account = null;
+  state.view++;
+  state.historyView++;
+  realtimeReady = false;
+  window.dispatchEvent(new Event('blackhole:call-context'));
+  clearVoiceComposer();
+  closeMediaViewer();
+  if (element('recovery-dialog').open) closeRecovery(false);
+  for (const previous of document.querySelectorAll('dialog[open]')) previous.close('cancel');
+  element('workspace').hidden = true;
+  element('auth').hidden = true;
+  dialog.showModal();
+}
+element('account-disabled-dialog').addEventListener('cancel', event => event.preventDefault());
+element('acknowledge-account-disabled').onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await logoutAccount(); }
+  finally {
+    element('account-disabled-dialog').close();
+    button.disabled = false;
+    element('login-form').elements.phone.focus();
+  }
+};
 async function logoutAccount() {
   pendingDeviceOperation = undefined;
   devicePage = undefined;
@@ -4880,7 +4919,10 @@ void call('servers').then(({ current }) => {
   }
 }).catch(() => {});
 
-void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(([mode, session]) => {
+void Promise.all([call('mode'), call('restoreSession').catch(error => {
+  if (error.message === 'ACCOUNT_DISABLED') showAccountDisabled();
+  return null;
+})]).then(([mode, session]) => {
 
   state.mode = mode;
   element('fixture-banner').hidden = !mode.fixtures;
@@ -4893,5 +4935,12 @@ void Promise.all([call('mode'), call('restoreSession').catch(() => null)]).then(
   if (mode.accessKeyRequired) void chooseServer(true);
 }).catch(() => { element('connection').textContent = '服务未连接'; });
 setInterval(() => {
+  if (state.account?.device_status === 'PENDING_VERIFICATION' && !pendingDeviceOperation && !pollingVerification) {
+    const account = state.account;
+    pollingVerification = true;
+    void call('verification').then(result => {
+      if (state.account === account && !pendingDeviceOperation && result.device_status === 'ACTIVE') showAccount(result);
+    }).catch(() => {}).finally(() => { pollingVerification = false; });
+  }
   if (!realtimeReady && state.account?.device_status === 'ACTIVE' && state.selected) void refreshHistory(false, true);
 }, 4000);

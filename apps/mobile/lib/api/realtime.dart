@@ -167,10 +167,16 @@ class RealtimeSession {
         });
         _scheduleSync();
         _sendDeliveries();
+      } else if (event == 28 && _errorCode(body) == 'ACCOUNT_DISABLED') {
+        _accountDisabled();
       } else if ((event == 27 || event == 28) &&
           _deliveryRequests.containsKey(requestId)) {
         final messageId = _deliveryRequests.remove(requestId)!;
-        if (event == 27 || _terminalDeliveryError(body)) {
+        if (event == 27 ||
+            const {
+              'FORBIDDEN',
+              'RESOURCE_NOT_FOUND',
+            }.contains(_errorCode(body))) {
           _deliveries.remove(messageId);
           _sendDeliveries();
         }
@@ -193,20 +199,17 @@ class RealtimeSession {
     ..._field(field, body),
   ];
 
-  bool _terminalDeliveryError(List<int>? body) {
-    if (body == null) return false;
+  String? _errorCode(List<int>? body) {
+    if (body == null) return null;
     final error = _ProtoReader(body);
     while (!error.done) {
       final tag = error.readInt();
       if (tag == 10) {
-        return const {
-          'FORBIDDEN',
-          'RESOURCE_NOT_FOUND',
-        }.contains(utf8.decode(error.readBytes()));
+        return utf8.decode(error.readBytes());
       }
       error.skip(tag & 7);
     }
-    return false;
+    return null;
   }
 
   void _sendDeliveries() {
@@ -230,8 +233,19 @@ class RealtimeSession {
 
   void _disconnected(WebSocket socket) {
     if (!identical(socket, _socket)) return;
+    if (socket.closeCode == 4403 && socket.closeReason == 'ACCOUNT_DISABLED') {
+      _accountDisabled();
+      return;
+    }
     _disconnect();
     _retryConnection();
+  }
+
+  void _accountDisabled() {
+    if (_closed || _invalidSession) return;
+    _invalidSession = true;
+    setForeground(false);
+    _api.onAccountDisabled?.call(_session);
   }
 
   void _disconnect() {
@@ -361,7 +375,10 @@ class RealtimeSession {
         if (!hasMore) break;
       }
     } on ImApiError catch (error) {
-      if (error.status == 401 ||
+      if (_closed || _invalidSession) return;
+      if (error.code == 'ACCOUNT_DISABLED') {
+        _accountDisabled();
+      } else if (error.status == 401 ||
           error.code == 'DEVICE_REVOKED' ||
           error.code == 'DEVICE_NOT_VERIFIED') {
         _invalidSession = true;
