@@ -18,6 +18,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'api/fixture_attachment.dart';
 import 'api/realtime.dart';
 import 'app_theme.dart';
+import 'chat_surfaces.dart';
 import 'appearance_preferences.dart';
 import 'attachment_message.dart';
 import 'user_profile.dart';
@@ -627,13 +628,21 @@ class _AuthScreenState extends State<_AuthScreen> {
     final duration = seconds > 60
         ? '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}'
         : '${seconds}s';
-    return Scaffold(
+    return ChatScaffold(
+      directory: true,
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 32, 20, 24),
           children: [
-            const _Brand(),
-            const _ServerLink(),
+            const FrostedPanel(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [_Brand(), _ServerLink()],
+                ),
+              ),
+            ),
             const SizedBox(height: 32),
             Text(
               _register ? '注册账号' : '登录',
@@ -1712,9 +1721,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Theme.of(context).colorScheme.surface,
+  Widget build(BuildContext context) => ChatScaffold(
+    directory: true,
     appBar: AppBar(
+      primary: false,
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
       centerTitle: false,
       title: Text(
         ['会话', '联系人', '设置'][_tab],
@@ -1747,6 +1759,19 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
                 hintText: '搜索会话名称',
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide(
+                    color: Theme.of(context).colorScheme.outlineVariant,
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide(
+                    color: Theme.of(context).colorScheme.primary,
+                    width: 2,
+                  ),
+                ),
                 prefixIcon: const Icon(Icons.search),
                 suffixIcon: _chatSearch.text.isEmpty
                     ? null
@@ -1755,7 +1780,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                         onPressed: () => setState(_chatSearch.clear),
                         icon: const Icon(Icons.close),
                       ),
-                fillColor: Theme.of(context).colorScheme.surfaceContainerLow,
+                fillColor: Theme.of(context).colorScheme.surface
+                    .withValues(alpha: 0.85),
               ),
             ),
             const SizedBox(height: 8),
@@ -1978,32 +2004,33 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         ],
       ),
     ),
-    bottomNavigationBar: DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+    bottomNavigationBar: SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      child: FrostedPanel(
+        child: NavigationBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          selectedIndex: _tab,
+          onDestinationSelected: _selectTab,
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.chat_bubble_outline),
+              selectedIcon: Icon(Icons.chat_bubble),
+              label: '会话',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.people_outline),
+              selectedIcon: Icon(Icons.people),
+              label: '联系人',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.settings_outlined),
+              selectedIcon: Icon(Icons.settings),
+              label: '设置',
+            ),
+          ],
         ),
-      ),
-      child: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: _selectTab,
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            selectedIcon: Icon(Icons.chat_bubble),
-            label: '会话',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            selectedIcon: Icon(Icons.people),
-            label: '联系人',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: '设置',
-          ),
-        ],
       ),
     ),
   );
@@ -3900,10 +3927,10 @@ class _ConversationState extends State<_Conversation>
                     color: own ? colors.primaryContainer : colors.surface,
                     border: Border.all(color: colors.outlineVariant),
                     borderRadius: BorderRadius.only(
-                      topLeft: Radius.circular(own ? 12 : 4),
-                      topRight: Radius.circular(own ? 4 : 12),
-                      bottomLeft: const Radius.circular(12),
-                      bottomRight: const Radius.circular(12),
+                      topLeft: const Radius.circular(18),
+                      topRight: const Radius.circular(18),
+                      bottomLeft: Radius.circular(own ? 18 : 5),
+                      bottomRight: Radius.circular(own ? 5 : 18),
                     ),
                   ),
                   child: Padding(
@@ -4227,8 +4254,12 @@ class _ConversationState extends State<_Conversation>
   Widget build(BuildContext context) =>
       _banned ? const Scaffold() : _buildConversation();
 
-  Widget _buildConversation() => Scaffold(
+  Widget _buildConversation() => ChatScaffold(
     appBar: AppBar(
+      primary: false,
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      toolbarHeight: max(56, MediaQuery.textScalerOf(context).scale(26) + 27),
       centerTitle: false,
       titleSpacing: 0,
       title: Tooltip(
@@ -4382,13 +4413,7 @@ class _ConversationState extends State<_Conversation>
                 PositionedDirectional(
                   end: 16,
                   bottom: 12,
-                  child: Material(
-                    shape: CircleBorder(
-                      side: BorderSide(
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                    ),
-                    color: Theme.of(context).colorScheme.surface,
+                  child: FrostedPanel(
                     child: IconButton(
                       tooltip: '回到最新消息',
                       onPressed: () => _historyScroll.jumpTo(0),
@@ -4458,70 +4483,73 @@ class _ConversationState extends State<_Conversation>
             ),
           ),
         if (_composerReady && _canSend)
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surface,
-              border: Border(
-                top: BorderSide(
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-              ),
-            ),
-            child: SafeArea(
-              top: false,
-              minimum: const EdgeInsets.fromLTRB(6, 8, 12, 8),
-              child: VoiceComposer(
-                enabled: !_sending && _pending == null && !_inCall,
-                showMicrophone:
-                    !_composerHasText &&
-                    _pending == null &&
-                    !_sending &&
-                    !_inCall,
-                playback: _voicePlayback,
-                onSend: (voice) => _send(voice: voice),
-                controls: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    IconButton(
-                      tooltip: '添加媒体或文件',
-                      onPressed: _sending || _pending != null
-                          ? null
-                          : _chooseAttachment,
-                      icon: const Icon(Icons.attach_file),
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _composer,
-                        focusNode: _composerFocus,
-                        enabled: !_sending && _pending == null,
-                        minLines: 1,
-                        maxLines: 5,
-                        maxLength: 2000,
-                        decoration: InputDecoration(
-                          hintText: '输入消息',
-                          fillColor: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerLow,
-                          counterText: '',
+          SafeArea(
+            top: false,
+            minimum: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+            child: FrostedPanel(
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: VoiceComposer(
+                  enabled: !_sending && _pending == null && !_inCall,
+                  showMicrophone:
+                      !_composerHasText &&
+                      _pending == null &&
+                      !_sending &&
+                      !_inCall,
+                  playback: _voicePlayback,
+                  onSend: (voice) => _send(voice: voice),
+                  controls: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      IconButton(
+                        tooltip: '添加媒体或文件',
+                        onPressed: _sending || _pending != null
+                            ? null
+                            : _chooseAttachment,
+                        icon: const Icon(Icons.attach_file),
+                      ),
+                      Expanded(
+                        child: TextField(
+                          controller: _composer,
+                          focusNode: _composerFocus,
+                          enabled: !_sending && _pending == null,
+                          minLines: 1,
+                          maxLines: 5,
+                          maxLength: 2000,
+                          decoration: const InputDecoration(
+                            hintText: '输入消息',
+                            filled: false,
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 12,
+                            ),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            counterText: '',
+                          ),
                         ),
                       ),
-                    ),
-                    if (_composerHasText || _pending != null || _sending) ...[
-                      const SizedBox(width: 6),
-                      FilledButton(
-                        onPressed: _sending ? null : () => _send(),
-                        child: Text(
-                          _sending
-                              ? '发送中…'
-                              : _pending != null
-                              ? '重试'
-                              : _channel
-                              ? '发布'
-                              : '发送',
+                      if (_composerHasText || _pending != null || _sending) ...[
+                        const SizedBox(width: 6),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            shape: const StadiumBorder(),
+                          ),
+                          onPressed: _sending ? null : () => _send(),
+                          child: Text(
+                            _sending
+                                ? '发送中…'
+                                : _pending != null
+                                ? '重试'
+                                : _channel
+                                ? '发布'
+                                : '发送',
+                          ),
                         ),
-                      ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -4530,14 +4558,22 @@ class _ConversationState extends State<_Conversation>
           SafeArea(
             top: false,
             minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: Text(
-              _room?['publishing_paused'] == true
-                  ? (_channel ? '此频道已暂停发布' : '此群组已暂停发布')
-                  : _channel
-                  ? '你可以阅读此频道的消息'
-                  : '当前无法在此群聊发送消息',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+            child: FrostedPanel(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                child: Text(
+                  _room?['publishing_paused'] == true
+                      ? (_channel ? '此频道已暂停发布' : '此群组已暂停发布')
+                      : _channel
+                      ? '你可以阅读此频道的消息'
+                      : '当前无法在此群聊发送消息',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
               ),
             ),
           ),

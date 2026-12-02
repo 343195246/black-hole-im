@@ -33,3 +33,6 @@ dependency_overrides:
       ref: 0e911945cf110ec378e4e64f412bc993387e5d73
 flutter:
   uses-material-design: true
+  assets:
+    - assets/wallpapers/orbit-light.webp
+    - assets/wallpapers/orbit-dark.webp

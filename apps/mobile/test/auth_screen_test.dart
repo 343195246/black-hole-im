@@ -1580,12 +1580,26 @@ void main() {
     await tester.pumpAndSettle();
     final latest = find.text('消息 100');
     final composer = find.widgetWithText(TextField, '输入消息');
+    Finder wallpaper(String mode) => find.byWidgetPredicate(
+      (widget) =>
+          widget is DecoratedBox &&
+          widget.decoration is BoxDecoration &&
+          (widget.decoration as BoxDecoration).image?.image ==
+              AssetImage('assets/wallpapers/orbit-$mode.webp'),
+    );
+    expect(wallpaper('light'), findsOneWidget);
     await tester.enterText(composer, '待发送的草稿');
 
     dispatcher.platformBrightnessTestValue = Brightness.dark;
     await tester.pumpAndSettle();
     expect(Theme.of(tester.element(latest)).brightness, Brightness.dark);
+    expect(wallpaper('dark'), findsOneWidget);
     expect(tester.widget<TextField>(composer).controller!.text, '待发送的草稿');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 250);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(tester.getBottomRight(composer).dy, lessThanOrEqualTo(510));
+    expect(latest, findsOneWidget);
     expect(api.historyCursors, [null]);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();

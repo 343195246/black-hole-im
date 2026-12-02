@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data: blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
   <title>Black Hole IM</title>
   <link rel="stylesheet" href="style.css">
   <script src="voice.js" defer></script>
@@ -238,13 +238,11 @@
         </div>
         <p id="pending-send" class="meta" role="status" hidden>消息待确认，可使用原请求重试。</p>
         <div class="compose-controls" id="compose-controls">
+          <button type="button" id="send-attachment" class="quiet attachment-button" aria-label="添加附件" title="添加附件"></button>
           <label class="visually-hidden" for="message">输入消息</label>
           <textarea id="message" placeholder="输入消息" rows="1" maxlength="4000" aria-describedby="compose-hint" required></textarea>
-          <div class="compose-toolbar">
-            <button type="button" id="send-attachment" class="quiet">添加附件</button>
-            <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
-            <button type="submit" class="primary" id="send-message" aria-disabled="true">发送</button>
-          </div>
+          <button type="button" id="record-voice" class="quiet mic-button" aria-label="录制语音" title="录制语音"><span aria-hidden="true"></span></button>
+          <button type="submit" class="primary" id="send-message" aria-disabled="true">发送</button>
         </div>
         <div id="voice-composer" class="voice-composer" hidden>
           <button type="button" id="cancel-voice" class="quiet">取消</button>

@@ -2,6 +2,16 @@
 
 已从 [设计方向](../../DESIGN.md) 和 [设计系统](DESIGN_SYSTEM.md) 进入首批实施。重构前证据见 [现状报告](PROJECT_UI_AUDIT.md)。
 
+## 客户端日夜壁纸与悬浮控件
+
+| 场景 | 样例与验证 |
+| --- | --- |
+| Windows 宽窗 | 1164 × 781 的 Electron 会话接入隔离节点与合成账号。已验证键盘发送、主题切换、追加消息时保持阅读位置，以及暂停发布和封禁反馈。[浅色聊天](../../output/playwright/client-orbit/desktop-light.png) · [深色聊天](../../output/playwright/client-orbit/desktop-dark.png) |
+| Windows 窄窗 | 620 × 760 单栏布局，聊天保留返回入口与草稿。[窄窗聊天](../../output/playwright/client-orbit/desktop-narrow.png) |
+| Android／iOS 共用 Flutter 界面 | 390 × 844 逻辑像素的合成账号截图。组件测试覆盖 320 宽度、1.3 倍字体、主题切换、草稿和模拟键盘避让。[浅色聊天](../../output/playwright/client-orbit/mobile-chat-light.png) · [深色聊天](../../output/playwright/client-orbit/mobile-chat-dark.png) · [会话列表](../../output/playwright/client-orbit/mobile-inbox-light.png) |
+
+按壁纸原图逐像素与固定磨砂面板底色合成，辅助文字在桌面浅色、深色模式下的最低对比分别为 4.91:1、5.28:1，移动端为 5.32:1、6.00:1。Windows 开发包已启动，Android 调试包已通过签名校验，两端包内的日夜壁纸均已核对。移动截图来自 Flutter 组件渲染，原生输入法、系统返回手势及真机滚动帧耗时仍待实测。
+
 ## 移动端首批
 
 - UI-01、UI-02 的 Flutter 范围已接入共享主题、会话搜索与筛选、会话行和列表加载失败后的重试。聊天顶栏、气泡、输入区和操作弹层采用主题色。系统主题变化可更新正在打开的界面，设置中的显式外观选项留在 UI-07。

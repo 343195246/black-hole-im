@@ -512,8 +512,14 @@ class _ServerPickerState extends State<_ServerPicker> {
   @override
   Widget build(BuildContext context) {
     final host = widget.host;
-    return Scaffold(
-      appBar: AppBar(title: const Text('服务器')),
+    return ChatScaffold(
+      directory: true,
+      appBar: AppBar(
+        primary: false,
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        title: const Text('服务器'),
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.all(16),

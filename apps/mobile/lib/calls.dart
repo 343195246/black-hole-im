@@ -764,6 +764,8 @@ class _CallPageState extends State<_CallPage> {
         .firstOrNull
         ?.track;
     final speaking = participant?.isSpeaking ?? false;
+    final colors = Theme.of(context).colorScheme;
+    final tileRadius = BorderRadius.circular(20);
     return GestureDetector(
       onTap: participant == null || local
           ? null
@@ -774,14 +776,17 @@ class _CallPageState extends State<_CallPage> {
             }),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: const Color(0xff302533),
-          border: Border.all(
-            color: speaking ? const Color(0xffe78bb5) : const Color(0xff4d3b49),
+          color: colors.surface.withValues(
+            alpha: MediaQuery.highContrastOf(context) ? 1 : 0.48,
           ),
-          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: speaking ? colors.primary : colors.outlineVariant,
+            width: speaking ? 2 : 1,
+          ),
+          borderRadius: tileRadius,
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: tileRadius,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -793,11 +798,26 @@ class _CallPageState extends State<_CallPage> {
                 left: 8,
                 right: 8,
                 bottom: 8,
-                child: Text(
-                  speaking ? '$label · 发言中' : label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: const Color(0xe6201921),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 3,
+                      ),
+                      child: Text(
+                        speaking ? '$label · 发言中' : label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -867,11 +887,13 @@ class _CallPageState extends State<_CallPage> {
     final title = call?['title'] as String? ?? '通话';
     final mic = local?.isMicrophoneEnabled() ?? false;
     final camera = local?.isCameraEnabled() ?? false;
-    return Scaffold(
-      backgroundColor: const Color(0xff241d26),
+    final colors = Theme.of(context).colorScheme;
+    return ChatScaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xff241d26),
-        foregroundColor: Colors.white,
+        primary: false,
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        foregroundColor: colors.onSurface,
         leading: IconButton(
           tooltip: '收起通话',
           icon: const Icon(Icons.keyboard_arrow_down),
@@ -903,10 +925,7 @@ class _CallPageState extends State<_CallPage> {
           padding: const EdgeInsets.all(12),
           child: Column(
             children: [
-              Text(
-                _status(call),
-                style: const TextStyle(color: Color(0xffe4c2d5)),
-              ),
+              Chip(label: Text(_status(call)), backgroundColor: colors.surface),
               const SizedBox(height: 10),
               Expanded(
                 child: remote.isEmpty && local == null
@@ -947,58 +966,77 @@ class _CallPageState extends State<_CallPage> {
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Text(
                     error,
-                    style: const TextStyle(color: Color(0xffffc6de)),
+                    style: TextStyle(
+                      color: colors.onErrorContainer,
+                      backgroundColor: colors.errorContainer,
+                    ),
                   ),
                 ),
               const SizedBox(height: 8),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 5,
-                children: [
-                  IconButton.filledTonal(
-                    tooltip: mic ? '静音' : '打开麦克风',
-                    icon: Icon(mic ? Icons.mic : Icons.mic_off),
-                    onPressed: calls.connected
-                        ? () => calls.toggleMedia(camera: false, enable: !mic)
-                        : null,
+              FrostedPanel(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
                   ),
-                  IconButton.filledTonal(
-                    tooltip: camera ? '关闭摄像头' : '开启摄像头',
-                    icon: Icon(camera ? Icons.videocam : Icons.videocam_off),
-                    onPressed: calls.connected
-                        ? () => calls.toggleMedia(camera: true, enable: !camera)
-                        : null,
+                  child: Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 8,
+                    runSpacing: 5,
+                    children: [
+                      IconButton.filledTonal(
+                        tooltip: mic ? '静音' : '打开麦克风',
+                        icon: Icon(mic ? Icons.mic : Icons.mic_off),
+                        onPressed: calls.connected
+                            ? () =>
+                                  calls.toggleMedia(camera: false, enable: !mic)
+                            : null,
+                      ),
+                      IconButton.filledTonal(
+                        tooltip: camera ? '关闭摄像头' : '开启摄像头',
+                        icon: Icon(
+                          camera ? Icons.videocam : Icons.videocam_off,
+                        ),
+                        onPressed: calls.connected
+                            ? () => calls.toggleMedia(
+                                camera: true,
+                                enable: !camera,
+                              )
+                            : null,
+                      ),
+                      IconButton.filledTonal(
+                        tooltip: calls.speaker ? '关闭扬声器' : '打开扬声器',
+                        icon: Icon(
+                          calls.speaker ? Icons.volume_up : Icons.hearing,
+                        ),
+                        onPressed: calls.connected ? calls.toggleSpeaker : null,
+                      ),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xff9b2a53),
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: !calls.onDevice || calls.busy
+                            ? null
+                            : () => calls.action(
+                                calls.group
+                                    ? 'LEAVE'
+                                    : call?['state'] == 'RINGING'
+                                    ? 'CANCEL'
+                                    : 'END',
+                              ),
+                        label: Text(
+                          calls.group
+                              ? '离开'
+                              : call?['state'] == 'RINGING'
+                              ? '取消呼叫'
+                              : '挂断',
+                        ),
+                        icon: const Icon(Icons.call_end),
+                      ),
+                    ],
                   ),
-                  IconButton.filledTonal(
-                    tooltip: calls.speaker ? '关闭扬声器' : '打开扬声器',
-                    icon: Icon(calls.speaker ? Icons.volume_up : Icons.hearing),
-                    onPressed: calls.connected ? calls.toggleSpeaker : null,
-                  ),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xff9b2a53),
-                      foregroundColor: Colors.white,
-                    ),
-                    onPressed: !calls.onDevice || calls.busy
-                        ? null
-                        : () => calls.action(
-                            calls.group
-                                ? 'LEAVE'
-                                : call?['state'] == 'RINGING'
-                                ? 'CANCEL'
-                                : 'END',
-                          ),
-                    label: Text(
-                      calls.group
-                          ? '离开'
-                          : call?['state'] == 'RINGING'
-                          ? '取消呼叫'
-                          : '挂断',
-                    ),
-                    icon: const Icon(Icons.call_end),
-                  ),
-                ],
+                ),
               ),
             ],
           ),

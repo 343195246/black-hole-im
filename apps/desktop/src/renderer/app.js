@@ -921,7 +921,9 @@ function peerAvatar(userId) {
 }
 
 function setAvatar(avatar, label, group, userId, photo) {
-  avatar.textContent = group ? '群' : Array.from(label.trim())[0]?.toUpperCase() || '·';
+  const initial = Array.from(label.trim())[0];
+  avatar.textContent = initial?.toUpperCase() || (group ? '群' : '·');
+  avatar.dataset.tone = String((initial?.codePointAt(0) || 0) % 4);
   avatar.dataset.group = group;
   avatar.setAttribute('aria-hidden', 'true');
   avatarRequests.delete(avatar);
@@ -2997,7 +2999,6 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       const voice = attachment?.voiceDuration && existing.get(entry.message_id)?.querySelector('.voice-message');
       if (voice && voice.dataset.attachmentId === attachment.id) item.append(voice);
       else if (attachment) addAttachment(item, attachment);
-      else item.append(node('p', 'message-bubble', content));
       const footer = node('div', 'message-footer');
       const menu = node('details', 'message-menu');
       const summary = node('summary', '', '···');
@@ -3069,7 +3070,12 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       actions.append(makeButton('举报', async () => openReport('MESSAGE', entry.message_id, '消息 #' + entry.seq),
         'thread-feedback'));
       menu.append(actions);
-      item.append(footer);
+      if (attachment) item.append(footer);
+      else {
+        const bubble = node('div', 'text-message');
+        bubble.append(node('p', 'message-bubble', content), footer);
+        item.append(bubble);
+      }
       rowMeasurements.observe(item);
     }
     const separator = item.firstElementChild?.classList.contains('message-date') ? item.firstElementChild : null;

@@ -44,6 +44,8 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     const assets = new Map([
       ['/index.html', join(renderer, 'index.html')],
       ['/style.css', join(renderer, 'style.css')],
+      ['/wallpapers/orbit-light.webp', join(renderer, 'wallpapers', 'orbit-light.webp')],
+      ['/wallpapers/orbit-dark.webp', join(renderer, 'wallpapers', 'orbit-dark.webp')],
       ['/app.js', join(renderer, 'app.js')],
       ['/voice.js', join(renderer, 'voice.js')],
       ['/calls.js', join(renderer, 'calls.js')],
