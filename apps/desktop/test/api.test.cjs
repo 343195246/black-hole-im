@@ -80,6 +80,17 @@ test('fixture mode is rejected before credentials are sent to a server without f
   assert.deepEqual(routes, ['/healthz']);
 });
 
+test('registration discovers the instance and sends its invitation with the SMS request', async t => {
+  const api = await start(t, (req, body, data) => {
+    if (req.url === '/v1/instance') return data({ access_mode: 'INVITE' });
+    assert.equal(req.url, '/v1/auth/sms-verifications');
+    assert.deepEqual(body, { phone_number: '+15550109999', invite_code: 'test-invite' });
+    data({ verification_id: 'test' });
+  });
+  assert.equal((await api.instance()).access_mode, 'INVITE');
+  assert.equal((await api.requestSms({ phone: '+15550109999', inviteCode: 'test-invite' })).verification_id, 'test');
+});
+
 test('SMS rate limits preserve the retry delay', async t => {
   const api = await start(t, (_req, _body, data) => data('RATE_LIMITED', 429, { 'Retry-After': '123' }));
   await assert.rejects(api.requestSms('+15550109999'), { code: 'RATE_LIMITED', status: 429, retryAfter: 123 });

@@ -106,7 +106,7 @@ class ResponseEnvelope implements NestInterceptor {
   }
 }
 
-const smsInput = fields({ phone_number: string });
+const smsInput = fields({ phone_number: string, invite_code: optional(string) });
 const registerInput = fields({ verification_id: string, verification_code: string, username: string, password: string });
 const proof = optional(fields({ challenge_id: string, payload: bytes }));
 const loginInput = fields({ username_or_phone: string, password: string, device_name: string, device_id: string, device_proof: proof });
@@ -126,7 +126,7 @@ class AuthController {
 
   @Post('sms-verifications') @HttpCode(202)
   sms(@JsonBody(smsInput) req: ReturnType<typeof smsInput>) {
-    return this.identity.sms(req.phone_number);
+    return this.identity.sms(req.phone_number, req.invite_code);
   }
 
   @Post('register')
@@ -732,6 +732,14 @@ class AdminController {
 @Controller()
 class StatusController {
   constructor(private readonly config: FixtureConfig, private readonly db: Database) {}
+
+  @Get('v1/instance')
+  async instance() {
+    const { rows } = await this.db.pool.query(
+      'SELECT instance_id,name,access_mode FROM im.applications WHERE id=$1', [this.config.app]);
+    if (!rows.length) throw unavailable();
+    return rows[0];
+  }
 
   @Get('healthz')
   @Header('X-IM-Backend', 'NestJS')

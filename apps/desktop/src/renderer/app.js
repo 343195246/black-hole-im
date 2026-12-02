@@ -72,6 +72,7 @@ const errors = {
   PHONE_INVALID: '请选择区号，并输入纯数字手机号。完整号码最多 15 位数字。',
   VERIFICATION_INVALID: '验证码不正确或已过期。',
   REGISTRATION_UNAVAILABLE: '此手机号或用户名无法注册。',
+  INVITE_REQUIRED: '请输入有效的服务器邀请码，再获取短信验证码。',
   RATE_LIMITED: '操作过于频繁，请稍后重试。',
   CONTACT_REQUIRED: '成为好友后可以发起聊天。',
   RECALL_WINDOW_EXPIRED: '消息已超过撤回时限。',
@@ -3292,7 +3293,8 @@ element('request-code').addEventListener('click', async event => {
     phone = phoneAccount(formFields(form));
     smsPending = true;
     updateSmsButton();
-    const { verification_id: id, resend_after_seconds: wait } = await call('requestSms', phone);
+    const inviteCode = form.elements.invite.value.trim();
+    const { verification_id: id, resend_after_seconds: wait } = await call('requestSms', inviteCode ? { phone, inviteCode } : phone);
     state.verification = { id, phone };
     const seconds = Number.isSafeInteger(wait) && wait >= 0 ? wait : 60;
     if (seconds > 0) smsCooldowns.set(phone, Date.now() + seconds * 1000);
@@ -3307,6 +3309,10 @@ element('request-code').addEventListener('click', async event => {
         feedback('auth-feedback', '该手机号暂时无法获取验证码，请在倒计时结束后重试。', true);
       }
     } else if (!form.hidden && (!phone || registrationPhone() === phone)) {
+      if (error.message === 'INVITE_REQUIRED') {
+        element('server-invite').hidden = false;
+        form.elements.invite.focus();
+      }
       feedback('auth-feedback', errors[error.message] ?? '验证码获取失败，请重试。', true);
     }
   } finally {
@@ -3320,7 +3326,20 @@ for (const input of [element('register-form').elements.prefix, element('register
     updateSmsButton();
   });
 }
-click('toggle-auth', 'auth-feedback', async () => setAuth(element('register-form').hidden ? 'register' : 'login'));
+click('toggle-auth', 'auth-feedback', async () => {
+  const registering = element('register-form').hidden;
+  setAuth(registering ? 'register' : 'login');
+  if (!registering) {
+    element('register-form').elements.invite.value = '';
+    return;
+  }
+  try {
+    const instance = await call('instance');
+    element('server-invite').hidden = instance.access_mode !== 'INVITE';
+  } catch {
+    // Older servers still support public registration.
+  }
+});
 element('activate-device').onclick = () => void verifyPendingDevice('activate');
 element('check-device').onclick = () => void verifyPendingDevice('verification');
 async function logoutAccount() {

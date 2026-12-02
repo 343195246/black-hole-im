@@ -309,7 +309,7 @@ app.whenReady().then(async () => {
     cache?.close();
   });
   const methods = new Set([
-    'mode', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
+    'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
     'profile', 'updateProfile', 'copyUsername', 'sendVoice',

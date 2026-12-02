@@ -261,6 +261,8 @@ class _AuthScreenState extends State<_AuthScreen> {
   final _form = GlobalKey<FormState>();
   final _loginPhone = TextEditingController();
   final _phone = TextEditingController();
+  final _invite = TextEditingController();
+  bool _inviteRequired = false;
   final _code = TextEditingController();
   final _username = TextEditingController();
   final _password = TextEditingController();
@@ -307,6 +309,7 @@ class _AuthScreenState extends State<_AuthScreen> {
     }
     for (final controller in [
       _loginPhone,
+      _invite,
       _phone,
       _code,
       _username,
@@ -328,7 +331,11 @@ class _AuthScreenState extends State<_AuthScreen> {
     try {
       await action();
     } on ImApiError catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted)
+        setState(() {
+          if (error.code == 'INVITE_REQUIRED') _inviteRequired = true;
+          _error = error.message;
+        });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -358,6 +365,15 @@ class _AuthScreenState extends State<_AuthScreen> {
     });
   }
 
+  Future<void> _loadAdmissionMode() async {
+    try {
+      final required = await widget.api.requiresRegistrationInvite();
+      if (mounted && _register) setState(() => _inviteRequired = required);
+    } on ImApiError {
+      // Older servers still support public registration.
+    }
+  }
+
   void _requestCode() {
     final phone = _phoneAccount(_registerPrefix, _phone.text);
     if (phone == null) {
@@ -371,7 +387,10 @@ class _AuthScreenState extends State<_AuthScreen> {
       _run(() async {
         final ({String id, int resendAfter}) verification;
         try {
-          verification = await widget.api.requestSms(phone);
+          verification = await widget.api.requestSms(
+            phone,
+            inviteCode: _invite.text.trim(),
+          );
         } on ImApiError catch (error) {
           if (error.code != 'RATE_LIMITED') rethrow;
           if (!mounted) return;
@@ -422,6 +441,7 @@ class _AuthScreenState extends State<_AuthScreen> {
           _code.clear();
           _verification = null;
           _notice = '注册成功，请登录。';
+          _invite.clear();
         });
       } else {
         final phone = _phoneAccount(_loginPrefix, _loginPhone.text)!;
@@ -551,6 +571,19 @@ class _AuthScreenState extends State<_AuthScreen> {
                   children: [
                     if (_register) ...[
                       _phoneFields(registration: true),
+                      if (_inviteRequired) ...[
+                        const SizedBox(height: 12),
+                        TextFormField(
+                          controller: _invite,
+                          enabled: !_busy,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          obscureText: true,
+                          decoration: const InputDecoration(
+                            labelText: '服务器邀请码',
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 12),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -645,6 +678,7 @@ class _AuthScreenState extends State<_AuthScreen> {
                               _form.currentState?.reset();
                               setState(() {
                                 _register = !_register;
+                                _invite.clear();
                                 _showPassword = false;
                                 _showConfirmation = false;
                                 _error = null;
@@ -652,6 +686,7 @@ class _AuthScreenState extends State<_AuthScreen> {
                                 _password.clear();
                                 _confirmPassword.clear();
                               });
+                              if (_register) unawaited(_loadAdmissionMode());
                             },
                       child: Text(_register ? '已有账号？登录' : '没有账号？手机号注册'),
                     ),

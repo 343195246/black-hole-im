@@ -38,6 +38,7 @@
           <label>区号<select name="prefix" data-phone-prefix autocomplete="tel-country-code"></select></label>
           <label>手机号<input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[0-9]+" required maxlength="14"></label>
         </div>
+        <label id="server-invite" hidden>服务器邀请码<input name="invite" type="password" autocomplete="off" maxlength="128"></label>
         <div class="form-inline">
           <label>短信验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
           <button type="button" id="request-code">获取验证码</button>

@@ -31,6 +31,8 @@ npm --prefix backend run db:init
 | [0013 云群与频道](../../backend/migrations/0013_cloud_rooms.sql) | 云群、频道和邀请链接 |
 | [0014 会话话题与入群审批](../../backend/migrations/0014_room_topics_and_requests.sql) | 群话题、消息回复及入群审批 |
 | [0015 用户个人资料](../../backend/migrations/0015_user_profiles.sql) | 增加个人简介与头像字段，已有账号默认简介为空且无新头像 |
+| [0016 通话](../../backend/migrations/0016_calls.sql) | 通话会话与成员 |
+| [0017 实例与注册邀请](../../backend/migrations/0017_instance_admission.sql) | 实例 UUID、准入策略以及与验证请求绑定的限次邀请 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

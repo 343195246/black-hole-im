@@ -69,6 +69,19 @@ npm --prefix tests/integration run smoke
 
 浏览器打开 [Swagger UI](http://127.0.0.1:8080/docs) 查看并试调 REST 接口，也可下载 [OpenAPI JSON](http://127.0.0.1:8080/openapi.json)。页面读取仓库的 `contracts/openapi/v1.json`，并使用当前服务端口。需要加载其他 OpenAPI 文件时可通过 `IM_OPENAPI_FILE` 指定绝对路径。文档包含规划接口，当前联调版尚未实现的接口返回 `501`。
 
+## 服务器注册准入
+
+应用迁移后，每个应用实例拥有独立、持久的 UUID，默认开放注册。客户端在注册页面读取 `GET /v1/instance`，邀请模式会额外显示服务器邀请码输入框。切换准入模式立即生效，已有账号仍可用原凭证登录。
+
+部署者在服务端本机执行以下命令。命令从项目根目录的 `.env` 或进程环境读取 `IM_DATABASE_URL` 和 `IM_APP_ID`。可在首次启动 API 前执行第一条命令，将实例设为仅邀请注册。
+
+```sh
+npm --prefix backend run instance -- mode INVITE
+npm --prefix backend run instance -- issue 1 24
+```
+
+第二条命令签发一张 24 小时内可注册 1 个账号的邀请，返回管理用的 `id` 和给受邀者的 `invite_code`。请通过私密渠道发送邀请码。运行 `npm --prefix backend run instance -- revoke <id>` 可撤销邀请，运行 `npm --prefix backend run instance -- mode PUBLIC` 可恢复公开注册。以上命令适用于当前联调版本，生产服务的启动条件见上文。
+
 ## 启动客户端
 
 管理后台可通过 `npm --prefix frontend ci` 和 `npm --prefix frontend run dev` 启动。默认地址是 `http://127.0.0.1:5173`。[管理后台运行说明](frontend/README.md)

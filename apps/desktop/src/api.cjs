@@ -193,9 +193,16 @@ class DesktopApi {
     }
   }
 
-  requestSms(phone) {
+  instance() {
+    return this.#request('/v1/instance');
+  }
+
+  requestSms(input) {
+    const { phone, inviteCode } = typeof input === 'string' ? { phone: input } : input ?? {};
     if (typeof phone !== 'string' || !phoneNumber.test(phone)) throw new DesktopError('REQUEST_INVALID');
-    return this.#request('/v1/auth/sms-verifications', { method: 'POST', body: { phone_number: phone } });
+    const body = { phone_number: phone };
+    if (inviteCode) body.invite_code = text(inviteCode, 1, 128);
+    return this.#request('/v1/auth/sms-verifications', { method: 'POST', body });
   }
 
   register({ verificationId, code, username, password }) {

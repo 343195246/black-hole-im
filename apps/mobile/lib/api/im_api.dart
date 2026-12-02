@@ -81,6 +81,7 @@ class ImApiError implements Exception {
     'VERIFICATION_INVALID' => '验证码有误或已过期，请重新获取。',
     'RATE_LIMITED' => '操作太频繁，请稍后重试。',
     'REGISTRATION_UNAVAILABLE' => '此手机号或用户名暂时无法注册。',
+    'INVITE_REQUIRED' => '请输入有效的服务器邀请码，再获取短信验证码。',
     'CONTACT_REQUIRED' => '请先添加对方为联系人。',
     'REQUEST_INVALID' => '请求字段有误，请检查后重试。',
     'PAYLOAD_TOO_LARGE' => '图片或文件不能超过 100 MB。',
@@ -372,11 +373,23 @@ class ImApi {
     })().whenComplete(() => _refreshing.remove(family));
   }
 
-  Future<({String id, int resendAfter})> requestSms(String phone) async {
+  Future<bool> requiresRegistrationInvite() async {
+    final instance = await _request('GET', '/v1/instance');
+    return instance['access_mode'] == 'INVITE';
+  }
+
+  Future<({String id, int resendAfter})> requestSms(
+    String phone, {
+    String? inviteCode,
+  }) async {
     final data = await _request(
       'POST',
       '/v1/auth/sms-verifications',
-      body: {'phone_number': phone},
+      body: {
+        'phone_number': phone,
+        if (inviteCode != null && inviteCode.isNotEmpty)
+          'invite_code': inviteCode,
+      },
     );
     final wait = data['resend_after_seconds'];
     return (

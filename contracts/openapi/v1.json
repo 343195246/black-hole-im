@@ -278,6 +278,25 @@
         }
       }
     },
+    "/v1/instance": {
+      "get": {
+        "operationId": "getInstance",
+        "summary": "读取实例身份和注册准入方式",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "实例公开资料",
+            "content": {"application/json":{"schema":{
+              "type":"object","required":["data"],"properties":{"data":{
+                "type":"object","required":["instance_id","name","access_mode"],
+                "properties":{"instance_id":{"type":"string","format":"uuid"},"name":{"type":"string"},"access_mode":{"enum":["PUBLIC","INVITE"]}}
+              }}
+            }}}
+          },
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
     "/v1/auth/sms-verifications": {
       "post": {
         "operationId": "requestSmsVerification",
@@ -291,7 +310,7 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {"phone_number":{"$ref":"#/components/schemas/PhoneNumber"}},
+                "properties": {"phone_number":{"$ref":"#/components/schemas/PhoneNumber"},"invite_code":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$","description":"邀请模式下必填，仅用于新账号注册。"}},
                 "required": ["phone_number"]
               }
             }
@@ -319,6 +338,7 @@
             }
           },
           "400": {"$ref":"#/components/responses/BadRequest"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
           "429": {"$ref":"#/components/responses/RateLimited"},
           "503": {"$ref":"#/components/responses/Unavailable"}
         }
@@ -426,6 +446,7 @@
           },
           "400": {"$ref":"#/components/responses/BadRequest"},
           "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
           "409": {"$ref":"#/components/responses/Conflict"},
           "429": {"$ref":"#/components/responses/RateLimited"},
           "503": {"$ref":"#/components/responses/Unavailable"}

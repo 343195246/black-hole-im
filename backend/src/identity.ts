@@ -17,6 +17,7 @@ const validPassword = (password: string) => Buffer.byteLength(password) <= 128 &
 const later = (minutes: number) => new Date(Date.now() + minutes * 60000);
 type RecoveryPurpose = 'BIND_RECOVERY_EMAIL' | 'RESET_PASSWORD';
 const badVerification = () => fail(400, 'VERIFICATION_INVALID', 'The verification code is invalid or expired.');
+const invalidInvite = () => fail(403, 'INVITE_REQUIRED', 'Request a valid server invitation.');
 const recoveryEmailPattern = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*\.[A-Za-z]{2,}$/;
 
 @Injectable()
@@ -50,12 +51,28 @@ export class Identity {
     };
   }
 
-  async sms(phone: string) {
+  private async requiresInvite(tx: Queryable) {
+    const row = await required<{ access_mode: string }>(tx,
+      'SELECT access_mode FROM im.applications WHERE id=$1 FOR SHARE', [this.config.app]);
+    return row.access_mode === 'INVITE';
+  }
+
+  async sms(phone: string, inviteCode?: string) {
     if (!phoneNumber.test(phone)) throw invalid();
     const app = this.config.app;
     const id = newId('verify');
     const expires = later(5);
     await this.db.mutate(async tx => {
+      let inviteId: string | undefined;
+      if (await this.requiresInvite(tx)) {
+        if (!inviteCode || !/^[A-Za-z0-9_-]{43}$/.test(inviteCode)) throw invalidInvite();
+        const digest = createHash('sha256').update(inviteCode).digest();
+        const invite = await first<{ id: string }>(tx, `
+          SELECT id FROM im.registration_invites WHERE app_id=$1 AND digest=$2
+          AND revoked_at IS NULL AND remaining>0 AND expires_at>clock_timestamp()`, [app, digest]);
+        if (!invite) throw invalidInvite();
+        inviteId = invite.id;
+      }
       if (this.config.profile === 'strict') {
         const { retry_after } = await required<{ retry_after: number }>(tx, `
           SELECT greatest(
@@ -75,8 +92,8 @@ export class Identity {
       }
       await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now()
         WHERE app_id=$1 AND phone_e164=$2 AND purpose='REGISTER_PHONE' AND consumed_at IS NULL`, [app, phone]);
-      await tx.query(`INSERT INTO im.auth_verification_requests(app_id,id,purpose,phone_e164,code_digest,expires_at)
-        VALUES($1,$2,'REGISTER_PHONE',$3,$4,$5)`, [app, id, phone, this.tokens.digest('sms:' + id, this.config.sms), expires]);
+      await tx.query(`INSERT INTO im.auth_verification_requests(app_id,id,purpose,phone_e164,code_digest,expires_at,invite_id)
+        VALUES($1,$2,'REGISTER_PHONE',$3,$4,$5,$6)`, [app, id, phone, this.tokens.digest('sms:' + id, this.config.sms), expires, inviteId]);
     });
     return { verification_id: id, expires_at: expires, resend_after_seconds: this.config.profile === 'strict' ? 60 : 0 };
   }
@@ -87,8 +104,9 @@ export class Identity {
     const app = this.config.app;
     const user = newId('usr');
     const accepted = await this.db.mutate(async tx => {
-      const verification = await first<{ phone_e164: string; code_digest: Buffer }>(tx, `
-        SELECT phone_e164,code_digest FROM im.auth_verification_requests
+      const inviteRequired = await this.requiresInvite(tx);
+      const verification = await first<{ phone_e164: string; code_digest: Buffer; invite_id: string | null }>(tx, `
+        SELECT phone_e164,code_digest,invite_id FROM im.auth_verification_requests
         WHERE app_id=$1 AND id=$2 AND purpose='REGISTER_PHONE' AND ($3 OR attempt_count<5)
         AND consumed_at IS NULL AND expires_at>now() FOR UPDATE`, [app, id, this.config.profile === 'development']);
       if (!verification) return false;
@@ -98,6 +116,12 @@ export class Identity {
           await tx.query('UPDATE im.auth_verification_requests SET attempt_count=attempt_count+1 WHERE app_id=$1 AND id=$2', [app, id]);
         }
         return false;
+      }
+      if (inviteRequired) {
+        const consumed = await tx.query(`UPDATE im.registration_invites SET remaining=remaining-1
+          WHERE app_id=$1 AND id=$2 AND revoked_at IS NULL AND remaining>0 AND expires_at>clock_timestamp()`,
+        [app, verification.invite_id]);
+        if (!consumed.rowCount) throw invalidInvite();
       }
       await tx.query('UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND id=$2', [app, id]);
       try {

@@ -39,10 +39,19 @@ class _PhoneApi extends ImApi {
   String? registeredWith;
   String? loginAccount;
   int? retryAfter;
+  bool inviteRequired = false;
+  String? submittedInvite;
 
   @override
-  Future<({String id, int resendAfter})> requestSms(String phone) async {
+  Future<bool> requiresRegistrationInvite() async => inviteRequired;
+
+  @override
+  Future<({String id, int resendAfter})> requestSms(
+    String phone, {
+    String? inviteCode,
+  }) async {
     this.phone = phone;
+    submittedInvite = inviteCode;
     if (retryAfter != null) {
       throw ImApiError('RATE_LIMITED', status: 429, retryAfter: retryAfter);
     }
@@ -859,6 +868,29 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets('invited registration submits the server invite with the phone', (
+    tester,
+  ) async {
+    final api = await openAuth(
+      tester,
+      source: _PhoneApi()..inviteRequired = true,
+    );
+    await tester.tap(find.text('没有账号？手机号注册'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '服务器邀请码'),
+      'test-invite',
+    );
+    await tester.tap(find.text('发送验证码'));
+    await tester.pumpAndSettle();
+    expect(api.submittedInvite, 'test-invite');
+    await tester.pump(const Duration(seconds: 60));
+  });
 
   testWidgets('registration binds verification to the selected full number', (
     tester,
