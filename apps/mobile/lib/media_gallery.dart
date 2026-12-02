@@ -53,16 +53,38 @@ class _MediaGalleryState extends State<_MediaGallery> {
   late final _pages = PageController(initialPage: _index);
   bool _settling = false;
   Future<void>? _releasingVideo;
-  _AttachmentMessageState? _activePage;
+  _AttachmentMessageState? _activeVideoPage;
+  int? _incomingPage;
   int _visit = 0;
 
   int get count => widget.items.length;
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _warmAdjacentCovers();
+  }
+
+  void _warmAdjacentCovers() {
+    for (final index in [_index - 1, _index + 1]) {
+      if (index < 0 || index >= count) continue;
+      final poster = widget.items[index].attachment.poster;
+      if (poster != null) {
+        // The cover is already in the message. Decode it before the first
+        // drag frame without starting an original download or a video player.
+        unawaited(
+          precacheImage(_embeddedCover(poster), context, onError: (_, _) {}),
+        );
+      }
+    }
+  }
+
   // Keep the active player and gesture target mounted until the snap finishes.
-  // Neighbouring pages only render their lightweight cover while dragging.
+  // The revealed photo keeps its element when it becomes the selected page.
   void drag(double dx) {
     if (_settling || !_pages.hasClients || count == 1) return;
     final position = _pages.position;
+    _incomingPage = dx == 0 ? null : _index + (dx < 0 ? 1 : -1);
     final width = position.viewportDimension;
     final offset = _index * width - dx.clamp(-width * .99, width * .99);
     _pages.jumpTo(
@@ -73,6 +95,7 @@ class _MediaGalleryState extends State<_MediaGallery> {
   Future<void> settle(int delta) async {
     if (_settling || !_pages.hasClients || count == 1) return;
     final target = (_index + delta).clamp(0, count - 1);
+    _incomingPage = target;
     _settling = true;
     try {
       await _pages.animateToPage(
@@ -83,13 +106,15 @@ class _MediaGalleryState extends State<_MediaGallery> {
         curve: Curves.easeOutCubic,
       );
       if (mounted && target != _index) {
-        _activePage?._retireGalleryPage();
+        _activeVideoPage?._retireGalleryPage();
         setState(() {
           _index = target;
           _visit++;
         });
+        _warmAdjacentCovers();
       }
     } finally {
+      _incomingPage = null;
       _settling = false;
     }
   }
@@ -112,31 +137,24 @@ class _MediaGalleryState extends State<_MediaGallery> {
       itemCount: count,
       itemBuilder: (context, index) {
         final item = widget.items[index];
-        if (index == _index) {
-          return AttachmentMessage._galleryPage(
-            key: ValueKey((index, _visit)),
-            attachment: item.attachment,
-            gallery: this,
-            api: widget.api,
-            session: widget.session,
-            allowDownload: item.allowDownload,
-          );
-        }
-        final poster = item.attachment.poster;
-        return Center(
-          child: poster == null
-              ? Icon(
-                  item.attachment.isVideo
-                      ? Icons.videocam
-                      : Icons.image_outlined,
-                  color: Colors.white54,
-                )
-              : Image.memory(
-                  poster,
-                  fit: BoxFit.contain,
-                  excludeFromSemantics: true,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
+        final current = index == _index;
+        return ExcludeSemantics(
+          excluding: !current,
+          child: IgnorePointer(
+            ignoring: !current,
+            child: AttachmentMessage._galleryPage(
+              key: ValueKey((
+                index,
+                current && item.attachment.isVideo ? _visit : -1,
+              )),
+              attachment: item.attachment,
+              gallery: this,
+              index: index,
+              api: widget.api,
+              session: widget.session,
+              allowDownload: item.allowDownload,
+            ),
+          ),
         );
       },
     ),

@@ -17,6 +17,13 @@ export 'timeline_media.dart' show InlineVideoPlayback;
 
 part 'media_gallery.dart';
 
+ImageProvider _embeddedCover(Uint8List bytes) => ResizeImage(
+  MemoryImage(bytes),
+  width: 240,
+  height: 240,
+  policy: ResizeImagePolicy.fit,
+);
+
 String formatAttachmentSize(int bytes) {
   if (bytes < 1000) return '$bytes B';
   if (bytes < 1000000) return '${(bytes / 1000).toStringAsFixed(1)} KB';
@@ -33,7 +40,8 @@ class AttachmentMessage extends StatefulWidget {
     this.compactLabel,
     this.allowDownload = true,
     this.onOpenGallery,
-  }) : _gallery = null;
+  }) : _gallery = null,
+       _galleryIndex = null;
 
   const AttachmentMessage._galleryPage({
     required super.key,
@@ -42,7 +50,9 @@ class AttachmentMessage extends StatefulWidget {
     required this.session,
     required this.allowDownload,
     required _MediaGalleryState gallery,
+    required int index,
   }) : _gallery = gallery,
+       _galleryIndex = index,
        inlinePlayback = null,
        compactLabel = null,
        onOpenGallery = null;
@@ -55,6 +65,7 @@ class AttachmentMessage extends StatefulWidget {
   final bool allowDownload;
   final Future<void> Function()? onOpenGallery;
   final _MediaGalleryState? _gallery;
+  final int? _galleryIndex;
 
   @override
   State<AttachmentMessage> createState() => _AttachmentMessageState();
@@ -62,6 +73,7 @@ class AttachmentMessage extends StatefulWidget {
 
 class _AttachmentMessageState extends State<AttachmentMessage> {
   static const _thumbnailLimit = 512000;
+  static const _swipePreviewLimit = 8 * 1024 * 1024;
   bool _busy = false;
   int? _percent;
   String? _failure;
@@ -122,10 +134,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   void initState() {
     super.initState();
-    if (widget._gallery case final gallery?) {
-      gallery._activePage = this;
-      _viewing = true;
-      unawaited(_loadGalleryPage());
+    if (widget._gallery != null) {
+      _startGalleryPreview();
       return;
     }
     if (widget.inlinePlayback != null && _media) return;
@@ -395,7 +405,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     if (!_viewing) return;
     _viewing = false;
     final gallery = widget._gallery!;
-    if (identical(gallery._activePage, this)) gallery._activePage = null;
+    if (identical(gallery._activeVideoPage, this))
+      gallery._activeVideoPage = null;
     _galleryImageDownload?.close(force: true);
     _interruptVideoLoad();
     if (_video != null || _initializingDecoder) {
@@ -550,6 +561,28 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   void _showFailure(String message) {
     if (mounted) setState(() => _failure = message);
+  }
+
+  @override
+  void didUpdateWidget(AttachmentMessage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _startGalleryPreview();
+  }
+
+  void _startGalleryPreview() {
+    final gallery = widget._gallery;
+    if (gallery == null || _viewing) return;
+    final current = gallery._index == widget._galleryIndex;
+    // Only fetch a neighbour when the gesture reveals it. Large originals and
+    // video decoders wait until their page has been selected.
+    if (!current &&
+        (gallery._incomingPage != widget._galleryIndex ||
+            !_item.isImage ||
+            _item.size > _swipePreviewLimit))
+      return;
+    _viewing = true;
+    if (_item.isVideo) gallery._activeVideoPage = this;
+    unawaited(_loadGalleryPage());
   }
 
   Future<void> _loadGalleryPage() async {
@@ -876,7 +909,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         name: _item.name,
         image: _image,
         video: _video,
-        save: widget.allowDownload && !_busy
+        poster: _item.poster,
+        pageIndex: widget._galleryIndex,
+        saveEnabled: !_busy,
+        save: widget.allowDownload
             ? (onFailure) => _load(save: true, onFailure: onFailure)
             : null,
         gallery: gallery,
@@ -913,12 +949,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
               )
             else if (poster != null)
               Image(
-                image: ResizeImage(
-                  MemoryImage(poster),
-                  width: 240,
-                  height: 240,
-                  policy: ResizeImagePolicy.fit,
-                ),
+                image: _embeddedCover(poster),
                 fit: BoxFit.cover,
                 excludeFromSemantics: true,
                 errorBuilder: (_, _, _) =>
@@ -1034,6 +1065,9 @@ class _MediaViewer extends StatefulWidget {
     required this.image,
     required this.video,
     required this.save,
+    this.saveEnabled = true,
+    this.pageIndex,
+    this.poster,
     this.gallery,
     this.progress,
     this.loadFailure,
@@ -1042,6 +1076,9 @@ class _MediaViewer extends StatefulWidget {
 
   final String name;
   final Uint8List? image;
+  final Uint8List? poster;
+  final int? pageIndex;
+  final bool saveEnabled;
   final VideoPlayerController? video;
   final Future<void> Function(ValueChanged<String> onFailure)? save;
   final _MediaGalleryState? gallery;
@@ -1196,39 +1233,70 @@ class _MediaViewerState extends State<_MediaViewer> {
     }
   }
 
+  Widget _loadingIndicator() {
+    final percent = widget.image == null ? widget.progress : 100;
+    return Center(
+      child: CircularProgressIndicator(
+        value: percent == null ? null : percent / 100,
+        color: Colors.white,
+        semanticsLabel: '正在加载媒体',
+      ),
+    );
+  }
+
   Widget _mediaContent() {
     if (widget.video case final video?) return _player(video);
     if (widget.loadFailure case final error?) {
       return _gestureSurface(_loadError(error));
     }
     final image = widget.image;
-    if (image == null) {
-      return _gestureSurface(
-        Center(
-          child: CircularProgressIndicator(
-            value: widget.progress == null ? null : widget.progress! / 100,
-            color: Colors.white,
-            semanticsLabel: '正在加载媒体',
-          ),
-        ),
-      );
-    }
+    final poster = widget.poster;
     return _gestureSurface(
       InteractiveViewer(
         transformationController: _transform,
         minScale: 1,
         maxScale: 4,
-        child: SizedBox.expand(
-          child: Image(
-            image: ResizeImage(
-              MemoryImage(image),
-              width: 2400,
-              height: 2400,
-              policy: ResizeImagePolicy.fit,
-            ),
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => _loadError('无法预览该图片。'),
-          ),
+        panEnabled: image != null,
+        scaleEnabled: image != null,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Keep this layer mounted through download and the first full
+            // decode. Both layers paint into the same viewport.
+            if (poster != null)
+              Image(
+                image: _embeddedCover(poster),
+                fit: BoxFit.contain,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) => image == null
+                    ? _loadingIndicator()
+                    : const SizedBox.shrink(),
+              )
+            else if (image == null)
+              _loadingIndicator(),
+            if (image != null)
+              Image(
+                image: ResizeImage(
+                  MemoryImage(image),
+                  width: 2400,
+                  height: 2400,
+                  policy: ResizeImagePolicy.fit,
+                ),
+                fit: BoxFit.contain,
+                frameBuilder: (_, child, frame, _) {
+                  if (frame == null)
+                    return poster == null
+                        ? _loadingIndicator()
+                        : const SizedBox.shrink();
+                  // Transparent originals must replace the cover as well.
+                  return ColoredBox(color: Colors.black, child: child);
+                },
+                errorBuilder: (_, _, _) => ColoredBox(
+                  color: Colors.black,
+                  child: _loadError('无法预览该图片。'),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -1237,6 +1305,7 @@ class _MediaViewerState extends State<_MediaViewer> {
   @override
   Widget build(BuildContext context) {
     final gallery = widget.gallery;
+    final index = widget.pageIndex ?? 0;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -1252,18 +1321,18 @@ class _MediaViewerState extends State<_MediaViewer> {
           if (gallery != null && gallery.count > 1)
             Semantics(
               label: '媒体位置',
-              value: '${gallery._index + 1} / ${gallery.count}',
-              increasedValue: '${gallery._index + 2} / ${gallery.count}',
-              decreasedValue: '${gallery._index} / ${gallery.count}',
-              onIncrease: gallery._index + 1 < gallery.count
+              value: '${index + 1} / ${gallery.count}',
+              increasedValue: '${index + 2} / ${gallery.count}',
+              decreasedValue: '$index / ${gallery.count}',
+              onIncrease: index + 1 < gallery.count
                   ? () => gallery.settle(1)
                   : null,
-              onDecrease: gallery._index > 0 ? () => gallery.settle(-1) : null,
+              onDecrease: index > 0 ? () => gallery.settle(-1) : null,
               child: ExcludeSemantics(
                 child: Center(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
-                    child: Text('${gallery._index + 1} / ${gallery.count}'),
+                    child: Text('${index + 1} / ${gallery.count}'),
                   ),
                 ),
               ),
@@ -1271,7 +1340,7 @@ class _MediaViewerState extends State<_MediaViewer> {
           if (widget.save != null)
             IconButton(
               tooltip: '保存媒体',
-              onPressed: _saving ? null : _save,
+              onPressed: _saving || !widget.saveEnabled ? null : _save,
               icon: const Icon(Icons.download_for_offline_outlined),
             ),
         ],
