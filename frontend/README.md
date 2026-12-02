@@ -19,6 +19,8 @@ npm --prefix frontend run dev
 
 使用实际配置入口前，从仓库根目录运行 `npm --prefix backend run db:init` 应用迁移，在服务端设置配置管理员与主密钥，然后重启联调服务。 [配置与启动步骤](../docs/business-rules/service-configuration.md)
 
+「频道管理」沿用本节点的配置管理员会话，入口为 `?mode=live&section=channels`。可搜索频道、为本节点账号创建加密频道，以及修改频道资料、加入审批和发布状态。[频道管理操作说明](../docs/engineering/self-hosting.md#管理本节点的频道)
+
 ## 验证和构建
 
 ```powershell

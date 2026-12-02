@@ -2248,7 +2248,8 @@ String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}
     value is String && value.isNotEmpty ? value : fallback;
 
 bool _canSendInRoom(JsonObject room) => switch (room['role']) {
-  'OWNER' || 'ADMIN' => true,
+  'OWNER' ||
+  'ADMIN' => room['type'] != 'CHANNEL' || room['publishing_paused'] != true,
   'MEMBER' => room['type'] == 'GROUP' && room['members_can_send'] == true,
   _ => false,
 };
@@ -4181,7 +4182,11 @@ class _ConversationState extends State<_Conversation>
             top: false,
             minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             child: Text(
-              _channel ? '你可以阅读此频道的消息' : '当前无法在此群聊发送消息',
+              _room?['publishing_paused'] == true && _channel
+                  ? '此频道已暂停发布'
+                  : _channel
+                  ? '你可以阅读此频道的消息'
+                  : '当前无法在此群聊发送消息',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),

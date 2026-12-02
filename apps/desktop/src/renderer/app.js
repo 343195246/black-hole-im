@@ -1531,6 +1531,7 @@ function groupManager(group) {
 }
 
 function groupCanSend(group) {
+  if (group?.type === 'CHANNEL' && group.publishing_paused) return false;
   return groupManager(group) || group?.role === 'MEMBER' && group.type === 'GROUP' && group.members_can_send === true;
 }
 
@@ -1995,6 +1996,7 @@ function updateThreadRoom() {
     blocked.textContent = conversation.roomPermissionsPending ? '正在核对会话权限…' :
       !(state.mode.fixtures || state.mode.signedDevices) ? '此版本未启用消息发送。' :
       !state.mode.fixtures && !encrypted && conversation.encryption_mode === 'E2EE' ? '此设备尚未配置会话加密协议。' :
+      conversation.type === 'CHANNEL' && conversation.publishing_paused ? '此频道已暂停发布。' :
       conversation.type === 'CHANNEL' ? '你可以阅读此频道的消息。' : '当前无法在此会话发送消息。';
   }
   if (!sendingAllowed && !conversation?.roomPermissionsPending) clearVoiceComposer();

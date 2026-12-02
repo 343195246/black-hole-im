@@ -22,6 +22,7 @@ import { MlsRelay, MlsRelayModule, commitInput, mlsMessageInput } from './mls-re
 import { Groups, GroupsModule } from './groups.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
 import { NodeAccounts } from './node-accounts.js';
+import { NodeChannels } from './node-channels.js';
 import { packageInput, packageTargets } from './key-packages.js';
 import { PushModule, PushRegistration } from './push.js';
 import { Reports, ReportsModule } from './reports.js';
@@ -694,10 +695,20 @@ const nodeUserInput = fields({
   account_enabled: permissionFlag, can_create_groups: permissionFlag, can_create_channels: permissionFlag,
 });
 const nodeCallsInput = fields({ calls_allowed: strictBoolean });
+const channelText = (value: unknown) => {
+  if (typeof value !== 'string') throw invalid();
+  return value;
+};
+const optionalChannelText = (value: unknown) => value === undefined ? undefined : channelText(value);
+const createChannelInput = fields({ name: channelText, description: optionalChannelText, owner_id: channelText });
+const updateChannelInput = fields({
+  name: optionalChannelText, description: optionalChannelText, public_name: optionalChannelText,
+  join_approval: permissionFlag, publishing_paused: permissionFlag,
+});
 
 @Controller('v1/admin/node')
 class NodeAdminController {
-  constructor(private readonly admin: ServiceConfigAdmin, private readonly accounts: NodeAccounts,
+  constructor(private readonly admin: ServiceConfigAdmin, private readonly accounts: NodeAccounts, private readonly channels: NodeChannels,
     private readonly calls: Calls) {}
 
   private authorize(req: Request, query: URLSearchParams, allowed: string[] = []) {
@@ -720,6 +731,27 @@ class NodeAdminController {
     const actor = this.authorize(req, query);
     if (Object.values(body).every(value => value === undefined)) throw invalid();
     return this.accounts.patch(id, body, actor);
+  }
+
+  @Get('channels')
+  listChannels(@Req() req: Request, @QueryParams() query: URLSearchParams) {
+    this.authorize(req, query, ['search', 'after', 'limit']);
+    return this.channels.list(query.get('search') ?? '', query.get('after') ?? '', pageLimit(query));
+  }
+
+  @Post('channels')
+  createChannel(@Req() req: Request, @QueryParams() query: URLSearchParams,
+    @JsonBody(createChannelInput) body: ReturnType<typeof createChannelInput>) {
+    const actor = this.authorize(req, query);
+    return this.channels.create(body, actor);
+  }
+
+  @Patch('channels/:id')
+  updateChannel(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
+    @JsonBody(updateChannelInput) body: ReturnType<typeof updateChannelInput>) {
+    const actor = this.authorize(req, query);
+    if (Object.values(body).every(value => value === undefined)) throw invalid();
+    return this.channels.patch(id, body, actor);
   }
 
   @Get('calls')
@@ -913,7 +945,7 @@ class CallsController {
   imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule, MlsRelayModule],
   controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, MlsController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, NodeAdminController, AdminAuthController, AdminController, CallsController, StatusController],
   providers: [
-    NodeAccounts,
+    NodeAccounts, NodeChannels,
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },
   ],

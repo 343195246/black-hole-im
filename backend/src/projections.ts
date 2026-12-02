@@ -118,10 +118,12 @@ export async function messageHistory(q: Queryable, app: string, p: Principal, id
 
 export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number, target: string | null = null) {
   const { rows } = await q.query(`
-    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,
+    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,g.publishing_paused,
     CASE WHEN EXISTS (SELECT 1 FROM im.messages pin WHERE pin.app_id=c.app_id AND pin.id=g.pinned_message_id AND pin.seq>=membership.from_seq)
       THEN g.pinned_message_id END AS pinned_message_id,
-    (c.kind='DIRECT' OR (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1') AND (gm.role IN ('OWNER','ADMIN') OR c.kind='GROUP' AND g.members_can_send)) AS can_send,
+    (c.kind='DIRECT' OR (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1')
+      AND (c.kind<>'CHANNEL' OR NOT g.publishing_paused)
+      AND (gm.role IN ('OWNER','ADMIN') OR c.kind='GROUP' AND g.members_can_send)) AS can_send,
     CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
     CASE WHEN c.kind='DIRECT' OR c.last_seq>=membership.from_seq THEN c.last_seq ELSE 0 END AS last_visible_seq,
     u.read_through_seq,u.pinned,u.muted,
@@ -136,8 +138,9 @@ export async function conversationList(q: Queryable, app: string, user: string, 
     WHERE c.app_id=$1 AND c.id>$3 AND ($5::text IS NULL OR c.id=$5) AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members member
       WHERE member.app_id=c.app_id AND member.group_id=c.group_id AND member.user_id=$2 AND member.state='ACTIVE'))
     ORDER BY c.id LIMIT $4`, [app, user, after, limit, target]);
-  return rows.map(({ peer_user_id, group_id, group_name, crypto_protocol, ...row }) => ({
+  return rows.map(({ peer_user_id, group_id, group_name, crypto_protocol, publishing_paused, ...row }) => ({
     ...row, ...(crypto_protocol && { crypto_protocol }), ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
+    ...(row.type === 'CHANNEL' && { publishing_paused }),
     unread_count: Number(row.unread_count),
   }));
 }

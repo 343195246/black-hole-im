@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { fail, first, required, type Principal, type Queryable } from './core.js';
+import type { ConversationAccess } from './room-access.js';
 import type { Social } from './social.js';
 
 export type MlsMember = {
@@ -8,12 +9,14 @@ export type MlsMember = {
 
 export async function loadMlsState(q: Queryable, app: string, p: Principal, id: string, social: Social) {
   const room = await required<{
-    kind: string; group_id: string | null; user_low_id: string; user_high_id: string; mls_creator: string;
-    last_position: string; target_version: string; minimum_position: string; members_can_send: boolean; role: string; membership_state: string;
+    kind: ConversationAccess['kind']; group_id: string | null; user_low_id: string; user_high_id: string; mls_creator: string | null;
+    last_position: string; target_version: string; minimum_position: string; members_can_send: boolean; publishing_paused: boolean;
+    role: NonNullable<ConversationAccess['role']>; membership_state: string;
   }>(q, `SELECT c.kind,c.group_id,c.user_low_id,c.user_high_id,c.mls_creator,c.mls_position AS last_position,
     coalesce(g.target_membership_version,c.device_set_version) AS target_version,
     coalesce(m.mls_from_position,0) AS minimum_position,coalesce(g.members_can_send,true) AS members_can_send,
-    coalesce(m.role,'MEMBER') AS role,coalesce(m.state,'ACTIVE') AS membership_state FROM im.conversations c
+    coalesce(g.publishing_paused,false) AS publishing_paused,coalesce(m.role,'MEMBER') AS role,
+    coalesce(m.state,'ACTIVE') AS membership_state FROM im.conversations c
     LEFT JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
     LEFT JOIN im.group_members m ON m.app_id=c.app_id AND m.group_id=c.group_id AND m.user_id=$3
     WHERE c.app_id=$1 AND c.id=$2 AND c.crypto_protocol='MLS_1' AND
@@ -32,9 +35,12 @@ export async function loadMlsState(q: Queryable, app: string, p: Principal, id: 
     'SELECT epoch,roster_version,device_ids,roster FROM im.mls_epochs WHERE app_id=$1 AND conversation_id=$2 ORDER BY epoch DESC LIMIT 1', [app, id]);
   const roster_version = createHash('sha256').update(JSON.stringify([id, room.target_version, room.members_can_send, roster])).digest('hex');
   const eligible = roster.filter(m => room.kind === 'DIRECT' || m.role !== 'MEMBER');
-  const creator = eligible.find(m => m.device_id === room.mls_creator) ?? eligible[0];
+  const creator = room.mls_creator === null
+    ? eligible.find(m => m.role === 'OWNER')
+    : eligible.find(m => m.device_id === room.mls_creator) ?? eligible[0];
   const canCommit = last ? eligible.some(m => m.device_id === p.device_id) &&
-    last.roster.some(m => m.device_id === p.device_id && (room.kind === 'DIRECT' || m.role !== 'MEMBER')) : creator?.device_id === p.device_id;
+    last.roster.some(m => m.device_id === p.device_id && (room.kind === 'DIRECT' || m.role !== 'MEMBER')) :
+    room.membership_state === 'ACTIVE' && creator?.device_id === p.device_id;
   return {
     roster, roster_version, can_commit: canCommit, committed_devices: last?.device_ids ?? [], committed_version: last?.roster_version ?? null,
     epoch: last?.epoch ?? -1, bootstrap_device_id: creator?.device_id ?? null, ...room

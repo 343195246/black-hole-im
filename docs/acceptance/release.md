@@ -58,6 +58,7 @@
 | --- | --- |
 | [私有实例与账号](../../tests/integration/self-hosted.test.mjs) | 公开、持钥连接和邀请码，REST、WebSocket、已批准设备和媒体入口 |
 | [节点管理](../../tests/integration/node-admin.test.mjs) | 两个后端共用测试库时分别管理账号和通话，验证管理员会话、同源及 CSRF 校验、账号停用、单项建房权限和关闭本节点的通话 |
+| [节点频道管理](../../tests/integration/node-admin.test.mjs) | 管理员代建加密频道、公开名与加入审批、搜索分页、暂停及恢复发布，同名频道在两个节点互不影响 |
 | [通话关停与媒体清理](../../tests/integration/call-policy-media.test.mjs) | 已发媒体令牌停止准入，媒体控制面删除失败后跨服务重启重试，其他节点房间保留 |
 | [MLS 跨设备回归](../../tests/integration/mls.test.mjs) | 三类会话与 OpenAPI 响应、单条消息损坏、成员提交验证、分批领取和重启恢复 |
 | [Flutter 与桌面端互通](../../apps/mobile/test/hosted_chat_live.dart) | 本机 HTTPS、设备指纹、MLS 双向收发及对端已读状态 |

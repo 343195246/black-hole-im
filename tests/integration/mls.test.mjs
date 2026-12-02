@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,8 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.IM_DATABASE_URL).hostname)
   );
   const app = 'native-mls-' + randomUUID();
+  const adminPassword = randomUUID();
+  const bcrypt = createRequire(new URL('../../backend/package.json', import.meta.url))('bcryptjs');
   const env = {
     ...process.env,
     IM_APP_ID: app,
@@ -30,6 +33,10 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
     IM_DEV_FIXTURES: '1',
     IM_SIGNING_KEY: randomUUID(),
     IM_DEV_SMS_CODE: '012345',
+    IM_SERVICE_ADMIN_USER: 'node-operator',
+    IM_SERVICE_ADMIN_PASSWORD_HASH: await bcrypt.hash(adminPassword, 10),
+    IM_SERVICE_CONFIG_KEY: randomBytes(32).toString('base64'),
+    IM_SERVICE_ADMIN_ORIGIN: '',
   };
   const server = spawn(process.execPath, ['dist/main.js', '--local-strict'], {
     cwd: fileURLToPath(new URL('../../backend/', import.meta.url)),
@@ -345,6 +352,52 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       );
     }
   }
+  await t.test('node-provisioned channel keeps MLS membership and history during a publication pause', async () => {
+    const login = await fetch(url + '/v1/admin/service-configuration/session', {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ username: env.IM_SERVICE_ADMIN_USER, password: adminPassword }),
+    });
+    assert.equal(login.status, 200);
+    const headers = { origin: url, 'content-type': 'application/json', cookie: login.headers.get('set-cookie').split(';')[0],
+      'x-csrf-token': (await login.json()).data.csrf_token };
+    async function manage(method, suffix, body) {
+      const response = await fetch(url + '/v1/admin/node/channels' + suffix, { method, headers, body: JSON.stringify(body) });
+      assert.equal(response.status, method === 'POST' ? 201 : 200);
+      return (await response.json()).data;
+    }
+    const room = await manage('POST', '', { name: 'Provisioned', owner_id: alice.userId });
+    const id = room.conversation_id;
+    const change = (paused) => manage('PATCH', '/' + room.group_id, { publishing_paused: paused });
+    const base = '/v1/conversations/' + id;
+    const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', { user_id: bob.userId });
+    await bob.request('POST', '/v1/group-invites/' + invite.invite_id + '/decision', { decision: 'ACCEPT' });
+    const initial = await bob.request('GET', base + '/mls/state');
+    assert.equal(initial.bootstrap_device_id, alice.deviceId);
+    assert.equal(initial.can_commit, false);
+    assert.equal(initial.epoch, -1);
+    for (const client of [alice, bob]) {
+      const reviewed = await client.run('unverified', { conversationId: id });
+      if (reviewed.length) await client.run('trust', { conversationId: id, reviewed });
+    }
+    const published = { conversationId: id, message: 'before pause', clientId: randomUUID() };
+    await alice.run('sendText', published);
+    await change(true);
+    const summary = (await alice.request('GET', '/v1/conversations')).items.find(row => row.conversation_id === id);
+    assert.equal(summary.can_send, false);
+    assert.equal(summary.publishing_paused, true);
+    const before = (await bob.request('GET', base + '/mls/updates?after=0')).items.find(row => row.request_id === published.clientId);
+    assert.equal(await bob.run('readText', { conversationId: id, message: before }), published.message);
+    await alice.request('PUT', '/v1/groups/' + room.group_id + '/members/' + bob.userId + '/role', { role: 'ADMIN' });
+    await alice.run('prepare', { conversationId: id });
+    const args = { conversationId: id, message: 'after resume', clientId: randomUUID() };
+    await assert.rejects(alice.run('sendText', args), { code: 'FORBIDDEN' });
+    await assert.rejects(bob.run('sendText', { ...args, clientId: randomUUID() }), { code: 'FORBIDDEN' });
+    assert.equal((await alice.request('GET', base + '/messages')).items.length, 1);
+    await change(false);
+    await alice.run('sendText', args);
+    const after = (await bob.request('GET', base + '/mls/updates?after=' + before.position)).items.find(row => row.request_id === args.clientId);
+    assert.equal(await bob.run('readText', { conversationId: id, message: after }), args.message);
+  });
   await t.test('201 offline additions use two durable claims and one MLS transition', async () => {
     const { conversation_id: id, group_id: groupId } = await alice.request('POST', '/v1/groups', {
       type: 'GROUP',

@@ -21,6 +21,17 @@ const roomPreview = `SELECT g.id AS group_id,g.name,g.description,g.full_history
   FROM im.groups g JOIN im.conversations c ON c.app_id=g.app_id AND c.group_id=g.id
   WHERE g.app_id=$1 AND (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1')`;
 
+export function roomName(value: string) {
+  const name = value.trim();
+  if (!name || name.includes('\0') || [...name].length > 80) throw invalid();
+  return name;
+}
+
+export function roomDescription(value: string) {
+  if (value.includes('\0') || [...value].length > 500) throw invalid();
+  return value;
+}
+
 @Injectable()
 export class Groups {
   constructor(private readonly db: Database, private readonly config: FixtureConfig, private readonly identity: Identity,
@@ -48,6 +59,15 @@ export class Groups {
     await this.sync.emit(q, 'group.updated', group, {
       group_id: group, membership_version: state.membership_version, crypto_state: state.crypto_state, visible: true,
     }, ...rows.map(row => row.user_id));
+    return rows;
+  }
+
+  async notifyRoomChange(q: Queryable, group: string, conversation: string) {
+    const members = await this.event(q, group);
+    for (const { user_id } of members) {
+      const [summary] = await conversationList(q, this.app, user_id, '', 1, conversation);
+      await this.sync.emit(q, 'conversation.updated', conversation, { conversation_id: conversation, visible: true, conversation: summary }, user_id);
+    }
   }
 
   private async reserve(q: Queryable, group: string, user: string) {
@@ -70,44 +90,50 @@ export class Groups {
     await this.event(q, group);
   }
 
-  async create(p: Principal, name: string, description: string, requestedMode?: string, kind = 'GROUP', protocol?: string) {
+  create(p: Principal, name: string, description: string, requestedMode?: string, kind = 'GROUP', protocol?: string) {
+    return this.change(p, (q, user) =>
+      this.createRoom(q, user, p.device_id, { name, description, requestedMode, kind, protocol }));
+  }
+
+  async createRoom(q: Queryable, user: string, creatorDevice: string | null, options: {
+    name: string; description: string; requestedMode: string | undefined; kind: string; protocol?: string;
+  }) {
+    const { requestedMode, kind } = options;
+    let { protocol } = options;
     const mode = requestedMode ?? 'E2EE';
     if (this.config.production && requestedMode === undefined && protocol === undefined) protocol = 'MLS_1';
     const mls = protocol === 'MLS_1';
     if (protocol !== undefined && (!mls || mode !== 'E2EE')) throw invalid();
     if (mode === 'E2EE' && !mls && this.config.production) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Select a supported encryption protocol.');
-    name = name.trim();
-    if (!name || name.includes('\0') || description.includes('\0') || [...name].length > 80 || [...description].length > 500 ||
-        !(kind === 'GROUP' && ['CLOUD', 'E2EE'].includes(mode) || kind === 'CHANNEL' && (mode === 'CLOUD' || mls))) throw invalid();
-    return this.change(p, async (q, user) => {
-      const policy = await required<{ can_create_groups: boolean; can_create_channels: boolean }>(q,
-        'SELECT can_create_groups,can_create_channels FROM im.users WHERE app_id=$1 AND id=$2', [this.app, user]);
-      if (!(kind === 'CHANNEL' ? policy.can_create_channels : policy.can_create_groups)) throw forbidden();
-      const group = newId('grp');
-      const conversation = newId('conv');
-      const crypto = await required<{ membership_version: string; crypto_state: string }>(q,
-        `INSERT INTO im.groups(app_id,id,name,description,crypto_state,target_membership_version,full_history)
-        VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING membership_version,crypto_state`,
-        [this.app, group, name, description, mode === 'CLOUD' ? 'CLOUD' : 'REKEY_PENDING', mode === 'CLOUD' ? 0 : 1, kind === 'CHANNEL' && !mls]);
-      await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state)
-        VALUES($1,$2,$3,'OWNER','ACTIVE')`, [this.app, group, user]);
-      await q.query(`INSERT INTO im.conversations(app_id,id,kind,group_id,encryption_mode,crypto_protocol,mls_creator) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        [this.app, conversation, kind, group, mode, protocol, mls ? p.device_id : null]);
-      await q.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,1)',
-        [this.app, conversation, user]);
-      await q.query('INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id) VALUES($1,$2,$3)',
-        [this.app, conversation, user]);
-      await this.event(q, group);
-      const [summary] = await conversationList(q, this.app, user, '', 1, conversation);
-      await this.sync.emit(q, 'conversation.updated', conversation, { conversation_id: conversation, visible: true, conversation: summary }, user);
-      return { group_id: group, conversation_id: conversation, type: kind, encryption_mode: mode, ...(mls && { crypto_protocol: protocol }), ...crypto };
-    });
+    const name = roomName(options.name);
+    const description = roomDescription(options.description);
+    if (!(kind === 'GROUP' && ['CLOUD', 'E2EE'].includes(mode) || kind === 'CHANNEL' && (mode === 'CLOUD' || mls))) throw invalid();
+    const policy = await required<{ account_enabled: boolean; can_create_groups: boolean; can_create_channels: boolean }>(q,
+      'SELECT account_enabled,can_create_groups,can_create_channels FROM im.users WHERE app_id=$1 AND id=$2', [this.app, user]);
+    if (!policy.account_enabled || !(kind === 'CHANNEL' ? policy.can_create_channels : policy.can_create_groups)) throw forbidden();
+    const group = newId('grp');
+    const conversation = newId('conv');
+    const crypto = await required<{ membership_version: string; crypto_state: string }>(q,
+      `INSERT INTO im.groups(app_id,id,name,description,crypto_state,target_membership_version,full_history)
+      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING membership_version,crypto_state`,
+      [this.app, group, name, description, mode === 'CLOUD' ? 'CLOUD' : 'REKEY_PENDING', mode === 'CLOUD' ? 0 : 1, kind === 'CHANNEL' && !mls]);
+    await q.query(`INSERT INTO im.group_members(app_id,group_id,user_id,role,state)
+      VALUES($1,$2,$3,'OWNER','ACTIVE')`, [this.app, group, user]);
+    await q.query(`INSERT INTO im.conversations(app_id,id,kind,group_id,encryption_mode,crypto_protocol,mls_creator) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [this.app, conversation, kind, group, mode, protocol, mls ? creatorDevice : null]);
+    await q.query('INSERT INTO im.conversation_members(app_id,conversation_id,user_id,from_seq) VALUES($1,$2,$3,1)',
+      [this.app, conversation, user]);
+    await q.query('INSERT INTO im.conversation_user_state(app_id,conversation_id,user_id) VALUES($1,$2,$3)',
+      [this.app, conversation, user]);
+    await this.notifyRoomChange(q, group, conversation);
+    return { group_id: group, conversation_id: conversation, type: kind, encryption_mode: mode, ...(mls && { crypto_protocol: protocol }), ...crypto };
   }
 
   detail(p: Principal, group: string) {
     return required(this.db.pool, `
       SELECT g.id AS group_id,c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,g.name,g.description,m.role,m.user_id AS self_user_id,
         g.membership_version,g.crypto_state,g.full_history,g.public_name,g.members_can_send,g.slow_seconds,g.discussion_group_id,g.join_approval,g.avatar_png,
+        g.publishing_paused,
         (SELECT pin.id FROM im.messages pin JOIN im.conversation_members cm ON cm.app_id=pin.app_id AND cm.conversation_id=pin.conversation_id
           WHERE pin.app_id=g.app_id AND pin.id=g.pinned_message_id AND cm.user_id=$3 AND cm.to_seq IS NULL AND cm.from_seq<=pin.seq) AS pinned_message_id,
         (SELECT count(*)::integer FROM im.group_members WHERE app_id=g.app_id AND group_id=g.id AND state='ACTIVE') AS member_count
@@ -209,13 +235,21 @@ export class Groups {
     return this.change(p, async (q, user) => this.joinRoom(q, (await this.linkGroup(q, token)).group_id, user, false));
   }
 
+  async checkedPublicName(q: Queryable, group: string, value: string | undefined) {
+    const name = value?.trim().toLowerCase();
+    if (name && !publicName.test(name)) throw invalid();
+    if (name && await first(q, 'SELECT 1 FROM im.groups WHERE app_id=$1 AND public_name=$2 AND id<>$3', [this.app, name, group])) {
+      throw conflict('That public name is already used.');
+    }
+    return name;
+  }
+
   configure(p: Principal, group: string, patch: {
     full_history?: boolean | null; public_name?: string; members_can_send?: boolean | null; slow_seconds?: number;
     join_approval?: boolean | null; discussion_group_id?: string; avatar_png?: string;
   }) {
-    const name = patch.public_name?.trim().toLowerCase();
     validateAvatarPng(patch.avatar_png);
-    if (name && !publicName.test(name) || patch.slow_seconds !== undefined && (patch.slow_seconds < 0 || patch.slow_seconds > 3600)) throw invalid();
+    if (patch.slow_seconds !== undefined && (patch.slow_seconds < 0 || patch.slow_seconds > 3600)) throw invalid();
     return this.change(p, async (q, user) => {
       if ((await this.member(q, group, user)).role !== 'OWNER') throw forbidden();
       const room = await this.managedRoom(q, group, true);
@@ -226,7 +260,7 @@ export class Groups {
         const discussion = await this.managedRoom(q, patch.discussion_group_id);
         if (discussion.kind !== 'GROUP' || (await this.member(q, patch.discussion_group_id, user)).role !== 'OWNER') throw forbidden();
       }
-      if (name && await first(q, 'SELECT 1 FROM im.groups WHERE app_id=$1 AND public_name=$2 AND id<>$3', [this.app, name, group])) throw conflict('That public name is already used.');
+      const name = await this.checkedPublicName(q, group, patch.public_name);
       await q.query(`UPDATE im.groups SET full_history=COALESCE($3,full_history), public_name=CASE WHEN $4::text IS NULL THEN public_name ELSE NULLIF($4,'') END,
         members_can_send=COALESCE($5,members_can_send),slow_seconds=COALESCE($6,slow_seconds),join_approval=COALESCE($7,join_approval),
         discussion_group_id=CASE WHEN $8::text IS NULL THEN discussion_group_id ELSE NULLIF($8,'') END,

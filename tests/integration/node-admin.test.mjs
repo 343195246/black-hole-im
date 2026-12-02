@@ -16,7 +16,8 @@ async function startNode(t, database, mediaUrl, passwordHash) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(IM_|LIVEKIT_)/.test(key)));
   Object.assign(env, {
     IM_APP_ID: app, IM_DATABASE_URL: database, IM_ADDR: '127.0.0.1:0', IM_DEV_FIXTURES: '1',
-    IM_DEV_SMS_CODE: '012345', IM_SIGNING_KEY: randomUUID(), IM_SERVICE_ADMIN_USER: 'operator',
+    IM_DEV_SMS_CODE: '012345', IM_SIGNING_KEY: randomUUID(), IM_CLOUD_CONTENT_KEY: randomBytes(32).toString('hex'),
+    IM_SERVICE_ADMIN_USER: 'operator',
     IM_SERVICE_ADMIN_PASSWORD_HASH: passwordHash, IM_SERVICE_CONFIG_KEY: randomBytes(32).toString('base64'),
     IM_CALLS_URL: mediaUrl, LIVEKIT_API_KEY: 'test', LIVEKIT_API_SECRET: 'isolated-test-key-for-media-service',
   });
@@ -61,6 +62,84 @@ async function register(node, username, phone) {
   } });
   return { id: account.user_id, headers, refresh_token, password };
 }
+
+test('channel administration operates only on local channels and preserves published history', { timeout: 90000 }, async t => {
+  const database = process.env.IM_DATABASE_URL;
+  assert.ok(database && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname));
+  const password = randomUUID();
+  const hash = await bcrypt.hash(password, 10);
+  const [a, b] = await Promise.all([startNode(t, database, '', hash), startNode(t, database, '', hash)]);
+  const [adminA, adminB] = await Promise.all([signIn(a, password), signIn(b, password)]);
+  const [alice, bob] = await Promise.all([register(a, 'ChannelOwner', '+12025550122'), register(b, 'ChannelOwner', '+12025550122')]);
+  const path = 'admin/node/channels';
+  const data = (result) => result.data;
+  const create = (node, headers, owner, name, status = 201) =>
+    node.request(path, { method: 'POST', headers, body: { owner_id: owner.id, name }, status }).then(data);
+  const edit = (node, headers, id, body, status = 200) =>
+    node.request(path + '/' + id, { method: 'PATCH', headers, body, status }).then(data);
+  const list = (node, headers, suffix = '') => node.request(path + suffix, { headers }).then(data);
+  const clientRoom = (node, user, type) => node.request('groups', { method: 'POST', headers: user.headers,
+    body: { type, name: 'Local bulletin', encryption_mode: 'CLOUD' }, status: 201 }).then(data);
+
+  await a.request(path, { headers: alice.headers, status: 401 });
+  await a.request(path + '?app_id=' + b.app, { headers: adminA, status: 400 });
+  await b.request(path, { headers: adminA, status: 401 });
+  await create(a, { cookie: adminA.cookie }, alice, 'Missing CSRF', 403);
+  await create(a, adminA, bob, 'Foreign account', 404);
+  const setOwner = body => a.request('admin/node/users/' + alice.id, { method: 'PATCH', headers: adminA, body });
+  await setOwner({ can_create_channels: false });
+  await create(a, adminA, alice, 'Missing permission', 403);
+  await setOwner({ can_create_channels: true });
+  const channel = await create(a, adminA, alice, 'Bulletin');
+  assert.equal(channel.encryption_mode, 'E2EE');
+  assert.equal(channel.owner_id, alice.id);
+  assert.equal(channel.owner_username, 'ChannelOwner');
+  assert.equal(channel.member_count, 1);
+  assert.equal(channel.publishing_paused, false);
+  assert.equal((await a.request('groups/' + channel.group_id, { headers: alice.headers })).data.crypto_protocol, 'MLS_1');
+
+  const cloud = await clientRoom(a, alice, 'CHANNEL');
+  const group = await clientRoom(a, alice, 'GROUP');
+  const foreign = await clientRoom(b, bob, 'CHANNEL');
+  await edit(a, adminA, group.group_id, { publishing_paused: true }, 404);
+  await edit(a, adminA, foreign.group_id, { name: 'Wrong node' }, 404);
+  await edit(a, adminA, channel.group_id, { app_id: b.app, name: 'Wrong node' }, 400);
+  await edit(a, adminA, channel.group_id, { name: null }, 400);
+  await edit(a, adminA, channel.group_id, {}, 400);
+  await edit(a, { ...adminA, origin: 'https://other.example' }, channel.group_id, { name: 'Wrong origin' }, 403);
+  const page1 = await list(a, adminA, '?limit=1');
+  const page2 = await list(a, adminA, '?limit=1&after=' + page1.next_cursor);
+  assert.deepEqual([page1.items[0].group_id, page2.items[0].group_id].sort(), [cloud.group_id, channel.group_id].sort());
+  assert.equal(page2.next_cursor, null);
+  const alias = 'node_bulletin';
+  await edit(b, adminB, foreign.group_id, { public_name: alias });
+  const updated = await edit(a, adminA, channel.group_id, { name: 'Town news', description: 'Local notices', public_name: alias, join_approval: true });
+  assert.equal(updated.public_name, alias);
+  assert.deepEqual((await list(a, adminA, '?search=%40' + alias)).items, [updated]);
+  assert.deepEqual((await list(a, adminA, '?search=town')).items, [updated]);
+  assert.deepEqual((await list(a, adminA, '?search=' + channel.group_id)).items, [updated]);
+  const ownerView = (await a.request('groups/' + channel.group_id, { headers: alice.headers })).data;
+  assert.deepEqual([ownerView.name, ownerView.description, ownerView.join_approval], ['Town news', 'Local notices', true]);
+  await edit(a, adminA, cloud.group_id, { public_name: alias }, 409);
+  await edit(a, adminA, channel.group_id, { public_name: '' });
+  assert.deepEqual((await list(a, adminA, '?search=%40' + alias)).items, []);
+  assert.equal((await list(b, adminB, '?search=%40' + alias)).items[0].group_id, foreign.group_id);
+
+  const post = (node, user, room, content, status = 201) => node.request('messages', { method: 'POST', headers: user.headers, status,
+    body: { conversation_id: room.conversation_id, client_message_id: randomUUID(), protocol_version: 1,
+      encryption_mode: 'CLOUD', cloud_content: content } });
+  await post(a, alice, cloud, 'Before pause');
+  await edit(a, adminA, cloud.group_id, { publishing_paused: true });
+  await post(a, alice, cloud, 'During pause', 403);
+  const history = (await a.request('conversations/' + cloud.conversation_id + '/messages', { headers: alice.headers })).data.items;
+  assert.deepEqual(history.map(m => m.cloud_content), ['Before pause']);
+  await post(a, alice, group, 'Group still open');
+  await post(b, bob, foreign, 'Other node still open');
+  await edit(a, adminA, cloud.group_id, { publishing_paused: false });
+  await post(a, alice, cloud, 'After resume');
+  await setOwner({ account_enabled: false });
+  await create(a, adminA, alice, 'Disabled account', 403);
+});
 
 test('node administrator controls local accounts and active calls independently of another node', { timeout: 90000 }, async t => {
   const database = process.env.IM_DATABASE_URL;

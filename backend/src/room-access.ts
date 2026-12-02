@@ -5,7 +5,7 @@ export type ConversationAccess = {
   user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string;
   encryption_mode: 'CLOUD' | 'E2EE'; role: 'OWNER' | 'ADMIN' | 'MEMBER' | null;
   crypto_protocol: string | null;
-  members_can_send: boolean | null; slow_seconds: number | null;
+  members_can_send: boolean | null; publishing_paused: boolean | null; slow_seconds: number | null;
 };
 
 export const counterpart = (room: ConversationAccess, user: string) =>
@@ -13,7 +13,7 @@ export const counterpart = (room: ConversationAccess, user: string) =>
 
 export function conversationAccess(q: Queryable, app: string, p: Principal, id: string) {
   return required<ConversationAccess>(q, `SELECT c.id,c.kind,c.group_id,c.user_low_id,c.user_high_id,c.last_seq,
-    c.device_set_version,c.encryption_mode,c.crypto_protocol,m.role,g.members_can_send,g.slow_seconds FROM im.conversations c
+    c.device_set_version,c.encryption_mode,c.crypto_protocol,m.role,g.members_can_send,g.publishing_paused,g.slow_seconds FROM im.conversations c
     LEFT JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
     LEFT JOIN im.group_members m ON m.app_id=c.app_id AND m.group_id=c.group_id AND m.user_id=$3 AND m.state='ACTIVE'
     WHERE c.app_id=$1 AND c.id=$2 AND ((c.kind='DIRECT' AND $3 IN (c.user_low_id,c.user_high_id)) OR
@@ -22,8 +22,9 @@ export function conversationAccess(q: Queryable, app: string, p: Principal, id: 
           AND cm.user_id=$3 AND cm.to_seq IS NULL)))`, [app, id, p.user_id]);
 }
 
-export function assertRoomPublisher(room: ConversationAccess) {
-  if (room.role === 'MEMBER' && (room.kind === 'CHANNEL' || !room.members_can_send)) {
+export function assertRoomPublisher(room: Pick<ConversationAccess, 'kind' | 'role' | 'members_can_send' | 'publishing_paused'>) {
+  if ((room.kind === 'CHANNEL' && room.publishing_paused) ||
+    (room.role === 'MEMBER' && (room.kind === 'CHANNEL' || !room.members_can_send))) {
     throw fail(403, 'FORBIDDEN', 'Publishing is restricted in this conversation.');
   }
 }

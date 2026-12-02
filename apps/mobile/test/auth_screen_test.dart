@@ -497,6 +497,9 @@ class _GroupManagementApi extends _GroupApi {
 }
 
 class _ChannelApi extends _GroupApi {
+  _ChannelApi({this.paused = false});
+  final bool paused;
+
   @override
   Future<JsonObject> conversations(Session session, {String? page}) async => {
     'items': [
@@ -506,6 +509,8 @@ class _ChannelApi extends _GroupApi {
         'group_name': '发布频道',
         'type': 'CHANNEL',
         'encryption_mode': 'CLOUD',
+        'role': paused ? 'OWNER' : 'MEMBER',
+        'publishing_paused': paused,
         'can_send': false,
       },
     ],
@@ -517,7 +522,8 @@ class _ChannelApi extends _GroupApi {
     'name': '发布频道',
     'type': 'CHANNEL',
     'encryption_mode': 'CLOUD',
-    'role': 'MEMBER',
+    'role': paused ? 'OWNER' : 'MEMBER',
+    'publishing_paused': paused,
     'members_can_send': true,
     'self_user_id': 'self_user',
     'member_count': 2,
@@ -1313,6 +1319,30 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('消息 100'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
+  });
+
+  testWidgets('paused channel owner reads history without a publish composer', (
+    tester,
+  ) async {
+    await openAuth(tester, source: _ChannelApi(paused: true));
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发布频道'));
+    await tester.pumpAndSettle();
+    expect(find.text('此频道已暂停发布'), findsOneWidget);
+    expect(find.text('消息 100'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
+    await tester.tap(find.byTooltip('频道资料'));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('此频道已暂停发布'), findsOneWidget);
     expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
   });
 

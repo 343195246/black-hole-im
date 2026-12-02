@@ -81,6 +81,14 @@ const nodeUsers = [
 ].map(([user_id, username, display_name, account_enabled, can_create_groups, can_create_channels]) =>
   ({ user_id, username, display_name, account_enabled, can_create_groups, can_create_channels }));
 let callsAllowed = true;
+const nodeChannels = [
+  ['grp_announcements', '节点公告', 'announcements', 'aurora', 36, false, 'E2EE'],
+  ['grp_reading', '读书会通讯', null, 'bamboo', 12, false, 'E2EE'],
+  ['grp_archive', '活动回顾', 'events', 'morning', 28, true, 'CLOUD'],
+].map(([group_id, name, public_name, owner_username, member_count, publishing_paused, encryption_mode]) => ({
+  group_id, conversation_id: 'conv_' + group_id, name, description: '', public_name, join_approval: false,
+  publishing_paused, encryption_mode, owner_id: 'u_' + owner_username, owner_username, member_count,
+}));
 
 export const demoNodeAdmin = {
   async users(search, after) {
@@ -94,6 +102,33 @@ export const demoNodeAdmin = {
     if (!user) throw new ApiError(404);
     Object.assign(user, changes);
     return { ...user };
+  },
+  async channels(search, after) {
+    const query = search.trim().toLowerCase();
+    const matches = nodeChannels.filter(row => row.group_id > (after || '') && (!query || row.group_id === query ||
+      row.name.toLowerCase().includes(query) || row.public_name?.includes(query.replace(/^@/, ''))))
+      .sort((a, b) => a.group_id.localeCompare(b.group_id));
+    return { items: matches.slice(0, 25).map(row => ({ ...row })), next_cursor: matches.length > 25 ? matches[24].group_id : null };
+  },
+  async createChannel({ name, description = '', owner_id }) {
+    const owner = nodeUsers.find(user => user.user_id === owner_id);
+    if (!owner) throw new ApiError(404);
+    if (!owner.account_enabled || !owner.can_create_channels) throw new ApiError(403);
+    const id = 'demo' + (nodeChannels.length + 1);
+    const row = { group_id: 'grp_' + id, conversation_id: 'conv_' + id, name, description, public_name: null,
+      join_approval: false, publishing_paused: false, encryption_mode: 'E2EE', owner_id, owner_username: owner.username, member_count: 1 };
+    nodeChannels.push(row);
+    return { ...row };
+  },
+  async updateChannel(id, changes) {
+    const row = nodeChannels.find(item => item.group_id === id);
+    if (!row) throw new ApiError(404);
+    if (changes.public_name && nodeChannels.some(item => item.group_id !== id && item.public_name === changes.public_name)) {
+      throw new ApiError(409);
+    }
+    Object.assign(row, changes);
+    row.public_name ||= null;
+    return { ...row };
   },
   async calls() { return { calls_allowed: callsAllowed, media_configured: true, enabled: callsAllowed }; },
   async updateCalls(allowed) { callsAllowed = allowed; return this.calls(); },

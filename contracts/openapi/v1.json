@@ -2975,6 +2975,39 @@
         }
       }
     },
+    "/v1/admin/node/channels": {
+      "get": {
+        "operationId":"listNodeChannels","tags":["节点管理"],"summary":"分页搜索本节点频道",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[
+          {"name":"search","in":"query","schema":{"type":"string","maxLength":128}},
+          {"name":"after","in":"query","schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":50}}
+        ],
+        "responses":{
+          "200":{"description":"频道及下一页游标","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["items","next_cursor"],"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/NodeChannel"}},"next_cursor":{"type":["string","null"]}}}}}}}},
+          "400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"}
+        }
+      },
+      "post": {
+        "operationId":"createNodeChannel","tags":["节点管理"],"summary":"为本节点账号创建 MLS 加密频道",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["owner_id","name"],"additionalProperties":false,"properties":{"owner_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500}}}}}},
+        "responses":{"201":{"$ref":"#/components/responses/NodeChannelResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}
+      }
+    },
+    "/v1/admin/node/channels/{id}": {
+      "patch": {
+        "operationId":"updateNodeChannel","tags":["节点管理"],"summary":"修改本节点频道资料、加入审批或发布状态",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+          "name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500},"public_name":{"type":"string","description":"空字符串表示取消公开名"},"join_approval":{"type":"boolean"},"publishing_paused":{"type":"boolean"}
+        }}}}},
+        "responses":{"200":{"$ref":"#/components/responses/NodeChannelResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"}}
+      }
+    },
     "/v1/admin/node/calls": {
       "get": {
         "operationId":"getNodeCallSettings","tags":["节点管理"],"summary":"读取本节点音视频策略与媒体配置状态",
@@ -3265,6 +3298,7 @@
       "serviceConfigSession": {"type":"apiKey","in":"cookie","name":"im_service_config_session","description":"独立服务配置管理员会话。"}
     },
     "responses": {
+      "NodeChannelResult":{"description":"本节点保存后的频道资料","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/NodeChannel"}}}}}},
       "NodeCallSettings":{"description":"管理员策略、媒体服务是否已配置以及实际启用状态","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["calls_allowed","media_configured","enabled"],"properties":{"calls_allowed":{"type":"boolean"},"media_configured":{"type":"boolean"},"enabled":{"type":"boolean"}}}}}}}},
       "BadRequest": {"description":"参数或协议无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "UserProfile": {
@@ -3285,6 +3319,14 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "NodeChannel":{
+        "type":"object","required":["group_id","conversation_id","name","description","public_name","join_approval","publishing_paused","encryption_mode","owner_id","owner_username","member_count"],
+        "properties":{
+          "group_id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"description":{"type":"string"},
+          "public_name":{"type":["string","null"]},"join_approval":{"type":"boolean"},"publishing_paused":{"type":"boolean"},
+          "encryption_mode":{"enum":["CLOUD","E2EE"]},"owner_id":{"$ref":"#/components/schemas/Id"},"owner_username":{"type":"string"},"member_count":{"type":"integer","minimum":0}
+        }
+      },
       "NodeAccount":{"type":"object","required":["user_id","username","display_name","account_enabled","can_create_groups","can_create_channels"],"properties":{"user_id":{"$ref":"#/components/schemas/Id"},"username":{"type":"string"},"display_name":{"type":"string"},"account_enabled":{"type":"boolean"},"can_create_groups":{"type":"boolean"},"can_create_channels":{"type":"boolean"}}},
       "MlsMember": {
         "type": "object",
@@ -3568,6 +3610,7 @@
           "full_history": {"type":"boolean"},
           "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "members_can_send": {"type":"boolean"},
+          "publishing_paused": {"type":"boolean","description":"节点管理员已暂停此频道的新帖发布"},
           "slow_seconds": {"type":"integer","minimum":0,"maximum":3600},
           "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "join_approval": {"type":"boolean"},
@@ -3602,6 +3645,7 @@
           "type": {"type":"string","enum":["DIRECT","GROUP","CHANNEL"]},
           "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
           "can_send": {"type":"boolean"},
+          "publishing_paused": {"type":"boolean","description":"此频道已暂停发布时为 true"},
           "role": {"anyOf":[{"$ref":"#/components/schemas/Role"},{"type":"null"}]},
           "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},

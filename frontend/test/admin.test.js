@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { liveApi, nodeAdminApi } from '../src/api.js';
-import { createDemoApi } from '../src/demo.js';
+import { createDemoApi, demoNodeAdmin } from '../src/demo.js';
 
 test('demo review updates a report and isolates evidence by role and application', async () => {
   const api = createDemoApi();
@@ -41,12 +41,34 @@ test('node admin reads and writes use the local node and partial permission upda
   });
   await nodeAdminApi.users('test @', 'u_123');
   await nodeAdminApi.updateUser('u_123', { can_create_groups: false }, 'node-csrf');
+  await nodeAdminApi.channels('@news', 'grp_1');
+  await nodeAdminApi.createChannel({ name: '新频道', owner_id: 'u_123' }, 'node-csrf');
+  await nodeAdminApi.updateChannel('grp_1', { public_name: '', publishing_paused: true }, 'node-csrf');
   await nodeAdminApi.calls();
   await nodeAdminApi.updateCalls(false, 'node-csrf');
   assert.deepEqual(calls, [
     ['/v1/admin/node/users?limit=25&search=test+%40&after=u_123', 'GET', undefined, undefined],
     ['/v1/admin/node/users/u_123', 'PATCH', 'node-csrf', { can_create_groups: false }],
+    ['/v1/admin/node/channels?limit=25&search=%40news&after=grp_1', 'GET', undefined, undefined],
+    ['/v1/admin/node/channels', 'POST', 'node-csrf', { name: '新频道', owner_id: 'u_123' }],
+    ['/v1/admin/node/channels/grp_1', 'PATCH', 'node-csrf', { public_name: '', publishing_paused: true }],
     ['/v1/admin/node/calls', 'GET', undefined, undefined],
     ['/v1/admin/node/calls', 'PUT', 'node-csrf', { calls_allowed: false }],
   ]);
+});
+
+test('demo channels validate eligible owners and retain edits applied to one channel', async () => {
+  await assert.rejects(demoNodeAdmin.createChannel({ name: 'new', owner_id: 'u_bamboo' }), { status: 403 });
+  const created = await demoNodeAdmin.createChannel({ name: 'new', owner_id: 'u_aurora' });
+  assert.equal(created.encryption_mode, 'E2EE');
+  assert.equal(created.member_count, 1);
+  await assert.rejects(demoNodeAdmin.updateChannel(created.group_id, { public_name: 'announcements' }), { status: 409 });
+  await demoNodeAdmin.updateChannel(created.group_id, { name: '新刊', public_name: 'new_issue', join_approval: true, publishing_paused: true });
+  const found = await demoNodeAdmin.channels('@new_issue');
+  assert.equal(found.items[0].name, '新刊');
+  assert.equal(found.items[0].publishing_paused, true);
+  const reopened = await demoNodeAdmin.updateChannel(created.group_id, { public_name: '', publishing_paused: false });
+  assert.equal(reopened.public_name, null);
+  assert.equal(reopened.join_approval, true);
+  assert.equal((await demoNodeAdmin.channels('@new_issue')).items.length, 0);
 });

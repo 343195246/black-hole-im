@@ -36,7 +36,7 @@ const detail = ref(null);
 const evidence = ref(null);
 const decision = ref('');
 const note = ref('');
-const nodePages = { users: '用户管理', calls: '音视频通话', services: '服务配置' };
+const nodePages = { users: '用户管理', channels: '频道管理', calls: '音视频通话', services: '服务配置' };
 const initialPage = new URLSearchParams(location.search).get('section');
 const screen = ref(Object.hasOwn(nodePages, initialPage) ? initialPage : 'queue');
 const nodePage = computed(() => Object.hasOwn(nodePages, screen.value));
@@ -343,6 +343,7 @@ onMounted(() => {
         <button type="button" title="举报审核" :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" /><span>举报审核</span></button>
         <button type="button" title="权限与会话" :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" /><span>权限与会话</span></button>
         <button type="button" title="用户管理" :aria-current="screen === 'users' ? 'page' : undefined" @click="show('users')"><Icon name="users" /><span>用户管理</span></button>
+        <button type="button" title="频道管理" :aria-current="screen === 'channels' ? 'page' : undefined" @click="show('channels')"><Icon name="channel" /><span>频道管理</span></button>
         <button type="button" title="音视频通话" :aria-current="screen === 'calls' ? 'page' : undefined" @click="show('calls')"><Icon name="video" /><span>音视频通话</span></button>
         <button type="button" title="服务配置" :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" /><span>服务配置</span></button>
         <a href="/docs" title="接口文档" target="_blank" rel="noopener"><Icon name="book" /><span>接口文档</span><Icon class="admin-external" name="arrow" /></a>

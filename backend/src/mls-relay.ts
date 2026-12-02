@@ -8,6 +8,7 @@ import {
 import { Identity, IdentityModule } from './identity.js';
 import { array, bytes, fields, optional, string } from './input.js';
 import { loadMlsState } from './mls-state.js';
+import { assertRoomPublisher } from './room-access.js';
 import { conversationList } from './projections.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
@@ -131,10 +132,10 @@ export class MlsRelay {
       const hash = digest(JSON.stringify(['MESSAGE', req]));
       const previous = await this.prior(q, id, p, req.request_id, hash);
       if (previous) return previous;
+      assertRoomPublisher(s);
       if (s.epoch < 0 || req.epoch !== s.epoch || s.roster_version !== s.committed_version ||
         !sameSet(s.committed_devices, s.roster.map(m => m.device_id))) throw stale();
       if (s.kind === 'DIRECT' && !s.roster.some(m => m.user_id !== p.user_id)) throw stale();
-      if (s.kind !== 'DIRECT' && s.role === 'MEMBER' && (s.kind === 'CHANNEL' || !s.members_can_send)) throw forbidden();
       checkFrame(req.ciphertext, this.db.instanceId + '/' + id, s.epoch, true);
       if (req.attachment_ids.length > 10 || req.attachment_ids.some(a => !identifier.test(a))) throw invalid();
       const msg = newId('msg');

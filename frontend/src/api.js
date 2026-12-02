@@ -53,14 +53,18 @@ export const liveApi = {
 
 const configPath = '/v1/admin/service-configuration';
 const nodePath = '/v1/admin/node';
+function nodeList(resource, search, after, signal) {
+  const params = new URLSearchParams({ limit: '25' });
+  if (search) params.set('search', search);
+  if (after) params.set('after', after);
+  return request(nodePath + '/' + resource + '?' + params, { signal });
+}
 export const nodeAdminApi = {
-  users: (search, after, signal) => {
-    const params = new URLSearchParams({ limit: '25' });
-    if (search) params.set('search', search);
-    if (after) params.set('after', after);
-    return request(nodePath + '/users?' + params, { signal });
-  },
+  users: (search, after, signal) => nodeList('users', search, after, signal),
   updateUser: (id, changes, csrf) => request(nodePath + '/users/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),
+  channels: (search, after, signal) => nodeList('channels', search, after, signal),
+  createChannel: (body, csrf) => request(nodePath + '/channels', { method: 'POST', body, csrf }),
+  updateChannel: (id, changes, csrf) => request(nodePath + '/channels/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),
   calls: signal => request(nodePath + '/calls', { signal }),
   updateCalls: (allowed, csrf) => request(nodePath + '/calls', { method: 'PUT', body: { calls_allowed: allowed }, csrf }),
 };
