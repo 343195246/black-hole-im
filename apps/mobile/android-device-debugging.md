@@ -18,9 +18,11 @@ flutter run --debug -d $device --dart-define=IM_API_BASE_URL=http://127.0.0.1:80
 
 ## 打包、安装并启动
 
-在 `apps/mobile` 下执行，沿用上面的 `$device` 和端口转发。按需选择一组打包命令。
+打包只需进入含 `pubspec.yaml` 的移动端目录，可以在连接手机之前完成。下面的第一行也适用于刚打开的仓库根目录终端。安装时再用 `adb devices -l` 确认目标设备，并按上节设置 `$device` 和端口转发。
 
 ```powershell
+if (Test-Path .\apps\mobile\pubspec.yaml) { Set-Location .\apps\mobile }
+
 # Debug
 flutter build apk --debug --dart-define=IM_API_BASE_URL=http://127.0.0.1:8080 --dart-define=IM_DEV_FIXTURES=true
 if ($LASTEXITCODE -eq 0) { adb -s $device install -r build/app/outputs/flutter-apk/app-debug.apk }
