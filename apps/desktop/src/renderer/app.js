@@ -42,6 +42,9 @@ for (const kind of ['theme', 'skin']) {
 }
 
 const errors = {
+  MEDIA_SELECTION_INVALID: '每条消息可选择 1 至 9 张图片或视频。其他文件请单独发送。',
+  MEDIA_DOWNLOAD_FORBIDDEN: '此消息的来源会话已关闭媒体下载。',
+  MEDIA_SHARE_FORBIDDEN: '此消息的来源会话不允许转发到该会话。',
   INVALID_ENDPOINT: '请输入有效的 HTTPS 服务器地址。',
   INVALID_SERVER: '该地址未提供有效的服务器资料。',
   INSTANCE_CHANGED: '此地址的实例身份已变更。请核实服务器地址和身份后重新添加。',
@@ -1723,6 +1726,7 @@ function paintGroupIdentity(detail) {
 function updateGroupLock(view, key) {
   for (const control of groupDialog.querySelectorAll('[data-group-lock="' + CSS.escape(key) + '"]')) {
     control.setAttribute('aria-disabled', String(view.locks.has(key)));
+    if (control.type === 'checkbox') control.disabled = view.locks.has(key);
   }
 }
 
@@ -1835,6 +1839,32 @@ function renderGroupSettings(view) {
     if (current()) await loadGroupDetails(view);
   };
   const button = (label, perform) => groupButton(view, label, 'settings', perform);
+  const policy = node('fieldset', 'media-policy');
+  policy.append(node('legend', '', '媒体下载与转发'));
+  const targets = detail.media_share_targets ?? Object.keys(mediaDestinations);
+  function toggle(label, checked, save) {
+    const line = node('label');
+    const control = node('input');
+    control.type = 'checkbox';
+    control.dataset.groupLock = 'settings';
+    control.checked = checked;
+    control.onchange = () => {
+      const next = control.checked;
+      void groupAction(view, revision, 'settings', async current => {
+        try { await configure(save(next), current); }
+        catch (error) { control.checked = checked; throw error; }
+      }, 'group-feedback');
+    };
+    line.append(control, document.createTextNode(label));
+    policy.append(line);
+  }
+  toggle('允许下载到设备', detail.media_allow_download !== false, value => ({ media_allow_download: value }));
+  for (const [type, name] of Object.entries(mediaDestinations)) {
+    toggle('允许转发到' + name, targets.includes(type), allowed => ({
+      media_share_targets: Object.keys(mediaDestinations).filter(kind => kind === type ? allowed : targets.includes(kind)),
+    }));
+  }
+  management.append(policy);
   const avatar = node('input');
   avatar.type = 'file';
   avatar.accept = 'image/png';
@@ -2113,6 +2143,7 @@ function messageSummary(entry) {
   if (!entry) return '原消息不可用';
   if (entry.content_state === 'RECALLED') return '消息已撤回';
   if (entry.fixture_attachment) return entry.fixture_attachment.name || '附件消息';
+  if (entry.fixture_album) return entry.fixture_text || entry.fixture_album.length + ' 项媒体';
   return entry.fixture_text?.trim().replace(/\s+/g, ' ') || '消息内容不可用';
 }
 
@@ -2200,7 +2231,10 @@ async function loadHistory(older, background) {
       const previous = state.messages.get(item.message_id);
       if (previous?.content_state === 'RECALLED' && item.content_state !== 'RECALLED') continue;
       if (previous?.content_state !== item.content_state || previous?.fixture_text !== item.fixture_text ||
-          previous?.fixture_attachment?.id !== item.fixture_attachment?.id || !previous) {
+          previous?.fixture_attachment?.id !== item.fixture_attachment?.id ||
+          previous?.fixture_album?.length !== item.fixture_album?.length ||
+          previous?.media_allow_download !== item.media_allow_download ||
+          previous?.media_share_targets?.join() !== item.media_share_targets?.join() || !previous) {
         state.messages.set(item.message_id, item);
         changed = true;
       }
@@ -2265,10 +2299,46 @@ function closeMediaViewer() {
   updateInlinePlayback();
 }
 
+const mediaDestinations = { DIRECT: '个人', GROUP: '群组', CHANNEL: '频道' };
+const forwardRequests = new Map();
+
+function downloadAllowed(row) {
+  return state.selected?.media_allow_download !== false && row?.media_allow_download !== false;
+}
+
+function shareTargets(row) {
+  return Object.keys(mediaDestinations).filter(type =>
+    (!row.media_share_targets || row.media_share_targets.includes(type)) &&
+    (!state.selected.media_share_targets || state.selected.media_share_targets.includes(type)));
+}
+
+async function forwardMessage(row) {
+  const view = state.historyView;
+  const current = () => view === state.historyView;
+  const targetTypes = shareTargets(row);
+  const pages = await readDirectoryPages(pageToken => call('listGroups', { pageToken }), 'conversation_id',
+    new Map(), undefined, Infinity, current);
+  if (!pages || !current()) return;
+  const rooms = [...pages.items.values()].filter(room => targetTypes.includes(room.type) && !room.banned &&
+    !room.publishing_paused && room.can_send !== false && room.conversation_id !== state.selected.conversation_id);
+  if (!rooms.length) return feedback('thread-feedback', '暂无可接收这条媒体消息的会话。');
+  const destination = await roomInput('转发到会话', rooms[0].conversation_id, false, rooms.map(room => ({
+    group_id: room.conversation_id, group_name: mediaDestinations[room.type] + ' · ' + conversationLabel(room),
+  })));
+  if (!destination || !current()) return;
+  const room = rooms.find(room => room.conversation_id === destination);
+  const key = row.message_id + '|' + destination;
+  const clientId = forwardRequests.get(key) ?? crypto.randomUUID();
+  forwardRequests.set(key, clientId);
+  await call('forwardMedia', { messageId: row.message_id, conversationId: destination, clientId, encryptionMode: room.encryption_mode });
+  forwardRequests.delete(key);
+  if (current()) feedback('thread-feedback', '已转发至' + conversationLabel(room) + '。');
+}
+
 function gallery() {
-  return timelineRows
-    .filter(row => row.content_state !== 'RECALLED' && row.fixture_attachment?.preview)
-    .map(row => row.fixture_attachment);
+  return timelineRows.flatMap(row => row.content_state === 'RECALLED' ? [] :
+    (row.fixture_album ?? (row.fixture_attachment ? [row.fixture_attachment] : []))
+      .filter(item => item.preview).map(item => ({ ...item, messageId: row.message_id })));
 }
 
 function galleryOffset(delta) {
@@ -2281,6 +2351,7 @@ function updateViewerNavigation() {
   const focused = document.activeElement;
   element('previous-media').disabled = !galleryOffset(-1);
   element('next-media').disabled = !galleryOffset(1);
+  element('save-viewer-media').hidden = !downloadAllowed(state.messages.get(viewer?.messageId));
   if (focused?.disabled) element('close-attachment-preview').focus();
 }
 
@@ -2308,7 +2379,7 @@ function observeVideoBuffer(video, indicator) {
 async function openMedia(attachment) {
   releaseViewer();
   const version = viewerVersion;
-  viewer = { id: attachment.id };
+  viewer = { id: attachment.id, messageId: attachment.messageId };
   const dialog = element('attachment-preview');
   const surface = element('viewer-media');
   element('attachment-preview-title').textContent = attachment.name;
@@ -2404,16 +2475,18 @@ function posterUrl(poster) {
   return poster ? 'data:image/jpeg;base64,' + poster : '';
 }
 
-function captureVideoFrame(video) {
-  if (!video.videoWidth || !video.videoHeight) return;
+function captureMediaThumbnail(video) {
+  const width = video.videoWidth || video.naturalWidth;
+  const height = video.videoHeight || video.naturalHeight;
+  if (!width || !height) return;
   const canvas = node('canvas');
   const context = canvas.getContext('2d');
   if (!context) return;
   try {
     for (const size of [160, 112, 80, 56]) {
-      const scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
-      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const scale = Math.min(1, size / Math.max(width, height));
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
       const jpeg = canvas.toDataURL('image/jpeg', 0.63).split(',')[1];
       if (jpeg?.length <= 2400) return jpeg;
@@ -2436,7 +2509,7 @@ function extractPickedPoster(url) {
       resolve(poster);
     };
     const timeout = setTimeout(() => finish(), 3000);
-    video.addEventListener('loadeddata', () => finish(captureVideoFrame(video)), { once: true });
+    video.addEventListener('loadeddata', () => finish(captureMediaThumbnail(video)), { once: true });
     video.addEventListener('error', () => finish(), { once: true });
     video.src = url;
   });
@@ -2513,6 +2586,7 @@ function showImageThumbnail(cover, blob) {
   const url = URL.createObjectURL(blob);
   cover.dataset.thumbnailUrl = url;
   thumbnail.addEventListener('load', () => {
+    cover.querySelector('.album-placeholder')?.remove();
     sizeMediaCover(cover, thumbnail.naturalWidth, thumbnail.naturalHeight);
   }, { once: true });
   thumbnail.addEventListener('error', () => {
@@ -2623,7 +2697,7 @@ async function loadInlineVideo(player) {
       if (inlineVideos.get(cover) !== player) return;
       const id = cover.dataset.thumbnail;
       if (!cover.querySelector('.video-poster')) {
-        const poster = captureVideoFrame(video);
+        const poster = captureMediaThumbnail(video);
         if (poster) {
           recentVideoPosters.set(id, poster);
           if (recentVideoPosters.size > 16) recentVideoPosters.delete(recentVideoPosters.keys().next().value);
@@ -2698,7 +2772,9 @@ const attachmentDownloads = new Map();
 function syncDownloadRow(id, row = timeline.querySelector(`[data-attachment-id="${CSS.escape(id)}"]`)) {
   if (!row) return;
   const download = attachmentDownloads.get(id);
-  row.querySelector('.attachment-actions button').disabled = Boolean(download);
+  const button = row.querySelector('.attachment-actions button');
+  if (!button) return;
+  button.disabled = Boolean(download);
   const progress = row.querySelector('.transfer-progress');
   if (download?.progress) showTransfer(progress, download.progress);
   else progress.hidden = true;
@@ -2730,7 +2806,7 @@ window.blackhole?.onAttachmentProgress?.(event => {
   }
 });
 
-function addAttachment(item, attachment) {
+function addAttachment(item, attachment, row) {
   if (attachment.voiceDuration) {
     addVoiceMessage(item, attachment);
     return;
@@ -2764,7 +2840,7 @@ function addAttachment(item, attachment) {
   if (media) {
     const cover = node('button', 'media-cover');
     cover.type = 'button';
-    cover.addEventListener('click', () => void openMedia(attachment));
+    cover.addEventListener('click', () => void openMedia({ ...attachment, messageId: row.message_id }));
     cover.disabled = !attachment.preview;
     const title = (video ? '播放视频' : '查看图片') + '：' + attachment.name;
     cover.setAttribute('aria-label', title);
@@ -2778,9 +2854,16 @@ function addAttachment(item, attachment) {
       cover.append(buffer);
       cover.dataset.streaming = String(Boolean(attachment.streaming));
       showVideoPoster(cover, attachment.poster || recentVideoPosters.get(attachment.id));
+      if (row.fixture_album) cover.append(node('span', 'album-video-badge', '▶ 视频'));
     }
     card.prepend(cover);
-    if (attachment.inline) {
+    if (image && attachment.thumbnail) {
+      const image = node('img', 'media-thumbnail album-placeholder');
+      image.alt = '';
+      image.src = posterUrl(attachment.thumbnail);
+      cover.prepend(image);
+    }
+    if (attachment.inline && (!attachment.thumbnail || attachment.size <= 512000)) {
       cover.dataset.video = String(Boolean(video));
       thumbnailObserver.observe(cover);
     }
@@ -2799,6 +2882,7 @@ function addAttachment(item, attachment) {
     download.append(document.createTextNode(label));
   }
   controls.append(download);
+  controls.hidden = !downloadAllowed(row);
   if (!media) card.append(detail);
   card.append(controls, progress);
   item.append(card);
@@ -2872,7 +2956,8 @@ function rebuildOffsets() {
     const estimated = media ? Math.min(380, Math.max(0, timelineWidth - 40)) * 10 / 16 + 41
       : attachment ? 140 : 62;
     const dateHeight = rowDates.has(entry.message_id) ? 36 : 0;
-    rowOffsets.push(rowOffsets.at(-1) + (rowHeights.get(entry.message_id) ?? (estimated + dateHeight)));
+    const albumHeight = entry.fixture_album && Math.ceil(entry.fixture_album.length / (entry.fixture_album.length < 3 ? 2 : 3)) * 112 + 62;
+    rowOffsets.push(rowOffsets.at(-1) + (rowHeights.get(entry.message_id) ?? ((albumHeight || estimated) + dateHeight)));
   }
 }
 
@@ -2934,7 +3019,8 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
   let anchorRow = null;
   for (let index = start; index < end; index++) {
     const entry = timelineRows[index];
-    const attachment = entry.fixture_attachment;
+    const album = entry.content_state !== 'RECALLED' && entry.fixture_album;
+    const attachment = entry.content_state !== 'RECALLED' && entry.fixture_attachment;
       const content = entry.content_state === 'RECALLED' ? '此消息已撤回。' :
         (entry.fixture_text ?? errors[entry.crypto_error] ?? '此设备无法读取消息内容。');
     const receipt = entry.content_state === 'RECALLED' ? '' :
@@ -2942,7 +3028,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
     const dateLabel = rowDates.get(entry.message_id);
     const quote = entry.reply_message_id && state.messages.get(entry.reply_message_id);
     const quoteSummary = quote ? messageSummary(quote) : '';
-    const presentation = JSON.stringify([content, attachment, receipt, entry.edited_at, entry.reply_message_id,
+    const presentation = JSON.stringify([content, attachment, album, downloadAllowed(entry), shareTargets(entry), receipt, entry.edited_at, entry.reply_message_id,
       entry.committed_at, entry.sender_username, entry.is_own, quoteSummary,
       state.selected.role, state.selected.discussion_group_id, state.selected.pinned_message_id,
       state.selected.roomPermissionsPending, sendingAllowed]);
@@ -2979,7 +3065,20 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       }
       const voice = attachment?.voiceDuration && existing.get(entry.message_id)?.querySelector('.voice-message');
       if (voice && voice.dataset.attachmentId === attachment.id) item.append(voice);
-      else if (attachment) addAttachment(item, attachment);
+      else if (attachment) addAttachment(item, attachment, entry);
+      const albumBubble = album && node('div', 'message-album');
+      if (albumBubble) {
+        const grid = node('div', 'album-grid');
+        grid.dataset.count = album.length;
+        for (const media of album) {
+          const tile = node('div', 'album-tile');
+          addAttachment(tile, media, entry);
+          grid.append(tile);
+        }
+        albumBubble.append(grid);
+        if (entry.fixture_text) albumBubble.append(node('p', 'album-caption', entry.fixture_text));
+        item.append(albumBubble);
+      }
       const footer = node('div', 'message-footer');
       const menu = node('details', 'message-menu');
       const summary = node('summary', '', '···');
@@ -2996,12 +3095,15 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       const actions = node('div', 'row-actions');
       const generation = state.historyView;
       const manager = !state.selected.roomPermissionsPending && groupManager(state.selected);
+      if ((album || attachment) && shareTargets(entry).length) {
+        actions.append(makeButton('转发媒体', () => forwardMessage(entry), 'thread-feedback'));
+      }
       if ((own || manager) && entry.content_state !== 'RECALLED') {
         actions.append(makeButton('撤回', async () => {
           if (!await confirmAction('撤回该消息？', { label: '撤回', destructive: true })) return;
           await call('recallMessage', { messageId: entry.message_id, conversationId: entry.conversation_id });
           if (generation !== state.historyView) return;
-          state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_attachment: undefined });
+          state.messages.set(entry.message_id, { ...entry, content_state: 'RECALLED', fixture_text: undefined, fixture_attachment: undefined, fixture_album: undefined });
           paintHistory(false);
         }, 'thread-feedback'));
       }
@@ -3032,7 +3134,7 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
           await call('room', { operation: 'pin', target: thread.group_id, body: { message_id: pinned ? '' : entry.message_id } });
           if (state.selected === thread) await refreshRoomThread(thread.group_id);
         }, 'thread-feedback'));
-        if (manager && sendingAllowed && state.selected.type === 'CHANNEL' && !attachment) actions.append(makeButton('编辑帖子', async () => {
+        if (manager && sendingAllowed && state.selected.type === 'CHANNEL' && !attachment && !album) actions.append(makeButton('编辑帖子', async () => {
           const thread = state.selected;
           const value = await roomInput('编辑帖子', content);
           if (value?.trim() && state.historyView === generation && state.selected === thread &&
@@ -3051,7 +3153,8 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
       actions.append(makeButton('举报', async () => openReport('MESSAGE', entry.message_id, '消息 #' + entry.seq),
         'thread-feedback'));
       menu.append(actions);
-      if (attachment) item.append(footer);
+      if (albumBubble) albumBubble.append(footer);
+      else if (attachment) item.append(footer);
       else {
         const bubble = node('div', 'text-message');
         bubble.append(node('p', 'message-bubble', content), footer);
@@ -3181,7 +3284,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       }
       const row = selected && state.messages.get(data.message_id);
       if (row) {
-        state.messages.set(data.message_id, { ...row, content_state: 'RECALLED', fixture_attachment: undefined });
+        state.messages.set(data.message_id, { ...row, content_state: 'RECALLED', fixture_text: undefined, fixture_attachment: undefined, fixture_album: undefined });
         changed = true;
       }
     } else if (item.event === 'message.delivered') {
@@ -4330,6 +4433,84 @@ submit('composer', 'thread-feedback', async () => {
   }
 });
 
+function confirmPickedMedia(picked, initialCaption, send) {
+  const dialog = element('album-compose');
+  const grid = element('album-picked');
+  const caption = element('album-caption');
+  const cancel = element('album-cancel');
+  const confirm = element('album-send');
+  const files = [...picked.files];
+  const previews = new Map();
+  caption.value = initialCaption;
+  feedback('album-feedback');
+  grid.replaceChildren();
+  let busy = false;
+  let locked = false;
+  const sync = () => {
+    grid.dataset.count = files.length;
+    element('album-count').textContent = files.length + ' / 9';
+    confirm.disabled = busy || !files.length;
+    cancel.disabled = busy;
+    caption.readOnly = busy || locked;
+    for (const button of grid.querySelectorAll('button')) button.disabled = busy || locked;
+  };
+  for (const file of files) {
+    const tile = node('div', 'picked-tile');
+    const video = file.type.startsWith('video/');
+    const media = node(video ? 'video' : 'img');
+    if (video) { media.preload = 'metadata'; media.muted = true; }
+    else media.alt = file.name;
+    media.src = file.url;
+    previews.set(file.index, media);
+    tile.append(media);
+    if (video) tile.append(node('span', 'picked-video', '视频'));
+    const remove = node('button', 'picked-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', '移除 ' + file.name);
+    remove.onclick = () => {
+      files.splice(files.indexOf(file), 1);
+      previews.delete(file.index);
+      tile.remove();
+      sync();
+    };
+    tile.append(remove);
+    grid.append(tile);
+  }
+  sync();
+  dialog.returnValue = 'cancel';
+  dialog.showModal();
+  const preventBusyClose = event => { if (busy) event.preventDefault(); };
+  dialog.addEventListener('cancel', preventBusyClose);
+  cancel.onclick = () => dialog.close('cancel');
+  confirm.onclick = async () => {
+    if (busy || !files.length) return;
+    busy = true;
+    sync();
+    feedback('album-feedback', '正在发送媒体…');
+    try {
+      const items = [];
+      for (const file of files) {
+        const preview = previews.get(file.index);
+        const poster = file.type.startsWith('video/') ? await extractPickedPoster(file.url) :
+          (await preview.decode().then(() => captureMediaThumbnail(preview), () => undefined));
+        items.push({ index: file.index, poster });
+      }
+      if (!dialog.open) return;
+      await send(items, caption.value);
+      dialog.close('sent');
+    } catch (error) {
+      locked = true;
+      feedback('album-feedback', errors[error.message] ?? '发送未完成，请重试。', true);
+    } finally { busy = false; sync(); }
+  };
+  return new Promise(resolve => dialog.addEventListener('close', () => {
+    dialog.removeEventListener('cancel', preventBusyClose);
+    cancel.onclick = confirm.onclick = null;
+    grid.replaceChildren();
+    resolve(dialog.returnValue === 'sent');
+  }, { once: true }));
+}
+
 click('send-attachment', 'thread-feedback', async () => {
   if (!state.selected || !sendingAllowed) return;
   const selected = state.selected;
@@ -4337,16 +4518,30 @@ click('send-attachment', 'thread-feedback', async () => {
   const room = draftRoom(selected);
   const replyTo = selected.reply_to || state.replyTo;
   const topicId = selected.topic_id || state.replyTopic;
+  const input = element('message');
+  const original = input.value;
+  let picked;
   try {
-    const picked = await call('pickAttachment', room);
-    if (!picked) return;
-    const poster = await extractPickedPoster(picked.videoUrl);
-    if (await call('sendAttachment', { ...room, token: picked.token, poster, encryptionMode: selected.encryption_mode, replyTo, topicId }) &&
-        state.selected === selected) {
+    picked = await call('pickAttachment', room);
+    if (!picked || state.selected !== selected) return;
+    const send = (items, caption) => {
+      if (state.selected !== selected || !sendingAllowed) throw new Error('FORBIDDEN');
+      return call('sendAttachment', { ...room, token: picked.token, items, caption, encryptionMode: selected.encryption_mode, replyTo, topicId });
+    };
+    const media = picked.files?.every(file => file.type);
+    const sent = media ? await confirmPickedMedia(picked, original, send) :
+      await send(picked.files?.map(file => ({ index: file.index })), '');
+    if (sent && state.selected === selected) {
+      if (media && original === input.value) {
+        input.value = '';
+        state.drafts.delete(draftKey(selected));
+        syncComposeActions();
+      }
       setReply(null);
       await refreshHistory();
     }
   } finally {
+    if (picked?.token) void call('discardPickedAttachment', picked.token).catch(() => {});
     if (state.selected?.conversation_id === conversation) element('attachment-upload-progress').hidden = true;
   }
 });

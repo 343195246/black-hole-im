@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:black_hole_im/api/fixture_attachment.dart';
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/attachment_message.dart';
+import 'package:black_hole_im/media_album.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -23,6 +24,7 @@ class _PreviewApi extends ImApi {
     FixtureAttachment attachment, {
     AttachmentProgress? onProgress,
     HttpClient? transport,
+    bool export = false,
   }) {
     downloads.add(attachment.id);
     if (downloads.length == 1 && firstFailure != null) {
@@ -37,6 +39,60 @@ void main() {
   const session = Session('token', 'dev', DeviceStatus.active);
   final png = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=',
+  );
+  testWidgets(
+    'nine mixed previews fit in three rows and protected images open without a save action',
+    (tester) async {
+      final api = _PreviewApi();
+      addTearDown(api.close);
+      final playback = InlineVideoPlayback();
+      addTearDown(playback.dispose);
+      final items = List.generate(
+        9,
+        (i) => FixtureAttachment(
+          'id$i',
+          i.isEven ? 'a.png' : 'v.mp4',
+          900000,
+          i.isEven ? 'image/png' : 'video/mp4',
+          [],
+          [],
+          poster: png,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 260,
+                child: AlbumMessage(
+                  album: MediaAlbum('说明', items),
+                  api: api,
+                  session: session,
+                  allowDownload: false,
+                  playback: playback,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(AttachmentMessage), findsNWidgets(9));
+      expect(find.text('说明'), findsOneWidget);
+      Offset position(int i) => tester.getTopLeft(find.byKey(ValueKey('id$i')));
+      expect(position(0).dy, position(2).dy);
+      expect(position(3).dx, position(0).dx);
+      expect(position(8).dy, greaterThan(position(5).dy));
+      expect(api.downloads, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('id0')));
+      await tester.pump();
+      expect(api.downloads, ['id0']);
+      api.complete.complete(png);
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      expect(find.byTooltip('保存媒体'), findsNothing);
+    },
   );
   testWidgets(
     'media reports progress and opens an image viewer with pinch and swipe',

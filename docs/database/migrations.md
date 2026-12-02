@@ -43,6 +43,7 @@ npm --prefix backend run db:init
 | [0025 测试账号归档](../../backend/migrations/0025_test_account_archive.sql) | 为经核实的测试账号记录归档时间，约束归档账号必须停用。安装迁移时已有账号均保留原状态 |
 | [0026 会话撤销原因](../../backend/migrations/0026_session_revocation_reason.sql) | 记录因账号停用而失效的会话。仍在有效期内、且可由既有审计记录确认的历史会话也会标记，以便客户端提示停用原因 |
 | [0027 群组和频道封禁](../../backend/migrations/0027_room_moderation.sql) | 群组与频道共用暂停发布和封禁状态。已有房间默认未封禁，既有频道暂停状态保留。 |
+| [0028 媒体相册与转发](../../backend/migrations/0028_media_albums.sql) | 记录附件位置、群组和频道的下载与转发策略，以及目标消息到原始密文的引用。既有房间默认允许下载和全部三类转发。 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

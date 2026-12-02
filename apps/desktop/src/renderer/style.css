@@ -602,6 +602,42 @@ aside.call-notice { padding: 14px; border: 1px solid var(--control); border-radi
 .attachment-card[data-kind="media"] .attachment-actions button:hover:not(:disabled) { background: #332b36; }
 .attachment-card[data-kind="media"] .attachment-download-icon { padding: 0; }
 .attachment-card[data-kind="media"] .transfer-progress { padding: 6px 10px; }
+.album-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
+  width: min(100%, 390px); overflow: hidden; border-radius: 14px;
+}
+.album-grid[data-count="1"] { grid-template-columns: 1fr; max-width: 320px; }
+.album-grid:is([data-count="2"], [data-count="4"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.album-tile, .picked-tile { min-width: 0; position: relative; }
+.album-tile .attachment-card[data-kind="media"] { width: 100%; border: 0; border-radius: 0; }
+.album-tile .media-cover { width: 100%; aspect-ratio: 1 !important; min-height: 0; max-height: 260px; border-radius: 0; }
+.album-grid[data-count="1"] .media-cover { aspect-ratio: 4/3 !important; }
+.album-tile .media-thumbnail, .album-tile .inline-video { object-fit: cover; }
+.album-tile .media-overlay-info { display: none; }
+.album-video-badge { position: absolute; left: 6px; bottom: 6px; z-index: 1; padding: 1px 6px; border-radius: 8px; background: #18141dbd; color: white; font-size: 11px; }
+.album-tile .attachment-actions button { opacity: 0; }
+.album-tile:is(:hover, :focus-within) .attachment-actions button { opacity: 1; }
+.message-album {
+  width: min(100%, 390px); min-width: 0; overflow: hidden;
+  border: 1px solid var(--rule); border-radius: 16px 16px 16px 5px;
+  background: var(--surface);
+}
+.message-row[data-mine="true"] .message-album { border-radius: 16px 16px 5px 16px; background: var(--accent-soft); }
+.message-album:has(.album-grid[data-count="1"]) { max-width: 320px; }
+.message-album .album-grid { width: 100%; gap: 2px; border-radius: 0; }
+.album-caption { padding: 8px 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-album .message-footer { justify-content: flex-end; padding-inline: 5px; background: transparent; }
+#album-compose { width: min(440px, calc(100% - 24px)); }
+#album-compose .viewer-toolbar { padding: 0; }
+#album-compose .album-grid { margin-block: 12px; max-height: 48vh; overflow: auto; }
+.picked-tile { display: grid; aspect-ratio: 1; background: var(--raised); }
+.picked-tile > :is(img, video) { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+.picked-remove, .picked-video { position: absolute; color: white; background: #18141dce; }
+.picked-remove { top: 5px; right: 5px; width: 30px; min-height: 30px; padding: 0; border: 0; font-size: 19px; }
+.picked-video { bottom: 5px; left: 5px; padding: 1px 7px; border-radius: 9px; font-size: 12px; }
+.media-policy { display: grid; gap: 7px; width: 100%; margin: 4px 0; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 12px; }
+.media-policy label { display: flex; align-items: center; gap: 8px; }
+.media-policy input { width: 18px; min-height: 18px; margin: 0; }
 .transfer-progress { display: grid; gap: 2px; padding-top: 6px; color: var(--muted); font-size: 12px; }
 .transfer-progress progress { width: 100%; height: 7px; }
 .transfer-progress[data-kind="image"] progress, .transfer-progress[data-kind="video"] progress, .transfer-progress[data-kind="voice"] progress { accent-color: var(--accent); }

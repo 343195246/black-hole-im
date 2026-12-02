@@ -141,6 +141,7 @@ export function eventFrame(event: StreamEvent) {
         ...(m.delivered_at && { deliveredAt: timestamp(m.delivered_at) }),
         ...(m.read_by_peer !== undefined && { readByPeer: m.read_by_peer }),
         ...(m.attachment_ids && { attachmentIds: m.attachment_ids }),
+        ...(m.media_allow_download !== undefined && { mediaAllowDownload: m.media_allow_download, mediaShareTargets: m.media_share_targets }),
         ...(m.envelope && { envelope: { recipientDeviceId: m.envelope.recipient_device_id, ciphertext: m.envelope.ciphertext } }),
         ...(m.recalled_at && { recalledAt: timestamp(m.recalled_at) }),
         ...(m.cloud_content !== undefined && { cloudContent: m.cloud_content }),

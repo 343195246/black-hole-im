@@ -1,5 +1,6 @@
 import AVFoundation
 import Flutter
+import ImageIO
 import UIKit
 import UserNotifications
 
@@ -109,12 +110,13 @@ import UserNotifications
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler { call, result in
-      guard call.method == "firstFrame", let path = call.arguments as? String else {
+      guard ["firstFrame", "imageThumbnail"].contains(call.method), let path = call.arguments as? String else {
         result(FlutterMethodNotImplemented)
         return
       }
+      let video = call.method == "firstFrame"
       DispatchQueue.global(qos: .userInitiated).async {
-        let jpeg = Self.firstFrame(path: path)
+        let jpeg = video ? Self.firstFrame(path: path) : Self.imageThumbnail(path: path)
         DispatchQueue.main.async {
           result(jpeg.map { FlutterStandardTypedData(bytes: $0) })
         }
@@ -132,6 +134,21 @@ import UserNotifications
     guard let frame = try? generator.copyCGImage(at: .zero, actualTime: nil) else {
       return nil
     }
+    return jpegThumbnail(frame)
+  }
+
+  private static func imageThumbnail(path: String) -> Data? {
+    guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: 96
+    ]
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+    return jpegThumbnail(image)
+  }
+
+  private static func jpegThumbnail(_ frame: CGImage) -> Data? {
     let image = UIImage(cgImage: frame)
     for quality in [CGFloat(0.63), 0.45, 0.25, 0.12] {
       if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= 1800 {

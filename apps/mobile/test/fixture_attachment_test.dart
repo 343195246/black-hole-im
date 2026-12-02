@@ -6,6 +6,71 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('album order, thumbnails and keys survive MLS ID sorting; malformed collections are rejected', () async {
+    final jpg = Uint8List.fromList([255, 216, 255, 224, 255, 217]);
+    final photo = await sealFixtureAttachment(
+      Uint8List.fromList([7]),
+      'photo.png',
+      poster: jpg,
+    );
+    final video = await sealFixtureAttachment(
+      Uint8List.fromList([2, 3]),
+      'clip.mp4',
+      poster: jpg,
+    );
+    final rows = [
+      {'id': 'z', ...photo.metadata},
+      {'id': 'a', ...video.metadata},
+    ];
+    String body(List<dynamic> entries, [String caption = '说明']) =>
+        albumMarker + jsonEncode({'caption': caption, 'items': entries});
+    final album = MediaAlbum.parse(body(rows), [
+      'a',
+      'z',
+    ], cloudMessage: 'room|message')!;
+    expect(album.caption, '说明');
+    expect(album.items.map((item) => item.id), ['z', 'a']);
+    expect(album.items.map((item) => item.cacheKey), [
+      'room|message|z',
+      'room|message|a',
+    ]);
+    expect(album.items.every((item) => item.poster != null), isTrue);
+    expect(await album.items.first.open(photo.bytes), [7]);
+    expect(await album.items.last.open(video.bytes), [2, 3]);
+    expect(MediaAlbum.parse(body(rows), ['z', 'z']), isNull);
+    expect(MediaAlbum.parse(body(rows), ['z']), isNull);
+    expect(
+      MediaAlbum.parse(body([rows.first, rows.first]), ['a', 'z']),
+      isNull,
+    );
+    expect(
+      MediaAlbum.parse(
+        body([
+          {...rows.first, 'name': 'file.zip'},
+        ]),
+        ['z'],
+      ),
+      isNull,
+    );
+    expect(
+      MediaAlbum.parse(body(rows, 'a' * (maxAlbumCaption + 1)), ['a', 'z']),
+      isNull,
+    );
+    expect(MediaAlbum.parse(body([]), []), isNull);
+    final nine = List.generate(9, (i) => {...rows.first, 'id': 'item$i'});
+    expect(
+      MediaAlbum.parse(body(nine), nine.map((r) => r['id']).toList())!.items,
+      hasLength(9),
+    );
+    final ten = [
+      ...nine,
+      {...rows.last, 'id': 'tenth'},
+    ];
+    expect(
+      MediaAlbum.parse(body(ten), ten.map((r) => r['id']).toList()),
+      isNull,
+    );
+  });
   test(
     'opens the same attachment format as Electron and rejects tampering',
     () async {

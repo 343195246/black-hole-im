@@ -22,6 +22,7 @@ class _DiscoveryHttp extends HttpOverrides {
   final urls = <Uri>[];
   Uint8List? blob;
   JsonObject Function(Uri url, JsonObject body)? handle;
+  HttpClientResponse? Function(Uri url)? intercept;
   @override
   HttpClient createHttpClient(SecurityContext? context) => _Client(this);
 }
@@ -66,6 +67,7 @@ class _Request implements HttpClientRequest {
     final access = headers.value('X-IM-Access-Key');
     owner.sentKeys.add(access);
     owner.urls.add(url);
+    if (owner.intercept?.call(url) case final response?) return response;
     if (url.path.startsWith('/v1/media/blob/') && owner.blob != null)
       return _Response.binary(owner.blob!);
     if (owner.requiredKey != null && access != owner.requiredKey)
@@ -127,6 +129,74 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
 }
 
 void main() {
+  testWidgets(
+    'forward keeps the caption and key of each item when clone mappings arrive in a different order',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final http = _DiscoveryHttp();
+      final api = ImApi(
+        baseUri: Uri.parse('https://example.test'),
+        allowFixture: false,
+        signedDevices: true,
+        supportsMls: true,
+        instanceId: firstId,
+        client: _Client(http),
+      );
+      addTearDown(api.close);
+      final key = base64Encode(Uint8List(32)),
+          nonce = base64Encode(Uint8List(12));
+      final items = [
+        {'id': 'z', 'name': 'z.jpg', 'size': 1, 'key': key, 'nonce': nonce},
+        {'id': 'a', 'name': 'a.mp4', 'size': 1, 'key': key, 'nonce': nonce},
+      ];
+      final text = albumMarker + jsonEncode({'caption': '说明', 'items': items});
+      final observed = <JsonObject>[];
+      http.handle = (url, body) {
+        observed.add(body);
+        if (url.path.endsWith('/forward-media'))
+          return {
+            'attachments': [
+              {'source_attachment_id': 'a', 'attachment_id': 'clone-A'},
+              {'source_attachment_id': 'z', 'attachment_id': 'clone-Z'},
+            ],
+          };
+        return {'message_id': 'target-message'};
+      };
+      const session = Session('token', 'device', DeviceStatus.active);
+      await api.forwardMedia(
+        session,
+        sourceMessage: 'source',
+        target: 'dest',
+        mode: 'CLOUD',
+        requestId: 'stable',
+        content: text,
+        sourceIds: ['a', 'z'],
+      );
+      expect(observed, hasLength(2));
+      expect(observed.first, {
+        'client_message_id': 'stable',
+        'conversation_id': 'dest',
+      });
+      expect(observed.last['client_message_id'], 'stable');
+      final album = MediaAlbum.parse(
+        observed.last['cloud_content'],
+        observed.last['attachment_ids'],
+      )!;
+      expect(album.items.map((i) => i.id), ['clone-Z', 'clone-A']);
+      expect(album.items.map((i) => i.name), ['z.jpg', 'a.mp4']);
+      expect(album.caption, '说明');
+      final mls = await api.fixtureMessage(
+        session,
+        'dest',
+        text,
+        encryptionMode: 'MLS_1',
+        attachmentIds: ['z', 'a'],
+      );
+      expect(mls['local_text'], text);
+      expect(mls['attachment_ids'], ['z', 'a']);
+      expect(mls.containsKey('cloud_content'), isFalse);
+    },
+  );
   test('private media requests use the bound origin and reject foreign download links before connecting', () async {
     final http = _DiscoveryHttp();
     final key = 'K' * 43;
@@ -151,6 +221,42 @@ void main() {
     const session = Session('t', 'd', DeviceStatus.active);
     expect(await api.downloadFixtureAttachment(session, descriptor), contents);
     expect(http.sentKeys, [key, key]);
+    expect(http.urls.first.path, endsWith('/preview'));
+    http.urls.clear();
+    expect(
+      await api.downloadFixtureAttachment(session, descriptor, export: true),
+      contents,
+    );
+    expect(http.urls.first.path, endsWith('/download'));
+    http.urls.clear();
+    http.intercept = (url) => url.path.endsWith('/preview')
+        ? _Response(
+            jsonEncode({
+              'error': 'Not Found',
+              'message': 'Cannot GET ${url.path}',
+            }),
+            404,
+          )
+        : null;
+    expect(await api.downloadFixtureAttachment(session, descriptor), contents);
+    expect(http.urls.map((u) => u.path), [
+      '/v1/media/attachments/blob/preview',
+      '/v1/media/attachments/blob/download',
+      '/v1/media/blob/download/test',
+    ]);
+    http.urls.clear();
+    http.intercept = (url) => _Response(
+      jsonEncode({
+        'error': {'code': 'FORBIDDEN'},
+      }),
+      403,
+    );
+    await expectLater(
+      api.downloadFixtureAttachment(session, descriptor),
+      throwsA(isA<ImApiError>()),
+    );
+    expect(http.urls.single.path, endsWith('/preview'));
+    http.intercept = null;
     http.urls.clear();
     link = 'https://other.test/v1/media/blob/download/test';
     await expectLater(

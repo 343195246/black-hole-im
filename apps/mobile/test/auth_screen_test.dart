@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/appearance_preferences.dart';
 import 'package:black_hole_im/main.dart';
+import 'package:black_hole_im/api/fixture_attachment.dart';
+import 'package:file_picker/file_picker.dart' as fp;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -158,6 +162,83 @@ class _PhoneApi extends ImApi {
       {'device_id': 'device', 'device_name': '联调设备', 'status': 'ACTIVE'},
     ],
   };
+}
+
+final class _PickedMedia extends fp.PlatformFile {
+  _PickedMedia(this.name);
+  @override
+  final String name;
+  @override
+  Uri get uri => Uri.parse('memory:$name');
+  @override
+  Future<int> length() async => 3;
+  @override
+  Future<Uint8List> readAsBytes() async => Uint8List.fromList([1, 2, 3]);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _AlbumPicker extends fp.FilePickerPlatform {
+  List<String> names = [];
+  @override
+  Future<List<fp.PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    fp.FileType type = fp.FileType.any,
+    List<String>? allowedExtensions,
+    Function(fp.FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    fp.AndroidOptions androidOptions = const fp.AndroidOptions(),
+    fp.DarwinOptions darwinOptions = const fp.DarwinOptions(),
+    fp.WindowsOptions windowsOptions = const fp.WindowsOptions(),
+    fp.LinuxOptions linuxOptions = const fp.LinuxOptions(),
+    fp.WebOptions webOptions = const fp.WebOptions(),
+  }) async {
+    expect(type, fp.FileType.media);
+    return names.map(_PickedMedia.new).toList();
+  }
+}
+
+class _AlbumApi extends _PhoneApi {
+  _AlbumApi() : super(profile: 'development', includeHistory: true);
+  final uploads = <String>[];
+  final drafts = <JsonObject>[];
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+    String? topicId,
+    String? replyTo,
+  }) async => {'items': []};
+  @override
+  Future<JsonObject> uploadAttachment(
+    Session session,
+    String conversation,
+    Uint8List plain,
+    String filename, {
+    AttachmentProgress? onProgress,
+    Uint8List? poster,
+    int? voiceDurationMs,
+    required String encryptionMode,
+  }) async {
+    uploads.add(filename);
+    return {
+      'id': 'blob-${uploads.length}',
+      ...(await sealFixtureAttachment(plain, filename)).metadata,
+    };
+  }
+
+  @override
+  Future<JsonObject> sendFixture(
+    Session session,
+    JsonObject body, {
+    String? scope,
+  }) async {
+    drafts.add(body);
+    if (drafts.length == 1) throw const ImApiError('NETWORK');
+    return {'message_id': 'album'};
+  }
 }
 
 class _OwnProfileApi extends _PhoneApi {
@@ -358,6 +439,73 @@ class _CloudGroupCallApi extends _IncomingCallApi {
   };
 }
 
+class _SharePolicyApi extends _CloudGroupCallApi {
+  JsonObject? forwarded;
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async => {
+    ...await super.groupDetail(session, group),
+    'media_allow_download': false,
+    'media_share_targets': ['DIRECT', 'GROUP'],
+  };
+  @override
+  Future<JsonObject> contacts(Session session, {String? page}) async => {
+    'items': [],
+  };
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+    String? topicId,
+    String? replyTo,
+  }) async => {
+    'items': [
+      {
+        'message_id': 'album',
+        'seq': '1',
+        'sender_user_id': 'usr_fixture_peer',
+        'content_state': 'AVAILABLE',
+        'encryption_mode': 'CLOUD',
+        'attachment_ids': ['video'],
+        'media_allow_download': true,
+        'media_share_targets': ['DIRECT', 'CHANNEL'],
+        'cloud_content':
+            albumMarker +
+            jsonEncode({
+              'caption': '山色',
+              'items': [
+                {
+                  'id': 'video',
+                  'name': 'sample.mp4',
+                  'size': 16,
+                  'key': base64Encode(Uint8List(32)),
+                  'nonce': base64Encode(Uint8List(12)),
+                },
+              ],
+            }),
+      },
+    ],
+  };
+  @override
+  Future<JsonObject> forwardMedia(
+    Session session, {
+    required String sourceMessage,
+    required String target,
+    required String mode,
+    required String requestId,
+    required String content,
+    required List<String> sourceIds,
+  }) async {
+    forwarded = {
+      'source': sourceMessage,
+      'target': target,
+      'mode': mode,
+      'source_ids': sourceIds,
+    };
+    return {'message_id': 'clone-message'};
+  }
+}
+
 class _GroupReplyApi extends _CloudGroupCallApi {
   static const committedAt = '2026-11-30T08:00:00Z';
 
@@ -469,11 +617,22 @@ class _GroupManagementApi extends _GroupApi {
 
   static const longGroupName = '跨端体验设计与群组权限验收讨论小组';
   final String role;
+  final JsonObject mediaSettings = {};
+  @override
+  Future<void> configureRoom(
+    Session session,
+    String group,
+    JsonObject changes,
+  ) async {
+    mediaSettings.addAll(changes);
+  }
+
   final inviteContactCursors = <String?>[];
 
   @override
   Future<JsonObject> groupDetail(Session session, String group) async => {
     ...await super.groupDetail(session, group),
+    ...mediaSettings,
     'role': role,
     'member_count': role == 'OWNER' ? 2 : 4,
   };
@@ -1624,6 +1783,41 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'media actions intersect source and inherited permissions and forward to the selected person',
+    (tester) async {
+      final api = _SharePolicyApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('联调群'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('消息操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('下载媒体'), findsNothing);
+      expect(find.text('分享至群组'), findsNothing);
+      expect(find.text('分享至频道'), findsNothing);
+      await tester.tap(find.text('分享至个人'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('联调联系人'));
+      await tester.pumpAndSettle();
+      expect(api.forwarded, {
+        'source': 'album',
+        'target': 'conv_direct_cloud',
+        'mode': 'CLOUD',
+        'source_ids': ['video'],
+      });
+    },
+  );
+
   testWidgets('channel subscriber reads history without a composer', (
     tester,
   ) async {
@@ -1649,6 +1843,70 @@ void main() {
     expect(find.text('消息 100'), findsOneWidget);
     expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
   });
+
+  testWidgets(
+    'mixed media can be removed, reordered and sent with its caption in one retryable request',
+    (tester) async {
+      final api = _AlbumApi();
+      final previous = fp.FilePickerPlatform.instance;
+      final picker = _AlbumPicker();
+      fp.FilePickerPlatform.instance = picker;
+      addTearDown(() => fp.FilePickerPlatform.instance = previous);
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('测试好友').first);
+      await tester.pumpAndSettle();
+      Future<void> pick(List<String> names) async {
+        picker.names = names;
+        await tester.tap(find.byTooltip('添加媒体或文件'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('图片和视频'));
+        await tester.pumpAndSettle();
+      }
+
+      await pick(List.generate(10, (i) => 'p$i.jpg'));
+      expect(find.text('每条消息最多可添加 9 张图片或视频。'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await pick(['first.jpg', 'clip.mp4', 'remove.png']);
+      expect(api.uploads, isEmpty);
+      await tester.tap(find.byTooltip('编辑第 3 项，remove.png'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移除'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('编辑第 2 项，clip.mp4'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('向前移动'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '添加媒体说明'), '说明');
+      await tester.tap(find.widgetWithText(FilledButton, '发送'));
+      await tester.pumpAndSettle();
+      expect(api.uploads, ['clip.mp4', 'first.jpg']);
+      expect(api.drafts, hasLength(1));
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '重试'));
+      await tester.pumpAndSettle();
+      expect(api.drafts[0], same(api.drafts[1]));
+      expect(api.uploads, hasLength(2));
+      final album = MediaAlbum.parse(
+        api.fixtureDraftText(api.drafts.first),
+        api.drafts.first['attachment_ids'],
+      )!;
+      expect(album.items.map((i) => i.name), ['clip.mp4', 'first.jpg']);
+      expect(album.caption, '说明');
+      expect(find.widgetWithText(TextField, '输入消息'), findsOneWidget);
+    },
+  );
 
   for (final kind in ['GROUP', 'CHANNEL']) {
     testWidgets(
@@ -1886,6 +2144,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(api.invitedUser, 'usr_later');
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a legacy group owner can independently change download and share permissions',
+    (tester) async {
+      final api = _GroupManagementApi();
+      await openGroupDetails(tester, api);
+      for (final title in ['允许下载媒体', '允许分享至个人', '允许分享至群组', '允许分享至频道']) {
+        final choice = find.text(title);
+        await tester.scrollUntilVisible(choice, 160);
+        await tester.tap(choice);
+        await tester.pumpAndSettle();
+      }
+      expect(api.mediaSettings, {
+        'media_allow_download': false,
+        'media_share_targets': [],
+      });
     },
   );
 

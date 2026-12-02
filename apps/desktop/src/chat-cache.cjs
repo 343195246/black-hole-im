@@ -79,7 +79,7 @@ function chatCache(filename, storage) {
     const items = page.items.flatMap(row => {
       if (row.message_id !== messageId) return [row];
       if (!recall) return [];
-      const { fixture_text, fixture_attachment, cached_attachment, attachment_ids, ...tombstone } = row;
+      const { fixture_text, fixture_attachment, fixture_album, cached_attachment, cached_attachments, attachment_ids, ...tombstone } = row;
       return [{ ...tombstone, content_state: 'RECALLED' }];
     });
     put(owner, 'history', conversationId, { ...page, items });

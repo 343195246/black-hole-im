@@ -1,6 +1,24 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { marker, pack, unpack, parseAttachment, canPreview, canLoadInline, videoChunkSize, tagSize, unpackChunk } = require('../src/attachments.cjs');
+const { marker, albumMarker, pack, unpack, parseAttachment, parseAlbum, canPreview, canLoadInline, videoChunkSize, tagSize, unpackChunk } = require('../src/attachments.cjs');
+
+test('albums bind ordered media to the complete attachment set and reject partial projections', () => {
+  const frame = Buffer.from([255, 216, 255, 224, 255, 217]).toString('base64');
+  const photo = { ...pack(Buffer.from('photo'), 'photo.png', frame).metadata, id: 'photo' };
+  const video = { ...pack(Buffer.from('video'), 'clip.webm', frame).metadata, id: 'video' };
+  const body = (items, caption = '同一条说明') => albumMarker + JSON.stringify({ items, caption });
+  const projected = parseAlbum(body([photo, video]), ['video', 'photo']);
+  assert.equal(projected.caption, '同一条说明');
+  assert.deepEqual(projected.items.map(item => item.id), ['photo', 'video']);
+  assert.equal(projected.items[0].thumbnail, frame);
+  assert.equal(projected.items[1].poster, frame);
+  assert.equal(parseAlbum(body([{ ...photo, thumbnail: 'not jpeg' }]), ['photo']).items[0].thumbnail, undefined);
+  assert.equal(parseAlbum(body([photo, photo]), ['photo', 'video']), null);
+  assert.equal(parseAlbum(body([photo]), ['photo', 'video']), null);
+  assert.equal(parseAlbum(body([{ ...photo, name: 'unrelated.txt' }]), ['photo']), null);
+  const ten = Array.from({ length: 10 }, (_, n) => ({ ...photo, id: 'photo' + n }));
+  assert.equal(parseAlbum(body(ten), ten.map(item => item.id)), null);
+});
 
 test('attachment metadata is bound to a message and object bytes authenticate', () => {
   const plain = Buffer.from('fixture');

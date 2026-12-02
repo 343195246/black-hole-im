@@ -10,6 +10,7 @@ import { array, bytes, fields, optional, string } from './input.js';
 import { loadMlsState } from './mls-state.js';
 import { assertRoomPublisher } from './room-access.js';
 import { conversationList } from './projections.js';
+import { bindMessageMedia } from './message-media.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
 
@@ -137,7 +138,7 @@ export class MlsRelay {
         !sameSet(s.committed_devices, s.roster.map(m => m.device_id))) throw stale();
       if (s.kind === 'DIRECT' && !s.roster.some(m => m.user_id !== p.user_id)) throw stale();
       checkFrame(req.ciphertext, this.db.instanceId + '/' + id, s.epoch, true);
-      if (req.attachment_ids.length > 10 || req.attachment_ids.some(a => !identifier.test(a))) throw invalid();
+      if (req.attachment_ids.length > 9 || req.attachment_ids.some(a => !identifier.test(a))) throw invalid();
       const msg = newId('msg');
       const { last_seq: seq, mls_position: position } = await required<{ last_seq: string; mls_position: string }>(q,
         'UPDATE im.conversations SET mls_position=mls_position+1,last_seq=last_seq+1 WHERE app_id=$1 AND id=$2 RETURNING mls_position,last_seq', [this.app, id]);
@@ -146,12 +147,7 @@ export class MlsRelay {
         [this.app, msg, id, seq, p.user_id, p.device_id, req.request_id, hash, s.epoch + 1, req.ciphertext]);
       await q.query(`INSERT INTO im.mls_events(app_id,conversation_id,position,epoch,request_id,request_digest,sender_user_id,sender_device_id,kind,message_id,attachment_ids)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'MESSAGE',$9,$10)`, [this.app, id, position, s.epoch, req.request_id, hash, p.user_id, p.device_id, msg, req.attachment_ids]);
-      if (req.attachment_ids.length) {
-        const bound = await q.query(`UPDATE im.message_attachments SET message_id=$5 WHERE app_id=$1 AND conversation_id=$2 AND uploader_device_id=$3
-          AND id=ANY($4::text[]) AND state='READY' AND object_version_id IS NOT NULL AND (storage_revision IS NOT NULL OR object_version_id=id)
-          AND message_id IS NULL AND expires_at>now()`, [this.app, id, p.device_id, req.attachment_ids, msg]);
-        if (bound.rowCount !== req.attachment_ids.length) throw fail(409, 'ATTACHMENT_NOT_READY', 'Attachment unavailable.');
-      }
+      await bindMessageMedia(q, this.app, p, id, s.kind, req.request_id, msg, req.attachment_ids);
       await this.sync.emit(q, 'message.receive', msg, {}, ...new Set(s.roster.map(m => m.user_id)));
       return { position, epoch: s.epoch, message_id: msg, seq };
     });

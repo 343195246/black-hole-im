@@ -100,6 +100,8 @@ class ImApiError implements Exception {
     'REQUEST_INVALID' => '请求字段有误，请检查后重试。',
     'PAYLOAD_TOO_LARGE' => '图片或文件不能超过 100 MB。',
     'ATTACHMENT_NOT_READY' => '附件校验失败或已不可用。',
+    'MEDIA_SHARE_FORBIDDEN' => '此媒体不允许分享到该会话。',
+    'MEDIA_DOWNLOAD_FORBIDDEN' => '此会话已关闭媒体下载。',
     'RESOURCE_NOT_FOUND' => '附件或资源已不可用。',
     'STATE_CONFLICT' => '当前记录状态已变更，请刷新后重试。',
     'RECALL_WINDOW_EXPIRED' => '已超过消息撤回时限。',
@@ -405,6 +407,11 @@ class ImApi {
       }
       if (response.statusCode < 200 || response.statusCode > 299) {
         final error = decoded['error'];
+        if (response.statusCode == 404 &&
+            error == 'Not Found' &&
+            decoded['message'] == 'Cannot $method $path') {
+          throw const ImApiError('ROUTE_NOT_FOUND', status: 404);
+        }
         if (retry &&
             (allowFixture || signedDevices) &&
             session != null &&
@@ -472,25 +479,29 @@ class ImApi {
       _rotatedSession = null;
     }
     final family = original.accessToken;
-    return _refreshing[family] ??= (() async {
-      final current = _effectiveSession(original);
-      final proof = await _fixtureProof('REFRESH', current.deviceId);
-      final data = await _request(
-        'POST',
-        '/v1/auth/refresh',
-        body: {'refresh_token': current.refreshToken, 'device_proof': proof},
-      );
-      final refreshed = Session.fromJson(data);
-      if (refreshed.deviceId != original.deviceId) {
-        throw const ImApiError('INVALID_RESPONSE');
-      }
-      if (_refreshFamily == original.accessToken) {
-        _rotatedSession = refreshed;
-        if (hasCachedSession(original)) await _persistSession(refreshed);
-      }
-    })().whenComplete(() {
-      _refreshing.remove(family);
-    });
+    return _refreshing[family] ??=
+        (() async {
+          final current = _effectiveSession(original);
+          final proof = await _fixtureProof('REFRESH', current.deviceId);
+          final data = await _request(
+            'POST',
+            '/v1/auth/refresh',
+            body: {
+              'refresh_token': current.refreshToken,
+              'device_proof': proof,
+            },
+          );
+          final refreshed = Session.fromJson(data);
+          if (refreshed.deviceId != original.deviceId) {
+            throw const ImApiError('INVALID_RESPONSE');
+          }
+          if (_refreshFamily == original.accessToken) {
+            _rotatedSession = refreshed;
+            if (hasCachedSession(original)) await _persistSession(refreshed);
+          }
+        })().whenComplete(() {
+          _refreshing.remove(family);
+        });
   }
 
   Future<bool> requiresRegistrationInvite() async {
@@ -1501,7 +1512,8 @@ class ImApi {
     Session session,
     String conversation,
     String text, {
-    String? attachmentId,
+    List<String> attachmentIds = const [],
+    String? clientMessageId,
     String encryptionMode = 'E2EE',
     String? replyTo,
     String? topicId,
@@ -1512,23 +1524,23 @@ class ImApi {
         throw const ImApiError('REQUEST_INVALID');
       // Local outbox only. _sendMls submits the authenticated ciphertext.
       return {
-        'client_message_id': fixtureUuid(),
+        'client_message_id': clientMessageId ?? fixtureUuid(),
         'conversation_id': conversation,
         'crypto_protocol': 'MLS_1',
         'local_text': text,
-        if (attachmentId != null) 'attachment_ids': [attachmentId],
+        if (attachmentIds.isNotEmpty) 'attachment_ids': attachmentIds,
       };
     }
     if (encryptionMode == 'CLOUD') {
       return {
-        'client_message_id': fixtureUuid(),
+        'client_message_id': clientMessageId ?? fixtureUuid(),
         'conversation_id': conversation,
         'encryption_mode': encryptionMode,
         'protocol_version': 1,
         'cloud_content': text,
         if (replyTo != null) 'reply_message_id': replyTo,
         if (topicId != null) 'topic_id': topicId,
-        if (attachmentId != null) 'attachment_ids': [attachmentId],
+        if (attachmentIds.isNotEmpty) 'attachment_ids': attachmentIds,
       };
     }
     final keys = await _request(
@@ -1545,12 +1557,12 @@ class ImApi {
     }
     final payload = base64Encode(utf8.encode(text));
     return {
-      'client_message_id': fixtureUuid(),
+      'client_message_id': clientMessageId ?? fixtureUuid(),
       'conversation_id': conversation,
       'encryption_mode': 'E2EE',
       'protocol_version': 1,
       'device_set_version': stringField(keys, 'device_set_version'),
-      if (attachmentId != null) 'attachment_ids': [attachmentId],
+      if (attachmentIds.isNotEmpty) 'attachment_ids': attachmentIds,
       'envelopes': [
         for (final device in devices.cast<JsonObject>())
           if (device['device_id'] != session.deviceId)
@@ -1639,6 +1651,37 @@ class ImApi {
     String? replyTo,
     String? topicId,
   }) async {
+    final metadata = await uploadAttachment(
+      session,
+      conversation,
+      plain,
+      filename,
+      onProgress: onProgress,
+      poster: poster,
+      voiceDurationMs: voiceDurationMs,
+      encryptionMode: encryptionMode,
+    );
+    return fixtureMessage(
+      session,
+      conversation,
+      attachmentMarker + jsonEncode(metadata),
+      attachmentIds: [stringField(metadata, 'id')],
+      encryptionMode: encryptionMode,
+      replyTo: replyTo,
+      topicId: topicId,
+    );
+  }
+
+  Future<JsonObject> uploadAttachment(
+    Session session,
+    String conversation,
+    Uint8List plain,
+    String filename, {
+    AttachmentProgress? onProgress,
+    Uint8List? poster,
+    int? voiceDurationMs,
+    required String encryptionMode,
+  }) async {
     await requireMessageMode(encryptionMode);
     if (plain.length > maxAttachmentSize)
       throw const ImApiError('PAYLOAD_TOO_LARGE');
@@ -1676,17 +1719,89 @@ class ImApi {
       session: session,
       body: {'object_version_id': version},
     );
-    final payload =
-        attachmentMarker + jsonEncode({...attachment.metadata, 'id': id});
-    return fixtureMessage(
-      session,
-      conversation,
-      payload,
-      attachmentId: id,
-      encryptionMode: encryptionMode,
-      replyTo: replyTo,
-      topicId: topicId,
+    return {...attachment.metadata, 'id': id};
+  }
+
+  Future<JsonObject> forwardMedia(
+    Session session, {
+    required String sourceMessage,
+    required String target,
+    required String mode,
+    required String requestId,
+    required String content,
+    required List<String> sourceIds,
+  }) async {
+    final pending = await pendingFixtureMessage(session, target);
+    if (pending != null) {
+      if (pending['client_message_id'] != requestId)
+        throw const ImApiError('RETRY_PREVIOUS_MESSAGE');
+      return sendFixture(session, pending);
+    }
+    final album = MediaAlbum.parse(content, sourceIds);
+    final legacy = FixtureAttachment.fromPayload(content, sourceIds);
+    if (album == null &&
+        (sourceIds.length != 1 ||
+            legacy == null ||
+            !(legacy.isImage || legacy.isVideo))) {
+      throw const ImApiError('ATTACHMENT_NOT_READY');
+    }
+    await requireMessageMode(mode);
+    if (mode == 'MLS_1') await prepareMls(session, target);
+    final clones = await _request(
+      'POST',
+      '/v1/messages/${Uri.encodeComponent(sourceMessage)}/forward-media',
+      session: session,
+      body: {'conversation_id': target, 'client_message_id': requestId},
     );
+    final rows = clones['attachments'];
+    if (rows is! List || rows.length != sourceIds.length)
+      throw const ImApiError('INVALID_RESPONSE');
+    final ids = <String, String>{};
+    for (final row in rows) {
+      if (row is! JsonObject) throw const ImApiError('INVALID_RESPONSE');
+      ids[stringField(row, 'source_attachment_id')] = stringField(
+        row,
+        'attachment_id',
+      );
+    }
+    if (!sourceIds.every(ids.containsKey) ||
+        ids.values.toSet().length != sourceIds.length)
+      throw const ImApiError('INVALID_RESPONSE');
+    final marker = album == null ? attachmentMarker : albumMarker;
+    final payload = jsonDecode(content.substring(marker.length)) as JsonObject;
+    final entries = album == null
+        ? [payload]
+        : (payload['items'] as List).cast<JsonObject>();
+    for (final item in entries) {
+      item['id'] = ids[item['id']];
+    }
+    final draft = await fixtureMessage(
+      session,
+      target,
+      marker + jsonEncode(payload),
+      attachmentIds: entries.map((item) => stringField(item, 'id')).toList(),
+      clientMessageId: requestId,
+      encryptionMode: mode,
+    );
+    return sendFixture(session, draft);
+  }
+
+  Future<JsonObject> _mediaTicket(
+    Session session,
+    String id, {
+    bool export = false,
+  }) async {
+    final path = '/v1/media/attachments/${Uri.encodeComponent(id)}';
+    if (!export) {
+      try {
+        return await _request('GET', '$path/preview', session: session);
+      } on ImApiError catch (error) {
+        if (error.code != 'ROUTE_NOT_FOUND' &&
+            !(error.status == 501 && error.code == 'NOT_IMPLEMENTED'))
+          rethrow;
+      }
+    }
+    return _request('GET', '$path/download', session: session);
   }
 
   Future<Uint8List> downloadFixtureAttachment(
@@ -1694,6 +1809,7 @@ class ImApi {
     FixtureAttachment attachment, {
     AttachmentProgress? onProgress,
     HttpClient? transport,
+    bool export = false,
   }) async {
     final epoch = _cacheEpoch;
     final cacheKey = attachment.isImage || attachment.voiceDurationMs != null
@@ -1717,16 +1833,13 @@ class ImApi {
     JsonObject data;
     try {
       if (!signedDevices) await requireFixtureServer();
-      data = await _request(
-        'GET',
-        '/v1/media/attachments/${Uri.encodeComponent(attachment.id)}/download',
-        session: session,
-      );
+      data = await _mediaTicket(session, attachment.id, export: export);
     } on ImApiError catch (error) {
-      if (error.code == 'NETWORK') {
+      if (!export && error.code == 'NETWORK') {
         final local = await localCopy();
         if (local != null) return local;
-      } else if (cacheKey != null &&
+      } else if (!export &&
+          cacheKey != null &&
           current() &&
           (error.status == 403 || error.status == 404)) {
         _cacheEpoch++;
@@ -1823,11 +1936,7 @@ class ImApi {
         throw const ImApiError('AUTH_REQUIRED');
     }
 
-    final data = await _request(
-      'GET',
-      '/v1/media/attachments/${Uri.encodeComponent(item.id)}/download',
-      session: session,
-    );
+    final data = await _mediaTicket(session, item.id);
     for (; index <= last; index++) {
       checkSession();
       final key = keyFor(index);

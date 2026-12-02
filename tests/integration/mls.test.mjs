@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import worker from '../../apps/desktop/src/mls-worker.cjs';
+import { albumMarker, pack, unpack } from '../../apps/desktop/src/attachments.cjs';
 import { addOfflineDevices } from './mls-roster-fixture.mjs';
 
 const { components } = JSON.parse(readFileSync(new URL('../../contracts/openapi/v1.json', import.meta.url), 'utf8'));
@@ -183,6 +184,7 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
   const bob = await enroll('Bob', '+12025550102');
   const friend = await alice.request('POST', '/v1/friend-requests', { target_user_id: bob.userId });
   await bob.request('POST', '/v1/friend-requests/' + friend.request_id + '/decision', { decision: 'ACCEPT' });
+  let directConversation;
   for (const type of ['DIRECT', 'GROUP', 'CHANNEL']) {
     const mode = { type, encryption_mode: 'E2EE', crypto_protocol: 'MLS_1' };
     const room = await alice.request(
@@ -191,6 +193,7 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       type === 'DIRECT' ? { ...mode, peer_user_id: bob.userId } : { ...mode, name: 'Test ' + type }
     );
     const id = room.conversation_id;
+    if (type === 'DIRECT') directConversation = id;
     const page = await alice.request('GET', '/v1/conversations');
     const summary = page.items.find(item => item.conversation_id === id);
     assert.ok(validConversation(summary), JSON.stringify(validConversation.errors));
@@ -240,6 +243,9 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       receiveBob = null;
     }
     assert.equal(await bob.run('readText', { conversationId: id, message }), msg);
+    if (type === 'GROUP') await t.test('a mixed MLS album forwards into an encrypted direct chat with its source policy', async () => {
+      await testMediaForward(alice, bob, room, directConversation);
+    });
     const history = '/v1/conversations/' + id + '/messages';
     const received = (await bob.request('GET', history)).items.find(
       (row) => row.message_id === ack.message_id
@@ -505,3 +511,68 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
     assert.equal(await bob.run('readText', { conversationId: id, message }), 'full roster');
   });
 });
+
+async function testMediaForward(alice, bob, room, direct) {
+  const original = room.conversation_id;
+  const files = [
+    { name: 'menu.png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=', 'base64') },
+    { name: 'copper.webm', bytes: readFileSync(new URL('./fixtures/copper.webm', import.meta.url)) },
+  ];
+  const items = [];
+  for (const file of files) {
+    const encrypted = pack(file.bytes, file.name);
+    const upload = await alice.request('POST', '/v1/media/uploads', {
+      conversation_id: original, ciphertext_size: encrypted.bytes.length,
+      ciphertext_sha256: createHash('sha256').update(encrypted.bytes).digest('hex'),
+    });
+    const response = await fetch(upload.upload_url, { method: 'PUT', body: encrypted.bytes, headers: upload.required_headers });
+    assert.equal(response.ok, true);
+    await alice.request('POST', '/v1/media/uploads/' + upload.attachment_id + '/complete',
+      { object_version_id: response.headers.get('x-amz-version-id') });
+    items.push({ ...encrypted.metadata, id: upload.attachment_id });
+  }
+  const caption = '周末散步';
+  const body = entries => albumMarker + JSON.stringify({ caption, items: entries });
+  const settings = '/v1/groups/' + room.group_id + '/settings';
+  const directOnly = { media_allow_download: false, media_share_targets: ['DIRECT'] };
+  await assert.rejects(bob.request('PATCH', settings, directOnly), { code: 'FORBIDDEN' });
+  await alice.request('PATCH', settings, directOnly);
+  const sent = await alice.run('sendText', { conversationId: original, clientId: randomUUID(),
+    message: body(items), attachmentIds: items.map(item => item.id) });
+  async function read(receiver, conversation, ack) {
+    const log = await receiver.request('GET', '/v1/conversations/' + conversation + '/mls/updates?after=0');
+    const event = log.items.find(row => row.message_id === ack.message_id);
+    assert.ok(event);
+    assert.equal(Buffer.from(event.ciphertext, 'base64').includes(Buffer.from(caption)), false);
+    const text = await receiver.run('readText', { conversationId: conversation, message: event });
+    assert.ok(text.startsWith(albumMarker));
+    return JSON.parse(text.slice(albumMarker.length));
+  }
+  assert.deepEqual(await read(bob, original, sent), { caption, items });
+  const clientId = randomUUID();
+  const prepare = '/v1/messages/' + sent.message_id + '/forward-media';
+  const target = { conversation_id: direct, client_message_id: clientId };
+  const grant = await bob.request('POST', prepare, target);
+  assert.deepEqual(await bob.request('POST', prepare, target), grant);
+  const alias = new Map(grant.attachments.map(item => [item.source_attachment_id, item.attachment_id]));
+  const copies = items.map(item => ({ ...item, id: alias.get(item.id) }));
+  const send = { conversationId: direct, clientId, message: body(copies), attachmentIds: copies.map(item => item.id) };
+  const forward = await bob.run('sendText', send);
+  assert.deepEqual(await bob.run('sendText', send), forward);
+  const received = await read(alice, direct, forward);
+  assert.deepEqual(received, { caption, items: copies });
+  const message = await alice.request('GET', '/v1/messages/' + forward.message_id);
+  assert.equal(message.cloud_content, undefined);
+  assert.equal(message.media_allow_download, false);
+  assert.deepEqual(message.media_share_targets, ['DIRECT']);
+  for (const [i, item] of received.items.entries()) {
+    const resource = '/v1/media/attachments/' + item.id;
+    await assert.rejects(alice.request('GET', resource + '/download'), { code: 'MEDIA_DOWNLOAD_FORBIDDEN' });
+    const ticket = await alice.request('GET', resource + '/preview');
+    const data = await fetch(ticket.download_url);
+    assert.equal(data.status, 200);
+    assert.deepEqual(unpack(Buffer.from(await data.arrayBuffer()), item), files[i].bytes);
+  }
+  await assert.rejects(alice.request('POST', '/v1/messages/' + forward.message_id + '/forward-media',
+    { conversation_id: original, client_message_id: randomUUID() }), { code: 'MEDIA_SHARE_FORBIDDEN' });
+}

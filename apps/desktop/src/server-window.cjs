@@ -1,14 +1,14 @@
-const { app, BrowserWindow, clipboard, dialog, nativeTheme, net, Notification, session } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, nativeImage, nativeTheme, net, Notification, session } = require('electron');
 const { createHash, randomUUID } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { access, mkdir, stat } = require('node:fs/promises');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DesktopApi, DesktopError } = require('./api.cjs');
 const { Realtime } = require('./realtime.cjs');
 const { startMlsWorker } = require('./mls-worker.cjs');
 const { localDevices, localOutbox } = require('./local-store.cjs');
-const { maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
+const { albumLimit, maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } = require('./attachments.cjs');
 
 const page = 'blackhole://desktop/index.html';
 const callPage = 'blackhole://desktop/call.html';
@@ -84,9 +84,10 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         return new Response(body ? Readable.toWeb(body) : null, { status: range ? 206 : 200, headers });
       }
       if (request.method !== 'GET') return new Response(null, { status: 404 });
-      if (pickedAttachment?.videoPath === url.pathname) {
+      const pickedFile = pickedAttachment?.files.find(file => file.previewPath === url.pathname);
+      if (pickedFile) {
         const range = request.headers.get('range');
-        return net.fetch(pathToFileURL(pickedAttachment.filename).href,
+        return net.fetch(pathToFileURL(pickedFile.filename).href,
           range ? { headers: { range } } : undefined);
       }
       if (!assets.has(url.pathname)) return new Response(null, { status: 404 });
@@ -290,7 +291,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     'servers', 'defaultServer', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
     'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
-    'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
+    'pickAttachment', 'discardPickedAttachment', 'sendAttachment', 'forwardMedia', 'previewAttachment', 'thumbnailAttachment',
     'profile', 'updateProfile', 'copyUsername', 'sendVoice',
     'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
     'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
@@ -395,17 +396,34 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         if (api.pendingAttachment(conversationId, scope)) return { ok: true, data: { pending: true } };
         if (api.pending(args)) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
         pickedAttachment = undefined;
-        const picked = await dialog.showOpenDialog(window, { properties: ['openFile'], title: '选择媒体或文件' });
+        const picked = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], title: '选择图片、视频或单个文件' });
         if (picked.canceled) return { ok: true, data: null };
-        const filename = picked.filePaths[0];
-        if ((await stat(filename)).size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+        const paths = picked.filePaths;
+        if (!paths.length || paths.length > albumLimit || (paths.length > 1 && paths.some(name => !mediaType(name)))) {
+          throw new DesktopError('MEDIA_SELECTION_INVALID');
+        }
+        const files = [];
+        for (const filename of paths) {
+          if ((await stat(filename)).size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+          const type = mediaType(filename);
+          const thumb = type?.startsWith('image/') ? await nativeImage.createThumbnailFromPath?.(filename, { width: 320, height: 320 })
+            .catch(() => undefined) : undefined;
+          const thumbnail = thumb && !thumb.isEmpty() ? 'data:image/jpeg;base64,' + thumb.toJPEG(80).toString('base64') : undefined;
+          files.push({ filename, type, thumbnail, previewPath: type && !thumbnail ? '/picked-media/' + randomUUID() : undefined });
+        }
         const token = randomUUID();
-        const videoPath = mediaType(filename)?.startsWith('video/') ? '/picked-video/' + token : undefined;
-        pickedAttachment = { conversationId, scope, token, filename, videoPath };
-        return { ok: true, data: { token, ...(videoPath ? { videoUrl: 'blackhole://desktop' + videoPath } : {}) } };
+        pickedAttachment = { conversationId, scope, token, files, uploaded: new Map() };
+        return { ok: true, data: { token, files: files.map((file, index) => ({
+          index, name: basename(file.filename), type: file.type,
+          url: file.thumbnail ?? (file.previewPath && 'blackhole://desktop' + file.previewPath),
+        })) } };
+      }
+      if (command === 'discardPickedAttachment') {
+        if (pickedAttachment?.token === args) pickedAttachment = undefined;
+        return { ok: true };
       }
       if (command === 'sendAttachment') {
-        const { conversationId, token, poster, encryptionMode, replyTo, topicId, scope } = args ?? {};
+        const { conversationId, token, items, caption, encryptionMode, replyTo, topicId, scope } = args ?? {};
         const emit = progress('upload', conversationId);
         if (api.pendingAttachment(conversationId, scope)) {
           return { ok: true, data: await api.sendAttachment(conversationId, undefined, emit, undefined, encryptionMode, replyTo, topicId, scope) };
@@ -414,8 +432,16 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         if (!picked || picked.conversationId !== conversationId || picked.scope !== scope || picked.token !== token) {
           throw new DesktopError('REQUEST_INVALID');
         }
-        pickedAttachment = undefined;
-        return { ok: true, data: await api.sendAttachment(conversationId, picked.filename, emit, poster, encryptionMode, replyTo, topicId, scope) };
+        if (!Array.isArray(items) || !items.length || items.length > albumLimit ||
+            new Set(items.map(item => item.index)).size !== items.length) throw new DesktopError('MEDIA_SELECTION_INVALID');
+        const files = items.map(({ index, poster }) => {
+          if (!Number.isInteger(index) || !picked.files[index]) throw new DesktopError('REQUEST_INVALID');
+          return { filename: picked.files[index].filename, poster };
+        });
+        const data = await api.sendAttachment(conversationId, files, emit, undefined, encryptionMode,
+          replyTo, topicId, scope, undefined, caption, picked.uploaded, picked.token);
+        if (pickedAttachment === picked) pickedAttachment = undefined;
+        return { ok: true, data };
       }
       if (command === 'sendVoice') {
         const { conversationId, scope, encryptionMode, replyTo, topicId, bytes, duration } = args ?? {};
@@ -433,7 +459,15 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         return { ok: true, data: await api.previewAttachment(args, progress('preview')) };
       }
       if (command === 'thumbnailAttachment') {
-        return { ok: true, data: await api.previewAttachment(args, undefined, true) };
+        const preview = await api.previewAttachment(args, undefined, true);
+        if (preview.type.startsWith('image/') && preview.bytes.length > 512000) {
+          const image = nativeImage.createFromBuffer(preview.bytes);
+          if (image.isEmpty()) throw new DesktopError('ATTACHMENT_NOT_READY');
+          const { width, height } = image.getSize();
+          const thumb = image.resize(width >= height ? { width: Math.min(320, width) } : { height: Math.min(320, height) });
+          return { ok: true, data: { name: preview.name, type: 'image/jpeg', bytes: thumb.toJPEG(74) } };
+        }
+        return { ok: true, data: preview };
       }
       if (command === 'loadInlineVideo') {
         const { id, requestId } = args ?? {};

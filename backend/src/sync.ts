@@ -69,7 +69,7 @@ export class Sync {
       }
       if (event.event === 'group.updated') {
         const data = event.data as { visible: boolean };
-        const flags = data.visible && await first(q, `SELECT g.banned,g.publishing_paused FROM im.group_members m
+        const flags = data.visible && await first(q, `SELECT g.banned,g.publishing_paused,g.media_allow_download,g.media_share_targets FROM im.group_members m
           JOIN im.groups g ON g.app_id=m.app_id AND g.id=m.group_id
           WHERE m.app_id=$1 AND m.group_id=$2 AND m.user_id=$3 AND m.state='ACTIVE'`, [app, target_id, p.user_id]);
         if (data.visible && !flags) continue;

@@ -1,6 +1,6 @@
 const { createHash, createPublicKey, hkdfSync, randomBytes, randomUUID, sign } = require('node:crypto');
 const { readFile, stat, writeFile } = require('node:fs/promises');
-const { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
+const { marker, albumMarker, albumLimit, maxAttachmentSize, pack, unpack, parseAttachment, parseAlbum, mediaType, canPreview, canLoadInline,
   videoChunkSize, tagSize, ciphertextSize, unpackChunk, voiceWaveform } = require('./attachments.cjs');
 
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -152,7 +152,8 @@ class DesktopApi {
       });
     }
     if (!response.ok) {
-      const code = shape?.error?.code;
+      const missingRoute = response.status === 404 && shape?.statusCode === 404 && shape.message === 'Cannot ' + method + ' ' + path;
+      const code = missingRoute ? 'ROUTE_NOT_FOUND' : shape?.error?.code;
       if (auth && response.status === 403 && code === 'ACCOUNT_DISABLED' && generation === this.#sessionGeneration) {
         this.disableSession();
       }
@@ -592,8 +593,9 @@ class DesktopApi {
     if (topicId || replyTo) return null;
     const page = this.#cacheForSession((cache, owner) => cache.history(owner, id(conversationId)));
     if (!page) return null;
-    return { ...page, items: page.items.map(({ cached_attachment, ...row }) => {
+    return { ...page, items: page.items.map(({ cached_attachment, cached_attachments, ...row }) => {
       if (cached_attachment) this.#attachments.set(cached_attachment.id, cached_attachment);
+      for (const entry of cached_attachments ?? []) this.#attachments.set(entry.id, entry);
       return row;
     }) };
   }
@@ -609,6 +611,8 @@ class DesktopApi {
   }
 
   #cacheMessage(row) {
+    if (row.fixture_album) return { ...row,
+      cached_attachments: row.fixture_album.map(item => this.#attachments.get(item.id)).filter(Boolean) };
     const attachment = row.fixture_attachment && this.#attachments.get(row.fixture_attachment.id);
     return { ...row, ...(attachment && { cached_attachment: attachment }) };
   }
@@ -955,7 +959,8 @@ class DesktopApi {
     return { url: url.href, headers: this.#instanceHeaders(), token: this.#session.access_token, device: this.#session.device_id };
   }
 
-  async #projectMessage({ envelope, cloud_content, fixture_text: _remoteText, fixture_attachment: _remoteAttachment, ...row },
+  async #projectMessage({ envelope, cloud_content, fixture_text: _remoteText, fixture_attachment: _remoteAttachment,
+    fixture_album: _remoteAlbum, cached_attachment: _remoteCache, cached_attachments: _remoteCaches, ...row },
     conversation = row.conversation_id) {
     const generation = this.#sessionGeneration;
     let fixture_text;
@@ -982,21 +987,26 @@ class DesktopApi {
         if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
       }
     }
-    const attachment = parseAttachment(fixture_text, row.attachment_ids);
-    if (attachment) {
+    const album = parseAlbum(fixture_text, row.attachment_ids);
+    const attachment = album ? null : parseAttachment(fixture_text, row.attachment_ids);
+    const project = attachment => {
+      attachment.albumImage = Boolean((album || attachment.thumbnail) && attachment.type?.startsWith('image/'));
       if (row.encryption_mode === 'CLOUD' || row.protocol_version === 2) attachment.cacheKey = [conversation, row.message_id, attachment.id].join('|');
       this.#attachments.set(attachment.id, attachment);
-      return { ...row, fixture_attachment: {
+      return {
         id: attachment.id, name: attachment.name, size: attachment.size,
-        type: attachment.type, preview: canPreview(attachment.type, attachment.size),
-        inline: canLoadInline(attachment.type, attachment.size),
+        type: attachment.type, preview: attachment.albumImage || canPreview(attachment.type, attachment.size),
+        inline: attachment.albumImage || canLoadInline(attachment.type, attachment.size),
         streaming: attachment.video_chunks === 1,
         ...(attachment.voice_duration_ms ? { voiceDuration: attachment.voice_duration_ms } : {}),
         ...(attachment.voice_waveform ? { waveform: attachment.voice_waveform } : {}),
         ...(attachment.poster ? { poster: attachment.poster } : {}),
-      } };
-    }
-    return { ...row, fixture_text: fixture_text?.startsWith(marker) ? '附件详情不可用' : fixture_text };
+        ...(attachment.thumbnail ? { thumbnail: attachment.thumbnail } : {}),
+      };
+    };
+    if (album) return { ...row, fixture_text: album.caption, fixture_album: album.items.map(project) };
+    if (attachment) return { ...row, fixture_attachment: project(attachment) };
+    return { ...row, fixture_text: fixture_text?.startsWith(marker) || fixture_text?.startsWith(albumMarker) ? '附件详情不可用' : fixture_text };
   }
 
   markRead({ conversationId, seq }) {
@@ -1022,7 +1032,7 @@ class DesktopApi {
     return url;
   }
 
-  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE', replyTo, topicId, scope, voice) {
+  async sendAttachment(conversationId, filename, onProgress, poster, encryptionMode = 'E2EE', replyTo, topicId, scope, voice, caption = '', uploaded, clientId) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
     this.#sending.add(conversation);
@@ -1035,34 +1045,52 @@ class DesktopApi {
         transferProgress(onProgress, pending.attachmentType, 0)(0, 'confirm');
         return await this.#commitDraft(conversation, pending);
       }
-      const size = voice ? voice.bytes.length : (await stat(filename)).size;
-      if (size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
-      transferProgress(onProgress, voice ? 'audio/wav' : mediaType(filename), 1)(0, 'prepare');
-      const source = voice?.bytes ?? await readFile(filename);
-      if (source.length > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
-      const { bytes, metadata } = pack(source, filename, poster, voice?.duration);
-      const progress = transferProgress(onProgress, metadata.type, bytes.length);
-      const upload = await this.#request('/v1/media/uploads', { method: 'POST', auth: true, body: {
-        conversation_id: conversation, ciphertext_size: bytes.length,
-        ciphertext_sha256: createHash('sha256').update(bytes).digest('hex'),
-      } });
-      const response = await fetch(this.#blobUrl(upload.upload_url, 'upload'), {
-        method: 'PUT', body: uploadChunks(bytes, progress), duplex: 'half',
-        headers: { ...this.#instanceHeaders(), 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
-        redirect: 'error', signal: AbortSignal.timeout(120000),
-      }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
-      const version = response.headers.get('x-amz-version-id');
-      if (!response.ok || !version) throw new DesktopError('ATTACHMENT_NOT_READY', response.status);
-      progress(bytes.length, 'confirm');
-      await this.#request('/v1/media/uploads/' + id(upload.attachment_id) + '/complete', {
-        method: 'POST', auth: true, body: { object_version_id: version },
-      });
-      const draft = await this.#createDraft(conversation,
-        marker + JSON.stringify({ ...metadata, id: upload.attachment_id }), upload.attachment_id, metadata.type, encryptionMode, replyTo, topicId, scope);
+      const files = Array.isArray(filename) ? filename : [{ filename, poster }];
+      if (!files.length || files.length > albumLimit ||
+          (files.length > 1 && files.some(file => !mediaType(file.filename)))) throw new DesktopError('MEDIA_SELECTION_INVALID');
+      if (typeof caption !== 'string' || [...caption].length > 4000) throw new DesktopError('REQUEST_INVALID');
+      const items = [];
+      const generation = this.#sessionGeneration;
+      for (const file of files) {
+        const item = uploaded?.get(file.filename) ?? await this.#uploadAttachment(conversation, file.filename, file.poster, voice, onProgress);
+        if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
+        uploaded?.set(file.filename, item);
+        items.push(item);
+      }
+      const album = files.length > 1 || Boolean(caption && mediaType(files[0].filename));
+      const message = album ? albumMarker + JSON.stringify({ caption, items }) : marker + JSON.stringify(items[0]);
+      const draft = await this.#createDraft(conversation, message, items.map(item => item.id), items[0].type,
+        encryptionMode, replyTo, topicId, scope, clientId);
       return await this.#commitDraft(conversation, draft);
     } finally {
       this.#sending.delete(conversation);
     }
+  }
+
+  async #uploadAttachment(conversation, filename, poster, voice, onProgress) {
+    const size = voice ? voice.bytes.length : (await stat(filename)).size;
+    if (size > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+    transferProgress(onProgress, voice ? 'audio/wav' : mediaType(filename), 1)(0, 'prepare');
+    const source = voice?.bytes ?? await readFile(filename);
+    if (source.length > maxAttachmentSize) throw new DesktopError('PAYLOAD_TOO_LARGE');
+    const { bytes, metadata } = pack(source, filename, poster, voice?.duration);
+    const progress = transferProgress(onProgress, metadata.type, bytes.length);
+    const upload = await this.#request('/v1/media/uploads', { method: 'POST', auth: true, body: {
+      conversation_id: conversation, ciphertext_size: bytes.length,
+      ciphertext_sha256: createHash('sha256').update(bytes).digest('hex'),
+    } });
+    const response = await fetch(this.#blobUrl(upload.upload_url, 'upload'), {
+      method: 'PUT', body: uploadChunks(bytes, progress), duplex: 'half',
+      headers: { ...this.#instanceHeaders(), 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
+      redirect: 'error', signal: AbortSignal.timeout(120000),
+    }).catch(() => { throw new DesktopError('NETWORK_UNAVAILABLE'); });
+    const version = response.headers.get('x-amz-version-id');
+    if (!response.ok || !version) throw new DesktopError('ATTACHMENT_NOT_READY', response.status);
+    progress(bytes.length, 'confirm');
+    await this.#request('/v1/media/uploads/' + id(upload.attachment_id) + '/complete', {
+      method: 'POST', auth: true, body: { object_version_id: version },
+    });
+    return { ...metadata, id: upload.attachment_id };
   }
 
   attachmentName(attachmentId) {
@@ -1075,6 +1103,17 @@ class DesktopApi {
     return { type: entry.type, size: entry.size };
   }
 
+  async #mediaLocation(attachmentId, preview) {
+    const path = '/v1/media/attachments/' + id(attachmentId);
+    if (preview) {
+      try { return await this.#request(path + '/preview', { auth: true }); }
+      catch (error) {
+        if (!(error.status === 501 && error.code === 'NOT_IMPLEMENTED') && error.code !== 'ROUTE_NOT_FOUND') throw error;
+      }
+    }
+    return this.#request(path + '/download', { auth: true });
+  }
+
   async *videoBytes(attachmentId, start, end, signal) {
     this.streamableVideo(attachmentId);
     const entry = this.#attachments.get(attachmentId);
@@ -1082,7 +1121,7 @@ class DesktopApi {
     let index = Math.floor(start / videoChunkSize);
     const last = Math.floor(end / videoChunkSize);
     const stride = videoChunkSize + tagSize;
-    const location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+    const location = await this.#mediaLocation(entry.id, true);
     const part = (chunk, index) => chunk.subarray(Math.max(0, start - index * videoChunkSize),
       Math.min(chunk.length, end - index * videoChunkSize + 1));
     for (; index <= last; index++) {
@@ -1141,8 +1180,8 @@ class DesktopApi {
 
   async #attachmentBytes(attachmentId, preview, onProgress, inline = false, signal) {
     const entry = this.#attachments.get(id(attachmentId));
-    if (!entry || (inline && !canLoadInline(entry.type, entry.size)) ||
-        (preview && !canPreview(entry.type, entry.size))) throw new DesktopError('RESOURCE_NOT_FOUND');
+    if (!entry || (!entry.albumImage && ((inline && !canLoadInline(entry.type, entry.size)) ||
+        (preview && !canPreview(entry.type, entry.size))))) throw new DesktopError('RESOURCE_NOT_FOUND');
     const expected = ciphertextSize(entry);
     const epoch = this.#cacheEpoch;
     const generation = this.#sessionGeneration;
@@ -1158,9 +1197,9 @@ class DesktopApi {
     let location;
     try {
       await this.#deviceEndpoint();
-      location = await this.#request('/v1/media/attachments/' + entry.id + '/download', { auth: true });
+      location = await this.#mediaLocation(entry.id, preview);
     } catch (error) {
-      if (error.code === 'NETWORK_UNAVAILABLE') {
+      if (preview && error.code === 'NETWORK_UNAVAILABLE') {
         const local = cached();
         if (local) return local;
       } else if (entry.cacheKey && generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
@@ -1211,6 +1250,38 @@ class DesktopApi {
     await writeFile(filename, bytes);
   }
 
+  async forwardMedia({ messageId, conversationId, encryptionMode, clientId }) {
+    const source = id(messageId);
+    const destination = id(conversationId);
+    if (!uuidPattern.test(clientId)) throw new DesktopError('REQUEST_INVALID');
+    if (this.#sending.has(destination)) throw new DesktopError('SEND_IN_PROGRESS');
+    this.#sending.add(destination);
+    try {
+      const pending = this.#pending.get(destination);
+      if (pending) {
+        if (pending.forwardSource !== source) throw new DesktopError('RETRY_PREVIOUS_MESSAGE');
+        return await this.#commitDraft(destination, pending);
+      }
+      const row = await this.room({ operation: 'message', target: source });
+      const items = row.fixture_album ?? (row.fixture_attachment ? [row.fixture_attachment] : []);
+      if (!items.length || row.content_state === 'RECALLED') throw new DesktopError('RESOURCE_NOT_FOUND');
+      const { attachments } = await this.#request('/v1/messages/' + source + '/forward-media', { method: 'POST', auth: true,
+        body: { conversation_id: destination, client_message_id: clientId } });
+      const mapping = new Map(attachments.map(item => [item.source_attachment_id, id(item.attachment_id)]));
+      const copies = items.map(item => {
+        const entry = this.#attachments.get(item.id);
+        if (!entry || !mapping.has(item.id)) throw new DesktopError('ATTACHMENT_NOT_READY');
+        const { cacheKey, albumImage, ...metadata } = entry;
+        return { ...metadata, id: mapping.get(item.id) };
+      });
+      const message = row.fixture_album ? albumMarker + JSON.stringify({ caption: row.fixture_text, items: copies }) :
+        marker + JSON.stringify(copies[0]);
+      const draft = await this.#createDraft(destination, message, copies.map(item => item.id), copies[0].type,
+        encryptionMode, undefined, undefined, undefined, clientId, source);
+      return await this.#commitDraft(destination, draft);
+    } finally { this.#sending.delete(destination); }
+  }
+
   async send({ conversationId, message, encryptionMode = 'E2EE', replyTo, topicId, scope }) {
     const conversation = id(conversationId);
     if (this.#sending.has(conversation)) throw new DesktopError('SEND_IN_PROGRESS');
@@ -1239,7 +1310,7 @@ class DesktopApi {
     return createHash('sha256').update(this.#storageScope + '|' + id(session.device_id)).digest('hex');
   }
 
-  async #createDraft(conversation, message, attachment, attachmentType, encryptionMode, replyTo, topicId, scope) {
+  async #createDraft(conversation, message, attachment, attachmentType, encryptionMode, replyTo, topicId, scope, clientId = randomUUID(), forwardSource) {
     const session = this.#session;
     const generation = this.#sessionGeneration;
     if (!['CLOUD', 'E2EE'].includes(encryptionMode)) throw new DesktopError('REQUEST_INVALID');
@@ -1264,10 +1335,10 @@ class DesktopApi {
       };
     }
     if (generation !== this.#sessionGeneration) throw new DesktopError('AUTH_REQUIRED');
-    const draft = { text: message, attachment, attachmentType, scope, body: {
-      conversation_id: conversation, client_message_id: randomUUID(),
+    const draft = { text: message, attachment, attachmentType, scope, forwardSource, body: {
+      conversation_id: conversation, client_message_id: clientId,
       encryption_mode: encryptionMode, protocol_version: 1, ...delivery,
-      ...(attachment && { attachment_ids: [attachment] }),
+      ...(attachment && { attachment_ids: attachment }),
     } };
     try {
       await this.#localState?.save(this.#localStateKey(session), draft);

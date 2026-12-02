@@ -63,12 +63,16 @@ class AttachmentMessage extends StatefulWidget {
     required this.api,
     required this.session,
     this.inlinePlayback,
+    this.compactLabel,
+    this.allowDownload = true,
   });
 
   final FixtureAttachment attachment;
   final ImApi api;
   final Session session;
   final InlineVideoPlayback? inlinePlayback;
+  final String? compactLabel;
+  final bool allowDownload;
 
   @override
   State<AttachmentMessage> createState() => _AttachmentMessageState();
@@ -80,6 +84,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   int? _percent;
   String? _failure;
   Uint8List? _image;
+  Uint8List? _compactPoster;
+  static Future<void> _thumbnailQueue = Future<void>.value();
   double? _coverAspect;
   Future<Uint8List>? _thumbnail;
   VideoPlayerController? _video;
@@ -99,7 +105,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   FixtureAttachment get _item => widget.attachment;
   bool get _media => _item.isImage || _item.isVideo;
-  bool get _autoplay => _item.isVideo && widget.inlinePlayback != null;
+  bool get _autoplay =>
+      widget.compactLabel == null &&
+      _item.isVideo &&
+      widget.inlinePlayback != null;
   bool get _shouldPlayInline =>
       _visible && !_inlineFailed && widget.inlinePlayback?.enabled == true;
 
@@ -133,6 +142,14 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     super.initState();
     if (_autoplay) widget.inlinePlayback!.addListener(_inlinePlaybackChanged);
     final poster = _item.poster;
+    if (widget.compactLabel != null) {
+      if (_item.isImage &&
+          poster == null &&
+          _item.size <= maxAttachmentPreview) {
+        _thumbnailQueue = _thumbnailQueue.then((_) => _loadGridThumbnail());
+      }
+      return;
+    }
     if (poster != null) unawaited(_measureImage(poster));
     if (_item.isImage && _item.size <= _thumbnailLimit) {
       final thumbnail = widget.api.downloadFixtureAttachment(
@@ -150,6 +167,56 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           },
         ),
       );
+    }
+  }
+
+  Future<void> _loadGridThumbnail() async {
+    if (!mounted) return;
+    try {
+      final bytes = await widget.api.downloadFixtureAttachment(
+        widget.session,
+        _item,
+      );
+      if (!mounted) return;
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      try {
+        final descriptor = await ui.ImageDescriptor.encoded(buffer);
+        try {
+          final ratio = math.min(
+            1.0,
+            180 / math.max(descriptor.width, descriptor.height),
+          );
+          final codec = await descriptor.instantiateCodec(
+            targetWidth: math.max(1, (ratio * descriptor.width).round()),
+            targetHeight: math.max(1, (ratio * descriptor.height).round()),
+          );
+          try {
+            final frame = await codec.getNextFrame();
+            try {
+              final png = await frame.image.toByteData(
+                format: ui.ImageByteFormat.png,
+              );
+              if (mounted && png != null)
+                setState(
+                  () => _compactPoster = png.buffer.asUint8List(
+                    png.offsetInBytes,
+                    png.lengthInBytes,
+                  ),
+                );
+            } finally {
+              frame.image.dispose();
+            }
+          } finally {
+            codec.dispose();
+          }
+        } finally {
+          descriptor.dispose();
+        }
+      } finally {
+        buffer.dispose();
+      }
+    } on Exception {
+      // A tap on the tile retries the full preview.
     }
   }
 
@@ -459,14 +526,20 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         if (mounted) await _prepareVideo(userInitiated: true);
         return;
       }
-      final bytes =
-          _image ??
-          await (_thumbnail ??
-              widget.api.downloadFixtureAttachment(
-                widget.session,
-                _item,
-                onProgress: _reportProgress,
-              ));
+      final bytes = save
+          ? await widget.api.downloadFixtureAttachment(
+              widget.session,
+              _item,
+              onProgress: _reportProgress,
+              export: true,
+            )
+          : _image ??
+                await (_thumbnail ??
+                    widget.api.downloadFixtureAttachment(
+                      widget.session,
+                      _item,
+                      onProgress: _reportProgress,
+                    ));
       if (!mounted) return;
       if (save) {
         final selected = await FilePicker.saveFile(
@@ -511,7 +584,9 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           name: _item.name,
           image: _image,
           video: video,
-          save: (onFailure) => _load(save: true, onFailure: onFailure),
+          save: widget.allowDownload
+              ? (onFailure) => _load(save: true, onFailure: onFailure)
+              : null,
         ),
       );
       await Navigator.of(context).push<void>(route);
@@ -524,7 +599,17 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       } on Exception {
         _inlineFailed = true;
       } finally {
-        if (mounted) setState(() => _viewing = false);
+        if (mounted)
+          setState(() {
+            _viewing = false;
+            if (widget.compactLabel != null) _image = null;
+          });
+        if (widget.compactLabel != null && mounted && _video != null) {
+          unawaited(_disposeVideo(_video, _videoDirectory, _videoSource));
+          _video = null;
+          _videoDirectory = null;
+          _videoSource = null;
+        }
         playback?.closeViewer(_videoTile);
       }
     }
@@ -668,19 +753,20 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                     ),
                   ),
                 ),
-                Positioned(
-                  right: 4,
-                  top: 4,
-                  child: IconButton(
-                    tooltip: '下载媒体',
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black87,
-                      foregroundColor: Colors.white,
+                if (widget.allowDownload)
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: IconButton(
+                      tooltip: '下载媒体',
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.black87,
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.download_for_offline_outlined),
+                      onPressed: _busy ? null : () => _load(save: true),
                     ),
-                    icon: const Icon(Icons.download_for_offline_outlined),
-                    onPressed: _busy ? null : () => _load(save: true),
                   ),
-                ),
               ],
             ),
           ),
@@ -693,6 +779,53 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    if (widget.compactLabel case final position?) {
+      final poster = _item.poster ?? _compactPoster;
+      return Material(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (poster != null)
+              Image(
+                image: ResizeImage(
+                  MemoryImage(poster),
+                  width: 240,
+                  height: 240,
+                  policy: ResizeImagePolicy.fit,
+                ),
+                fit: BoxFit.cover,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) =>
+                    const Icon(Icons.broken_image_outlined),
+              ),
+            if (_item.isVideo)
+              const Center(
+                child: CircleAvatar(
+                  radius: 17,
+                  backgroundColor: Colors.black87,
+                  child: Icon(Icons.play_arrow, color: Colors.white),
+                ),
+              )
+            else if (poster == null)
+              const Center(child: Icon(Icons.image_outlined)),
+            if (_busy) const Center(child: CircularProgressIndicator()),
+            if (_failure != null) const Center(child: Icon(Icons.refresh)),
+            Material(
+              color: Colors.transparent,
+              child: Semantics(
+                button: true,
+                label:
+                    '${_item.isVideo ? '播放视频' : '查看图片'} $position，${_item.name}',
+                child: InkWell(onTap: _busy ? null : _openMedia),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: _media
@@ -733,11 +866,13 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                       subtitle: Text(
                         '$_extension · ${formatAttachmentSize(_item.size)}',
                       ),
-                      trailing: IconButton(
-                        tooltip: '下载文件',
-                        icon: const Icon(Icons.file_download_outlined),
-                        onPressed: _busy ? null : () => _load(save: true),
-                      ),
+                      trailing: !widget.allowDownload
+                          ? null
+                          : IconButton(
+                              tooltip: '下载文件',
+                              icon: const Icon(Icons.file_download_outlined),
+                              onPressed: _busy ? null : () => _load(save: true),
+                            ),
                     ),
                     _feedback(),
                   ],
@@ -781,7 +916,7 @@ class _MediaViewer extends StatefulWidget {
   final String name;
   final Uint8List? image;
   final VideoPlayerController? video;
-  final Future<void> Function(ValueChanged<String> onFailure) save;
+  final Future<void> Function(ValueChanged<String> onFailure)? save;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -813,7 +948,7 @@ class _MediaViewerState extends State<_MediaViewer> {
       _failure = null;
     });
     try {
-      await widget.save((message) {
+      await widget.save!((message) {
         if (mounted) setState(() => _failure = message);
       });
     } finally {
@@ -872,11 +1007,12 @@ class _MediaViewerState extends State<_MediaViewer> {
         ),
         title: Text(widget.name, overflow: TextOverflow.ellipsis),
         actions: [
-          IconButton(
-            tooltip: '保存媒体',
-            onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.download_for_offline_outlined),
-          ),
+          if (widget.save != null)
+            IconButton(
+              tooltip: '保存媒体',
+              onPressed: _saving ? null : _save,
+              icon: const Icon(Icons.download_for_offline_outlined),
+            ),
         ],
       ),
       body: SafeArea(
@@ -917,8 +1053,13 @@ class _MediaViewerState extends State<_MediaViewer> {
                           minScale: 1,
                           maxScale: 4,
                           child: SizedBox.expand(
-                            child: Image.memory(
-                              image,
+                            child: Image(
+                              image: ResizeImage(
+                                MemoryImage(image),
+                                width: 2400,
+                                height: 2400,
+                                policy: ResizeImagePolicy.fit,
+                              ),
                               fit: BoxFit.contain,
                               errorBuilder: (_, _, _) => const Center(
                                 child: Text(

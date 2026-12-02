@@ -2,6 +2,10 @@
 
 已从 [设计方向](../../DESIGN.md) 和 [设计系统](DESIGN_SYSTEM.md) 进入首批实施。重构前证据见 [现状报告](PROJECT_UI_AUDIT.md)。
 
+## 图文相册与媒体权限
+
+示例消息包含八张图片、一段视频和一段共用说明。两端按同一选择顺序展示，点击格子进入对应媒体。群组或频道所有者可以单独关闭保存到设备，以及转发至个人、群组、频道中的任意一项。[Windows 相册](../../output/playwright/media-albums/desktop-album.png) · [移动相册](../../output/playwright/media-albums/mobile-album.png) · [桌面端权限设置](../../output/playwright/media-albums/desktop-media-policy.png)
+
 ## 事件视界皮肤与品牌开屏
 
 | 查看内容 | 预览 |

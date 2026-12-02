@@ -9,6 +9,7 @@ import { array, bytes, fields, integer, optional, string } from './input.js';
 import { conversationList, loadMessage, messageHistory, type Ack } from './projections.js';
 import { cloudMessageKey, sealText } from './sealed-text.js';
 import { Social, SocialModule } from './social.js';
+import { bindMessageMedia, prepareForward, validateAlbum } from './message-media.js';
 import { claimPackages, packageKind, publishPackages, type packageInput } from './key-packages.js';
 import { loadMlsState } from './mls-state.js';
 import { Sync, SyncModule } from './sync.js';
@@ -240,6 +241,8 @@ export class Messages {
         return { created: false, value: { ...ack, client_message_id: clientId } };
       }
       if (d.crypto_protocol) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Use the MLS message endpoint.');
+      if (req.attachment_ids.length > 9) throw invalid();
+      if (cloud) validateAlbum(cloud.cloudContent, req.attachment_ids);
       if (d.kind === 'DIRECT') await this.social.assertFriends(tx, p.user_id, counterpart(d, p.user_id));
       else assertRoomPublisher(d);
       if (d.encryption_mode !== req.encryption_mode) throw fail(409, 'STATE_CONFLICT', 'Message mode differs from the conversation mode.');
@@ -280,14 +283,7 @@ export class Messages {
         await tx.query('INSERT INTO im.message_envelopes(app_id,message_id,recipient_device_id,ciphertext) VALUES($1,$2,$3,$4)',
           [app, id, envelope.recipient_device_id, envelope.ciphertext]);
       }
-      if (req.attachment_ids.length) {
-        const bound = await tx.query(`UPDATE im.message_attachments SET message_id=$5
-          WHERE app_id=$1 AND conversation_id=$2 AND uploader_device_id=$3 AND id=ANY($4::text[])
-          AND state='READY' AND object_version_id IS NOT NULL
-          AND (storage_revision IS NOT NULL OR object_version_id=id) AND message_id IS NULL AND expires_at>now()`,
-        [app, d.id, p.device_id, req.attachment_ids, id]);
-        if (bound.rowCount !== req.attachment_ids.length) throw fail(409, 'ATTACHMENT_NOT_READY', 'Attachment unavailable.');
-      }
+      await bindMessageMedia(tx, app, p, d.id, d.kind, clientId, id, req.attachment_ids);
       await this.sync.emit(tx, 'message.receive', id, {}, ...await roomRecipients(tx, app, d));
       return { created: true, value: { client_message_id: clientId, message_id: id, conversation_id: d.id, seq, committed_at } };
     });
@@ -305,6 +301,18 @@ export class Messages {
     if (reply && (await this.discussion(p, reply)).id !== id) throw missing();
     const items = await messageHistory(q, app, p, id, before ? counter(before) : null, limit + 1, this.cloudKey, topic, reply);
     return { items: items.slice(0, limit), next_before_seq: items.length > limit ? items[limit - 1].seq : null };
+  }
+
+  async forwardMedia(p: Principal, source: string, destination: string, clientId: string) {
+    const request = uuid(clientId);
+    if (!identifier.test(source) || !identifier.test(destination)) throw invalid();
+    return this.db.mutate(async q => {
+      await this.identity.sessionPrincipal(q, p.session_id);
+      const target = await conversationAccess(q, this.config.app, p, destination);
+      if (target.kind === 'DIRECT') await this.social.assertFriends(q, p.user_id, counterpart(target, p.user_id));
+      else assertRoomPublisher(target);
+      return prepareForward(q, this.config.app, p, source, target, request);
+    });
   }
 
   private async discussionRoom(q: Queryable, p: Principal, channel: string) {

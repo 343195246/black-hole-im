@@ -24,6 +24,7 @@ import 'brand_launch.dart';
 import 'attachment_message.dart';
 import 'user_profile.dart';
 import 'voice_message.dart';
+import 'media_album.dart';
 
 part 'group_management.dart';
 part 'report_dialog.dart';
@@ -35,11 +36,11 @@ part 'servers.dart';
 const _videoPosterChannel = MethodChannel('blackhole/video-poster');
 const _localStateChannel = MethodChannel('blackhole/local-state');
 
-Future<Uint8List?> _videoPoster(String? path) async {
+Future<Uint8List?> _videoPoster(String? path, {bool image = false}) async {
   if (path == null) return null;
   try {
     return await _videoPosterChannel
-        .invokeMethod<Uint8List>('firstFrame', path)
+        .invokeMethod<Uint8List>(image ? 'imageThumbnail' : 'firstFrame', path)
         .timeout(const Duration(seconds: 3));
   } on Exception {
     return null;
@@ -2895,6 +2896,8 @@ class _Conversation extends StatefulWidget {
 class _ConversationState extends State<_Conversation>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  final _selection = <AlbumSelection>[];
+  bool _picking = false;
   final _composerFocus = FocusNode();
   String? _mentionQuery;
   Future<JsonObject?>? _mentionMembers;
@@ -2926,6 +2929,7 @@ class _ConversationState extends State<_Conversation>
   final _messageIndex = <String, JsonObject>{};
   final _messageChanges = <String, JsonObject?>{};
   bool _changingMessage = false;
+  final _forwardRequests = <(String, String), String>{};
   bool _snapshotPending = false;
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
   Timer? _readTimer;
@@ -3078,19 +3082,48 @@ class _ConversationState extends State<_Conversation>
   }
 
   Future<void> _chooseAttachment() async {
-    final choice = await _showActions(context, '添加附件', [
-      _choice('image', '图片', Icons.image_outlined),
-      _choice('video', '视频', Icons.videocam_outlined),
-      _choice('file', '文件', Icons.insert_drive_file_outlined),
-    ]);
-    if (choice == null || !mounted) return;
-    await _send(
-      pick: switch (choice) {
-        'image' => FileType.image,
-        'video' => FileType.video,
-        _ => FileType.any,
-      },
-    );
+    if (_picking || _sending || _pending != null) return;
+    _picking = true;
+    try {
+      final choice = await _showActions(context, '添加附件', [
+        _choice('media', '图片和视频', Icons.photo_library_outlined),
+        if (_selection.isEmpty)
+          _choice('file', '文件', Icons.insert_drive_file_outlined),
+      ]);
+      if (choice == null || !mounted) return;
+      if (choice == 'file') {
+        await _send(pick: FileType.any);
+        return;
+      }
+      final files = await FilePicker.pickFiles(type: FileType.media);
+      if (!mounted ||
+          files.isEmpty ||
+          _sending ||
+          _pending != null ||
+          !_canSend)
+        return;
+      if (files.length + _selection.length > maxAlbumItems) {
+        _attachmentNotice('每条消息最多可添加 9 张图片或视频。');
+        return;
+      }
+      for (final file in files) {
+        if (attachmentMediaType(file.name) == null) {
+          _attachmentNotice('此媒体格式暂不支持，请选择其他文件。');
+          return;
+        }
+        if ((await file.length() ?? 0) > maxAttachmentSize) {
+          if (mounted) _attachmentNotice('每个媒体文件不能超过 100 MB。');
+          return;
+        }
+      }
+      if (mounted && !_sending && _pending == null && _canSend) {
+        setState(() => _selection.addAll(files.map(AlbumSelection.new)));
+      }
+    } on Exception {
+      if (mounted) _attachmentNotice('无法读取所选媒体，请重试。');
+    } finally {
+      _picking = false;
+    }
   }
 
   @override
@@ -3118,6 +3151,12 @@ class _ConversationState extends State<_Conversation>
           _pending = draft;
           if (draft != null && draft['attachment_ids'] == null) {
             _composer.text = widget.api.fixtureDraftText(draft);
+          } else if (draft != null) {
+            final album = MediaAlbum.parse(
+              widget.api.fixtureDraftText(draft),
+              draft['attachment_ids'],
+            );
+            if (album != null) _composer.text = album.caption;
           }
           _composerReady = true;
         });
@@ -3497,7 +3536,7 @@ class _ConversationState extends State<_Conversation>
           context: context,
           builder: (context) => AlertDialog(
             title: const Text('消息'),
-            content: SelectableText(_message(message)),
+            content: SelectableText(_summary(message)),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
@@ -3552,10 +3591,57 @@ class _ConversationState extends State<_Conversation>
     if (!_composerReady ||
         !_canSend ||
         _sending ||
-        (_pending == null && message.isEmpty && pick == null && voice == null))
+        (_pending == null &&
+            message.isEmpty &&
+            _selection.isEmpty &&
+            pick == null &&
+            voice == null))
       return false;
     setState(() => _sending = true);
     try {
+      if (_pending == null && _selection.isNotEmpty) {
+        if (message.runes.length > maxAlbumCaption) {
+          _attachmentNotice('媒体说明最多 2000 个字符。');
+          return false;
+        }
+        final items = <JsonObject>[];
+        for (final (index, selected) in _selection.indexed) {
+          if (!mounted || !_canSend) return false;
+          final file = selected.file;
+          setState(() {
+            _uploadKind = '媒体 ${index + 1}/${_selection.length}';
+            _uploadPercent = null;
+          });
+          selected.metadata ??= await widget.api.uploadAttachment(
+            widget.session,
+            widget.id,
+            await file.readAsBytes(),
+            file.name,
+            poster: await _videoPoster(
+              file.path,
+              image:
+                  attachmentMediaType(file.name)?.startsWith('image/') == true,
+            ),
+            encryptionMode: widget.encryptionMode,
+            onProgress: (loaded, total) {
+              final percent = total > 0 ? loaded * 100 ~/ total : 0;
+              if (mounted && _uploadPercent != percent)
+                setState(() => _uploadPercent = percent);
+            },
+          );
+          items.add(selected.metadata!);
+        }
+        if (!mounted || !_canSend) return false;
+        _pending = await widget.api.fixtureMessage(
+          widget.session,
+          widget.id,
+          albumMarker + jsonEncode({'caption': message, 'items': items}),
+          attachmentIds: items.map((item) => stringField(item, 'id')).toList(),
+          encryptionMode: widget.encryptionMode,
+          replyTo: _discussionPost ?? _reply?['message_id'] as String?,
+          topicId: _topicId ?? _reply?['topic_id'] as String?,
+        );
+      }
       if (_pending == null && (pick != null || voice != null)) {
         final file = pick == null
             ? null
@@ -3612,19 +3698,25 @@ class _ConversationState extends State<_Conversation>
         scope: _draftScope,
       );
       if (!mounted) return true;
-      if (body['attachment_ids'] == null)
-        _ownMessages[stringField(ack, 'message_id')] = widget.api
-            .fixtureDraftText(body);
+      final sentText = widget.api.fixtureDraftText(body);
+      _ownMessages[stringField(ack, 'message_id')] = sentText;
       setState(() {
         _pending = null;
         _reply = null;
-        if (body['attachment_ids'] == null) _composer.clear();
+        if (sentText.startsWith(albumMarker) || body['attachment_ids'] == null)
+          _composer.clear();
+        _selection.clear();
       });
       await _refresh();
       return true;
     } on ImApiError catch (error) {
       if (!mounted) return false;
       if (_handleBan(error)) return false;
+      if (error.code == 'ATTACHMENT_NOT_READY') {
+        for (final selected in _selection) {
+          selected.metadata = null;
+        }
+      }
       if (widget.group && error.code == 'FORBIDDEN') unawaited(_refreshRoom());
       if (_mlsChat &&
           (error.code.startsWith('MLS_') || error.code == 'STATE_CONFLICT')) {
@@ -3720,8 +3812,120 @@ class _ConversationState extends State<_Conversation>
             sender != widget.peer);
   }
 
+  bool _canDownload(JsonObject row) =>
+      _room?['media_allow_download'] != false &&
+      row['media_allow_download'] != false;
+
+  Future<void> _saveMedia(JsonObject row, List<FixtureAttachment> items) async {
+    final selected = items.length == 1
+        ? items.single
+        : await showDialog<FixtureAttachment>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: const Text('选择要保存的媒体'),
+              scrollable: true,
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final (i, item) in items.indexed)
+                    ListTile(
+                      title: Text('${i + 1}. ${item.name}'),
+                      onTap: () => Navigator.pop(context, item),
+                    ),
+                ],
+              ),
+            ),
+          );
+    if (!mounted || selected == null) return;
+    try {
+      final current = _messageIndex[row['message_id']];
+      if (current == null ||
+          current['content_state'] == 'RECALLED' ||
+          !_canDownload(current))
+        throw const ImApiError('MEDIA_DOWNLOAD_FORBIDDEN');
+      final bytes = await widget.api.downloadFixtureAttachment(
+        widget.session,
+        selected,
+        export: true,
+      );
+      if (!mounted) return;
+      final result = await FilePicker.saveFile(
+        fileName: selected.name,
+        bytes: bytes,
+      );
+      if (mounted && result != null) _attachmentNotice('媒体已保存。');
+    } on ImApiError catch (error) {
+      if (mounted) _attachmentNotice(error.message);
+    } on Exception {
+      if (mounted) _attachmentNotice('无法保存此媒体，请重试。');
+    }
+  }
+
+  List<String> _shareTargets(JsonObject row) => mediaShareTargets.where((type) {
+    final room = _room?['media_share_targets'];
+    final message = row['media_share_targets'];
+    return (room == null || room is List && room.contains(type)) &&
+        (message == null || message is List && message.contains(type));
+  }).toList();
+
+  Future<void> _forwardMedia(JsonObject row, String type) async {
+    if (_changingMessage || !_shareTargets(row).contains(type)) return;
+    _changingMessage = true;
+    try {
+      final target = await showDialog<JsonObject>(
+        context: context,
+        builder: (_) => MediaDestinationPicker(
+          api: widget.api,
+          session: widget.session,
+          type: type,
+          currentId: widget.id,
+          titleFor: _conversationTitle,
+          canSend: (row) =>
+              row['type'] == 'DIRECT' ||
+              row['publishing_paused'] != true &&
+                  (row['can_send'] as bool? ?? _canSendInRoom(row)),
+        ),
+      );
+      if (!mounted || target == null || _banned) return;
+      final sourceId = stringField(row, 'message_id');
+      final current = _messageIndex[sourceId];
+      if (current == null ||
+          current['content_state'] == 'RECALLED' ||
+          !_shareTargets(current).contains(type)) {
+        throw const ImApiError('MEDIA_SHARE_FORBIDDEN');
+      }
+      final targetId = stringField(target, 'conversation_id');
+      final key = (sourceId, targetId);
+      final request = _forwardRequests.putIfAbsent(key, fixtureUuid);
+      await widget.api.forwardMedia(
+        widget.session,
+        sourceMessage: sourceId,
+        target: targetId,
+        mode: _chatMode(target),
+        requestId: request,
+        content: _message(current),
+        sourceIds: (current['attachment_ids'] as List).cast<String>(),
+      );
+      _forwardRequests.remove(key);
+      if (mounted) _attachmentNotice('已分享到${_conversationTitle(target)}。');
+    } on ImApiError catch (error) {
+      if (mounted) _attachmentNotice(error.message);
+    } finally {
+      _changingMessage = false;
+    }
+  }
+
   Future<void> _showMessageActions(JsonObject row) async {
     final available = row['content_state'] != 'RECALLED';
+    final content = _message(row);
+    final legacy = FixtureAttachment.fromPayload(
+      content,
+      row['attachment_ids'],
+    );
+    final items =
+        MediaAlbum.parse(content, row['attachment_ids'])?.items ??
+        [if (legacy != null && (legacy.isImage || legacy.isVideo)) legacy];
+    final media = available && items.isNotEmpty;
     final timestamp = _messageTimestamp(row);
     final recall =
         (_isOwnMessage(row) || _manager) &&
@@ -3730,6 +3934,11 @@ class _ConversationState extends State<_Conversation>
             timestamp == null ||
             DateTime.now().difference(timestamp) < const Duration(minutes: 2));
     final choice = await _showActions(context, '消息操作', [
+      if (media && _canDownload(row))
+        _choice('save', '下载媒体', Icons.download_outlined),
+      if (media)
+        for (final type in _shareTargets(row))
+          _choice(type, '分享至${mediaTargetLabel(type)}', Icons.forward_outlined),
       if (!_mlsChat &&
           !_channel &&
           _discussionPost == null &&
@@ -3759,6 +3968,10 @@ class _ConversationState extends State<_Conversation>
     ]);
     if (!mounted || choice == null) return;
     switch (choice) {
+      case 'save':
+        await _saveMedia(row, items);
+      case 'DIRECT' || 'GROUP' || 'CHANNEL':
+        await _forwardMedia(row, choice);
       case 'reply':
         setState(() => _reply = row);
         _composerFocus.requestFocus();
@@ -3771,7 +3984,7 @@ class _ConversationState extends State<_Conversation>
             _composerReady &&
                 (row['content_state'] == 'AVAILABLE' ||
                     row['content_state'] == 'LOCAL_ONLY') &&
-                !message.startsWith(attachmentMarker)
+                !isAttachmentPayload(message)
             ? message
             : null;
         await _openReport(
@@ -3989,6 +4202,15 @@ class _ConversationState extends State<_Conversation>
                 : null,
           )
         : null;
+    final album = _composerReady
+        ? MediaAlbum.parse(
+            content,
+            row['attachment_ids'],
+            cloudMessage: row['encryption_mode'] == 'CLOUD'
+                ? "${widget.id}|${row['message_id']}"
+                : null,
+          )
+        : null;
     final time = timestamp == null
         ? null
         : MaterialLocalizations.of(context).formatTimeOfDay(
@@ -4058,7 +4280,16 @@ class _ConversationState extends State<_Conversation>
                             onPressed: () => _showRoomMessage(reply),
                             child: const Text('查看原消息'),
                           ),
-                        if (attachment?.voiceDurationMs case final duration?)
+                        if (album != null)
+                          AlbumMessage(
+                            album: album,
+                            api: widget.api,
+                            session: widget.session,
+                            allowDownload: _canDownload(row),
+                            playback: _inlinePlayback,
+                          )
+                        else if (attachment?.voiceDurationMs
+                            case final duration?)
                           VoiceMessagePlayer(
                             key: ValueKey(attachment!.id),
                             durationMs: duration,
@@ -4073,15 +4304,14 @@ class _ConversationState extends State<_Conversation>
                           AttachmentMessage(
                             key: ValueKey(attachment.id),
                             attachment: attachment,
+                            allowDownload: _canDownload(row),
                             api: widget.api,
                             session: widget.session,
                             inlinePlayback: _inlinePlayback,
                           )
                         else
                           Text(
-                            content.startsWith(attachmentMarker)
-                                ? '附件详情不可用'
-                                : content,
+                            isAttachmentPayload(content) ? '附件详情不可用' : content,
                             style: theme.textTheme.bodyLarge?.copyWith(
                               height: 1.5,
                             ),
@@ -4215,8 +4445,7 @@ class _ConversationState extends State<_Conversation>
     final row = _messageIndex[selection['message_id']];
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final content = row == null ? '原消息不可用' : _message(row);
-    final summary = content.startsWith(attachmentMarker) ? '附件消息' : content;
+    final summary = row == null ? '原消息不可用' : _summary(row);
     final author = row == null
         ? null
         : _messageAuthor(row, own: _isOwnMessage(row));
@@ -4272,6 +4501,14 @@ class _ConversationState extends State<_Conversation>
         ),
       ),
     );
+  }
+
+  String _summary(JsonObject row) {
+    final text = _message(row);
+    if (!isAttachmentPayload(text)) return text;
+    final album = MediaAlbum.parse(text, row['attachment_ids']);
+    if (album == null) return '附件消息';
+    return album.caption.isEmpty ? '${album.items.length} 个媒体' : album.caption;
   }
 
   String _message(JsonObject row) {
@@ -4585,6 +4822,16 @@ class _ConversationState extends State<_Conversation>
             ),
           ),
         if (_composerReady && _canSend)
+          if (_selection.isNotEmpty)
+            AlbumSelectionBar(
+              items: _selection,
+              enabled: !_sending && _pending == null,
+              onRemove: (index) => setState(() => _selection.removeAt(index)),
+              onMove: (from, to) => setState(
+                () => _selection.insert(to, _selection.removeAt(from)),
+              ),
+            ),
+        if (_composerReady && _canSend)
           SafeArea(
             top: false,
             minimum: const EdgeInsets.fromLTRB(10, 4, 10, 8),
@@ -4595,6 +4842,7 @@ class _ConversationState extends State<_Conversation>
                   enabled: !_sending && _pending == null && !_inCall,
                   showMicrophone:
                       !_composerHasText &&
+                      _selection.isEmpty &&
                       _pending == null &&
                       !_sending &&
                       !_inCall,
@@ -4605,7 +4853,10 @@ class _ConversationState extends State<_Conversation>
                     children: [
                       IconButton(
                         tooltip: '添加媒体或文件',
-                        onPressed: _sending || _pending != null
+                        onPressed:
+                            _sending ||
+                                _pending != null ||
+                                _selection.length >= maxAlbumItems
                             ? null
                             : _chooseAttachment,
                         icon: const Icon(Icons.attach_file),
@@ -4618,8 +4869,8 @@ class _ConversationState extends State<_Conversation>
                           minLines: 1,
                           maxLines: 5,
                           maxLength: 2000,
-                          decoration: const InputDecoration(
-                            hintText: '输入消息',
+                          decoration: InputDecoration(
+                            hintText: _selection.isEmpty ? '输入消息' : '添加媒体说明',
                             filled: false,
                             contentPadding: EdgeInsets.symmetric(
                               horizontal: 6,
@@ -4632,7 +4883,10 @@ class _ConversationState extends State<_Conversation>
                           ),
                         ),
                       ),
-                      if (_composerHasText || _pending != null || _sending) ...[
+                      if (_composerHasText ||
+                          _selection.isNotEmpty ||
+                          _pending != null ||
+                          _sending) ...[
                         const SizedBox(width: 6),
                         FilledButton(
                           style: FilledButton.styleFrom(

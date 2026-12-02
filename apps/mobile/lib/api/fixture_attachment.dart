@@ -5,6 +5,55 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 
 const attachmentMarker = 'BLACKHOLE-ATTACHMENT-1:';
+const albumMarker = 'BLACKHOLE-ALBUM-1:';
+const maxAlbumItems = 9;
+const maxAlbumCaption = 2000;
+const mediaShareTargets = ['DIRECT', 'GROUP', 'CHANNEL'];
+
+bool isAttachmentPayload(String text) =>
+    text.startsWith(attachmentMarker) || text.startsWith(albumMarker);
+
+class MediaAlbum {
+  const MediaAlbum(this.caption, this.items);
+  final String caption;
+  final List<FixtureAttachment> items;
+
+  static MediaAlbum? parse(String text, Object? ids, {String? cloudMessage}) {
+    if (!text.startsWith(albumMarker) ||
+        ids is! List ||
+        ids.isEmpty ||
+        ids.length > maxAlbumItems ||
+        ids.toSet().length != ids.length)
+      return null;
+    try {
+      final value = jsonDecode(text.substring(albumMarker.length));
+      if (value is! Map<String, dynamic>) return null;
+      final caption = value['caption'];
+      final entries = value['items'];
+      if (caption is! String ||
+          caption.runes.length > maxAlbumCaption ||
+          entries is! List ||
+          entries.length != ids.length)
+        return null;
+      final remaining = ids.toSet();
+      final items = <FixtureAttachment>[];
+      for (final entry in entries) {
+        if (entry is! Map<String, dynamic> || !remaining.remove(entry['id']))
+          return null;
+        final item = FixtureAttachment.fromMetadata(
+          entry,
+          cloudMessage: cloudMessage,
+        );
+        if (item == null || !(item.isImage || item.isVideo)) return null;
+        items.add(item);
+      }
+      return MediaAlbum(caption, items);
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
 const maxAttachmentSize = 100000000;
 const maxAttachmentPreview = 8000000;
 const maxVoiceSize = 4000000;
@@ -132,14 +181,26 @@ class FixtureAttachment {
       return null;
     try {
       final value = jsonDecode(text.substring(attachmentMarker.length));
-      if (value is! Map<String, dynamic>) return null;
+      if (value is! Map<String, dynamic> || !ids.contains(value['id']))
+        return null;
+      return fromMetadata(value, cloudMessage: cloudMessage);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static FixtureAttachment? fromMetadata(
+    Map<String, dynamic> value, {
+    String? cloudMessage,
+  }) {
+    try {
       final entryId = value['id'];
       final name = value['name'];
       final size = value['size'];
       final key = value['key'];
       final nonce = value['nonce'];
       if (entryId is! String ||
-          !ids.contains(entryId) ||
+          entryId.isEmpty ||
           name is! String ||
           size is! int ||
           size < 0 ||
@@ -173,7 +234,9 @@ class FixtureAttachment {
         voiceDurationMs: voice ? duration as int : null,
         waveform: voice ? _parseWaveform(value['voice_waveform']) : null,
         cacheKey: cloudMessage == null ? null : '$cloudMessage|$entryId',
-        poster: type?.startsWith('video/') == true
+        poster: type?.startsWith('image/') == true
+            ? _videoPoster(value['thumbnail'])
+            : type?.startsWith('video/') == true
             ? _videoPoster(value['poster'])
             : null,
       );
@@ -291,10 +354,13 @@ sealFixtureAttachment(
       if (chunked) 'video_chunks': 1,
       if (voiceDurationMs != null) 'voice_duration_ms': voiceDurationMs,
       if (waveform != null) 'voice_waveform': waveform,
-      if (type?.startsWith('video/') == true &&
+      if ((type?.startsWith('video/') == true ||
+              type?.startsWith('image/') == true) &&
           poster != null &&
           poster.length <= maxVideoPosterSize)
-        'poster': base64Encode(poster),
+        (type!.startsWith('image/') ? 'thumbnail' : 'poster'): base64Encode(
+          poster,
+        ),
     },
   );
 }

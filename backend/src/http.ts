@@ -16,7 +16,7 @@ import {
   sqlState, unauthorized, unavailable, type Principal,
 } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
-import { boolean, bytes, fields, integer, optional, requestBody, string } from './input.js';
+import { array, boolean, bytes, fields, integer, optional, requestBody, string } from './input.js';
 import { Media, MediaModule } from './media.js';
 import { MlsRelay, MlsRelayModule, commitInput, mlsMessageInput } from './mls-relay.js';
 import { Groups, GroupsModule } from './groups.js';
@@ -341,7 +341,8 @@ class SocialController {
 
 const groupInput = fields({ name: string, description: string, type: optional(string), encryption_mode: optional(string), crypto_protocol: optional(string) });
 const roomSettings = fields({ public_name: optional(string), full_history: optional(boolean), members_can_send: optional(boolean),
-  slow_seconds: optional(integer), join_approval: optional(boolean), discussion_group_id: optional(string), avatar_png: optional(string) });
+  slow_seconds: optional(integer), join_approval: optional(boolean), discussion_group_id: optional(string), avatar_png: optional(string),
+  media_allow_download: optional(boolean), media_share_targets: optional(array(string)) });
 const topicInput = fields({ name: string });
 const inviteLinkInput = fields({ hours: integer });
 const pinMessageInput = fields({ message_id: string });
@@ -453,6 +454,7 @@ class GroupsController {
 
 const conversationInput = fields({ type: string, peer_user_id: string, encryption_mode: optional(string), crypto_protocol: optional(string) });
 const settingsInput = fields({ pinned: boolean, muted: boolean });
+const forwardMediaInput = fields({ conversation_id: string, client_message_id: string });
 const claimInput = fields({ conversation_id: string, claim_id: string, package_kind: optional(string), target_device_ids: optional(packageTargets) });
 const readInput = fields({ read_through_seq: string });
 
@@ -512,6 +514,11 @@ class MessagesController {
 
   @Get('messages/:id')
   message(@User() p: Principal, @Param('id') id: string) { return this.messages.get(p, id); }
+
+  @Post('messages/:id/forward-media') @HttpCode(200)
+  forwardMedia(@User() p: Principal, @Param('id') id: string, @JsonBody(forwardMediaInput) req: ReturnType<typeof forwardMediaInput>) {
+    return this.messages.forwardMedia(p, id, req.conversation_id, req.client_message_id);
+  }
 
   @Get('messages/:id/discussion')
   discussion(@User() p: Principal, @Param('id') id: string) { return this.messages.discussion(p, id); }
@@ -654,6 +661,11 @@ class MediaController {
     return this.media.download(p, mediaOrigin(req), id);
   }
 
+  @Get('attachments/:id/preview') @Access('active')
+  preview(@User() p: Principal, @Req() req: Request, @Param('id') id: string) {
+    return this.media.download(p, mediaOrigin(req), id, true);
+  }
+
   @Put('blob/upload/:token')
   async upload(@Param('token') token: string, @Req() req: Request, @Res() res: Response) {
     const version = await this.media.upload(token, req);
@@ -662,7 +674,7 @@ class MediaController {
 
   @Get('blob/download/:token')
   async read(@Param('token') token: string, @Req() req: Request, @Res() res: Response) {
-    const { stream, size, length, range } = await this.media.read(token, req.get('Range'));
+    const { stream, size, length, range, preview } = await this.media.read(token, req.get('Range'));
     res.set('Accept-Ranges', 'bytes');
     if (!stream) {
       res.set('Content-Range', `bytes */${size}`).status(416).end();
@@ -671,7 +683,7 @@ class MediaController {
     if (range) res.set('Content-Range', `bytes ${range.start}-${range.end}/${size}`).status(206);
     res.set({
       'Content-Type': 'application/octet-stream', 'Content-Length': length!, 'Cache-Control': 'no-store',
-      'Content-Disposition': 'attachment', 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': preview ? 'inline' : 'attachment', 'X-Content-Type-Options': 'nosniff',
     });
     try {
       await pipeline(stream, res);

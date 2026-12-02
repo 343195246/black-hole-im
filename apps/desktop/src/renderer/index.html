@@ -499,6 +499,19 @@
       <button type="button" id="report-refresh" hidden>刷新处理状态</button>
     </div>
   </dialog>
+  <dialog id="album-compose" class="account-dialog" aria-labelledby="album-compose-title">
+    <div class="confirm-body">
+      <header class="viewer-toolbar"><h2 id="album-compose-title">发送媒体</h2><span id="album-count" class="meta"></span></header>
+      <div id="album-picked" class="album-grid"></div>
+      <label for="album-caption">说明文字（可选）</label>
+      <textarea id="album-caption" rows="2" maxlength="4000"></textarea>
+      <p id="album-feedback" class="feedback" role="status"></p>
+      <div class="confirm-actions">
+        <button type="button" id="album-cancel">取消</button>
+        <button type="button" id="album-send" class="primary">发送</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="attachment-preview" aria-labelledby="attachment-preview-title">
     <div class="viewer-toolbar">
       <p id="attachment-preview-title"></p>

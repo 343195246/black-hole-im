@@ -2,6 +2,8 @@ const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto')
 const { basename } = require('node:path');
 
 const marker = 'BLACKHOLE-ATTACHMENT-1:';
+const albumMarker = 'BLACKHOLE-ALBUM-1:';
+const albumLimit = 9;
 const maxAttachmentSize = 100_000_000;
 const maxVoiceDuration = 120000;
 const maxVoiceSize = 4_000_000;
@@ -35,8 +37,8 @@ function canLoadInline(type, size) {
     || (type?.startsWith('image/') && size <= thumbnailLimit));
 }
 
-function videoPoster(value, type) {
-  if (!type?.startsWith('video/') || typeof value !== 'string' || value.length > posterLimit * 4 / 3) return;
+function jpegThumbnail(value) {
+  if (typeof value !== 'string' || value.length > posterLimit * 4 / 3) return;
   const jpeg = Buffer.from(value, 'base64');
   if (jpeg.length >= 5 && jpeg[0] === 0xff && jpeg[1] === 0xd8 && jpeg[2] === 0xff &&
       jpeg.at(-2) === 0xff && jpeg.at(-1) === 0xd9 && jpeg.toString('base64') === value) return value;
@@ -47,7 +49,7 @@ function pack(bytes, filename, firstFrame, voiceDuration) {
   const nonce = randomBytes(12);
   const name = safeName(filename);
   const type = voiceDuration ? 'audio/wav' : mediaType(name);
-  const poster = videoPoster(firstFrame, type);
+  const thumbnail = jpegThumbnail(firstFrame);
   const waveform = voiceDuration ? voiceWaveform(bytes) : undefined;
   const chunked = bytes.length > 0 && type?.startsWith('video/');
   const chunks = [];
@@ -65,7 +67,8 @@ function pack(bytes, filename, firstFrame, voiceDuration) {
     metadata: {
       name, size: bytes.length, type, key: key.toString('base64'), nonce: nonce.toString('base64'),
       ...(chunked ? { video_chunks: 1 } : {}),
-      ...(poster ? { poster } : {}),
+      ...(thumbnail && type?.startsWith('video/') ? { poster: thumbnail } : {}),
+      ...(thumbnail && type?.startsWith('image/') ? { thumbnail } : {}),
       ...(voiceDuration ? { voice_duration_ms: voiceDuration } : {}),
       ...(waveform ? { voice_waveform: waveform } : {}),
     },
@@ -145,28 +148,49 @@ function requestedVideoRange(header, size) {
   if (start <= end) return { start, end };
 }
 
+function attachmentMetadata(entry, ids) {
+  if (!entry || typeof entry.id !== 'string') return null;
+  if (!ids?.includes(entry.id) || typeof entry.name !== 'string' || !Number.isInteger(entry.size)
+    || entry.size < 0 || entry.size > maxAttachmentSize || typeof entry.key !== 'string'
+    || typeof entry.nonce !== 'string' || Buffer.from(entry.key, 'base64').length !== 32
+    || Buffer.from(entry.nonce, 'base64').length !== 12) return null;
+  const name = safeName(entry.name);
+  const voice = name.toLowerCase().endsWith('.wav') && validVoiceDuration(entry.voice_duration_ms, entry.size);
+
+  const type = voice ? 'audio/wav' : mediaType(name);
+  if (entry.video_chunks !== undefined && (entry.video_chunks !== 1 || !type?.startsWith('video/') || !entry.size)) return null;
+  const waveform = entry.voice_waveform;
+  const validWaveform = voice && Array.isArray(waveform) && waveform.length === waveformBars &&
+    waveform.every(bar => Number.isInteger(bar) && bar >= 0 && bar <= 31);
+  return { id: entry.id, name, type, size: entry.size, key: entry.key, nonce: entry.nonce,
+    ...(entry.video_chunks && { video_chunks: 1 }),
+    ...(voice && { voice_duration_ms: entry.voice_duration_ms }),
+    poster: type?.startsWith('video/') ? jpegThumbnail(entry.poster) : undefined,
+    thumbnail: type?.startsWith('image/') ? jpegThumbnail(entry.thumbnail) : undefined,
+    voice_waveform: validWaveform ? waveform : undefined };
+}
+
 function parseAttachment(text, ids) {
   if (!text?.startsWith(marker)) return null;
   try {
-    const entry = JSON.parse(text.slice(marker.length));
-    if (!ids?.includes(entry.id) || typeof entry.name !== 'string' || !Number.isInteger(entry.size)
-      || entry.size < 0 || entry.size > maxAttachmentSize || typeof entry.key !== 'string'
-      || typeof entry.nonce !== 'string' || Buffer.from(entry.key, 'base64').length !== 32
-      || Buffer.from(entry.nonce, 'base64').length !== 12) return null;
-    const name = safeName(entry.name);
-    const voice = name.toLowerCase().endsWith('.wav') && validVoiceDuration(entry.voice_duration_ms, entry.size);
-    if (!voice) delete entry.voice_duration_ms;
-    const type = voice ? 'audio/wav' : mediaType(name);
-    if (entry.video_chunks !== undefined && (entry.video_chunks !== 1 || !type?.startsWith('video/') || !entry.size)) return null;
-    const waveform = entry.voice_waveform;
-    const validWaveform = voice && Array.isArray(waveform) && waveform.length === waveformBars &&
-      waveform.every(bar => Number.isInteger(bar) && bar >= 0 && bar <= 31);
-    return { ...entry, name, type, poster: videoPoster(entry.poster, type),
-      voice_waveform: validWaveform ? waveform : undefined };
+    return attachmentMetadata(JSON.parse(text.slice(marker.length)), ids);
   } catch {
     return null;
   }
 }
 
-module.exports = { marker, maxAttachmentSize, pack, unpack, parseAttachment, mediaType, canPreview, canLoadInline,
+function parseAlbum(text, ids) {
+  if (!text?.startsWith(albumMarker) || !Array.isArray(ids)) return null;
+  try {
+    const { caption, items } = JSON.parse(text.slice(albumMarker.length));
+    if (typeof caption !== 'string' || !Array.isArray(items) || !items.length || items.length > albumLimit ||
+        ids.length !== items.length || new Set(ids).size !== ids.length) return null;
+    const entries = items.map(entry => attachmentMetadata(entry, ids));
+    if (entries.some(entry => !entry?.type || !/^(image|video)\//.test(entry.type)) ||
+        new Set(entries.map(entry => entry.id)).size !== ids.length) return null;
+    return { caption, items: entries };
+  } catch { return null; }
+}
+
+module.exports = { marker, albumMarker, albumLimit, maxAttachmentSize, pack, unpack, parseAttachment, parseAlbum, mediaType, canPreview, canLoadInline,
   videoChunkSize, tagSize, ciphertextSize, unpackChunk, requestedVideoRange, validVoiceDuration, voiceWaveform };

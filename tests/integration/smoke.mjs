@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import protobuf from 'protobufjs';
 import desktop from '../../apps/desktop/src/api.cjs';
+import { checkMediaAlbums } from './media-albums.mjs';
 
 let localSettings = {};
 try {
@@ -782,6 +783,7 @@ if (process.env.IM_TEST_CALLS === '1') {
   const thread = await request(history(room.conversation_id) + '?reply_to=' + post.message_id, { token: recipient.token });
   assert.deepEqual(thread.items.map(item => item.message_id), [comment.message_id]);
   assert.ok((await request(history(room.conversation_id), { token: sender.token })).items.some(item => item.message_id === comment.message_id));
+  await checkMediaAlbums({ request, sender, recipient, room, channel, direct: cloud.conversation_id, desktopFor });
   await request(groupApi + '/members/' + recipient.userId, { method: 'DELETE', token: sender.token, status: 204 });
   await request(history(room.conversation_id), { token: recipient.token, status: 404 });
   await request('/v1/messages/' + post.message_id + '/discussion', { token: recipient.token, status: 404 });

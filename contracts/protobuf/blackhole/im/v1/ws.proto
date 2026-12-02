@@ -121,6 +121,8 @@ message MessageView {
   string reply_message_id = 17;
   string topic_id = 18;
   uint64 mls_position = 19;
+  optional bool media_allow_download = 20;
+  repeated ConversationType media_share_targets = 21;
 }
 
 message GroupMessageContent {
@@ -204,6 +206,8 @@ message GroupUpdated {
   uint64 version = 6;
   optional bool banned = 7;
   optional bool publishing_paused = 8;
+  optional bool media_allow_download = 9;
+  repeated ConversationType media_share_targets = 10;
 }
 
 message Group {
@@ -217,6 +221,8 @@ message Group {
   CryptoState crypto_state = 8;
   optional bool banned = 9;
   optional bool publishing_paused = 10;
+  optional bool media_allow_download = 11;
+  repeated ConversationType media_share_targets = 12;
 }
 
 message GroupInviteUpdated {
@@ -253,6 +259,8 @@ message Conversation {
   }
   optional bool banned = 11;
   optional bool publishing_paused = 12;
+  optional bool media_allow_download = 13;
+  repeated ConversationType media_share_targets = 14;
 }
 
 message KeyUpdated {
@@ -325,6 +333,7 @@ enum ConversationType {
   CONVERSATION_TYPE_UNSPECIFIED = 0;
   DIRECT = 1;
   GROUP = 2;
+  CHANNEL = 3;
 }
 
 enum DeviceStatus {

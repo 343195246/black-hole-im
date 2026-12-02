@@ -23,7 +23,7 @@ type Upload = {
   state: string; object_version_id: string | null; expires_at: Date;
   object_key: string; storage_revision: number | null;
 };
-type Ticket = { id: string; session: string; app: string; expires: number };
+type Ticket = { id: string; session: string; app: string; expires: number; preview?: boolean };
 const expired = () => fail(410, 'UPLOAD_EXPIRED', 'Upload expired.');
 const conflict = () => fail(409, 'STATE_CONFLICT', 'Attachment version unavailable.');
 
@@ -55,6 +55,7 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
   private async reap() {
     const app = this.config.app;
     const rows = await this.db.mutate(async tx => {
+      await tx.query("DELETE FROM im.media_forwards WHERE app_id=$1 AND message_id IS NULL AND expires_at<=now()", [app]);
       const selected = await tx.query<{ id: string }>(`
         SELECT a.id FROM im.message_attachments a
         WHERE a.app_id=$1 AND a.message_id IS NULL
@@ -95,16 +96,16 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
     return new MediaStore(settings.settings, settings.credential);
   }
 
-  private url(origin: string, type: 'upload' | 'download', id: string, p: Principal, seconds: number) {
+  private url(origin: string, type: 'upload' | 'download', id: string, p: Principal, seconds: number, preview = false) {
     const expires = nowSeconds() + seconds;
-    const ticket = this.tokens.seal('media:' + type, { id, session: p.session_id, app: this.config.app, expires });
+    const ticket = this.tokens.seal('media:' + type, { id, session: p.session_id, app: this.config.app, expires, ...(preview && { preview }) });
     return { url: origin + '/v1/media/blob/' + type + '/' + ticket, expires_at: new Date(expires * 1000) };
   }
 
   private async principal(type: 'upload' | 'download', value: string) {
     const ticket = this.tokens.unseal<Ticket>('media:' + type, value);
     if (!ticket || ticket.app !== this.config.app || ticket.expires <= nowSeconds()) throw missing();
-    return { id: ticket.id, principal: await this.identity.sessionPrincipal(this.db.pool, ticket.session) };
+    return { id: ticket.id, preview: ticket.preview === true, principal: await this.identity.sessionPrincipal(this.db.pool, ticket.session) };
   }
 
   private filename(id: string) {
@@ -243,28 +244,30 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
     return { attachment_id: id, state: 'READY' };
   }
 
-  private async authorizedObject(p: Principal, id: string) {
+  private async authorizedObject(p: Principal, id: string, preview: boolean) {
     const app = this.config.app;
     const object = await first<Pick<Upload, 'ciphertext_size' | 'object_key' | 'storage_revision'> &
       { message_id: string; object_version_id: string }>(this.db.pool, `
-      SELECT message_id,ciphertext_size,object_key,storage_revision,object_version_id FROM im.message_attachments
-      WHERE app_id=$1 AND id=$2 AND state='READY' AND object_version_id IS NOT NULL
-        AND (storage_revision IS NOT NULL OR object_version_id=id) AND message_id IS NOT NULL`, [app, id]);
+      SELECT b.message_id,a.ciphertext_size,a.object_key,a.storage_revision,a.object_version_id
+      FROM im.bound_media b JOIN im.message_attachments a ON a.app_id=b.app_id AND a.id=b.stored_attachment_id
+      WHERE b.app_id=$1 AND b.id=$2 AND a.state='READY' AND a.object_version_id IS NOT NULL
+        AND (a.storage_revision IS NOT NULL OR a.object_version_id=a.id)`, [app, id]);
     if (!object) throw missing();
     const message = await loadMessage(this.db.pool, app, p, object.message_id);
     if (!message || !['AVAILABLE', 'LOCAL_ONLY'].includes(message.content_state)) throw missing();
+    if (!preview && !message.media_allow_download) throw fail(403, 'MEDIA_DOWNLOAD_FORBIDDEN', 'Downloading media is disabled.');
     return object;
   }
 
-  async download(p: Principal, origin: string, id: string) {
-    await this.authorizedObject(p, id);
-    const { url, expires_at } = this.url(origin, 'download', id, p, 60);
+  async download(p: Principal, origin: string, id: string, preview = false) {
+    await this.authorizedObject(p, id, preview);
+    const { url, expires_at } = this.url(origin, 'download', id, p, 60, preview);
     return { download_url: url, expires_at };
   }
 
   async read(token: string, requestedRange?: string) {
-    const { id, principal } = await this.principal('download', token);
-    const { ciphertext_size, object_key, object_version_id, storage_revision } = await this.authorizedObject(principal, id);
+    const { id, preview, principal } = await this.principal('download', token);
+    const { ciphertext_size, object_key, object_version_id, storage_revision } = await this.authorizedObject(principal, id, preview);
     const size = Number(ciphertext_size);
     let range;
     if (requestedRange !== undefined) {
@@ -286,14 +289,14 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
         object.body.destroy();
         throw missing();
       }
-      return { stream: object.body, size, length, range };
+      return { stream: object.body, size, length, range, preview };
     }
-    const filename = this.filename(id);
+    const filename = this.filename(object_version_id);
     await stat(filename).catch(error => {
       if (sqlState(error) !== 'ENOENT') throw error;
       throw missing();
     });
-    return { stream: createReadStream(filename, range), size, length, range };
+    return { stream: createReadStream(filename, range), size, length, range, preview };
   }
 }
 

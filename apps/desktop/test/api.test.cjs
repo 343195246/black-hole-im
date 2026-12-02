@@ -7,6 +7,7 @@ const { test } = require('node:test');
 const { DesktopApi, endpoint } = require('../src/api.cjs');
 const { chatCache } = require('../src/chat-cache.cjs');
 const { desktopConfig } = require('../src/runtime-config.cjs');
+const { albumMarker, marker, pack } = require('../src/attachments.cjs');
 
 const active = {
   access_token: 'secret-access', refresh_token: 'secret-refresh',
@@ -23,7 +24,7 @@ async function start(t, handler, trace, createClient) {
       response.writeHead(status, { 'Content-Type': 'application/json', ...headers });
       response.end(JSON.stringify(status >= 400 ? { error: { code: value } } : { data: value }));
     };
-    return handler(request, body, data);
+    return handler(request, body, data, response);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -43,6 +44,69 @@ test('insecure and remote fixture endpoints are rejected', () => {
     ['http://127.0.0.1:8080', false], ['https://im.example.test', true],
     ['https://test:password@im.example.test', false], ['https://im.example.test/v1', false],
   ]) assert.throws(() => endpoint(address, fixtures), { code: 'INVALID_ENDPOINT' });
+});
+
+test('media forwarding retries the persisted destination request without another clone or reordering', async t => {
+  const copies = [];
+  let grants = 0;
+  const photo = { ...pack(Buffer.from('photo'), 'photo.png').metadata, id: 'old_photo' };
+  const video = { ...pack(Buffer.from('video'), 'video.webm').metadata, id: 'old_video' };
+  const source = { message_id: 'original', conversation_id: 'source', protocol_version: 1, encryption_mode: 'CLOUD',
+    attachment_ids: [video.id, photo.id], cloud_content: albumMarker + JSON.stringify({ caption: 'caption', items: [photo, video] }) };
+  const api = await start(t, (req, body, data) => {
+    if (req.url === '/healthz') return data({ fixture_mode: true });
+    if (req.url === '/v1/auth/login') return data(active);
+    if (req.url === '/v1/messages/original') return data(source);
+    if (req.url === '/v1/messages/original/forward-media') {
+      grants++;
+      return data({ attachments: [video, photo].map(item => ({ source_attachment_id: item.id, attachment_id: 'copy_' + item.id })) });
+    }
+    if (req.url === '/v1/messages') {
+      copies.push(body);
+      return copies.length === 1 ? data('TEMPORARILY_UNAVAILABLE', 503) : data(ack);
+    }
+    return data('RESOURCE_NOT_FOUND', 404);
+  });
+  await api.login({ phone: '+15551234567', password: 'abcdef' });
+  const args = { messageId: 'original', conversationId: 'dest', encryptionMode: 'CLOUD', clientId: '77777777-7777-4777-8777-777777777777' };
+  await assert.rejects(api.forwardMedia(args), { code: 'TEMPORARILY_UNAVAILABLE' });
+  await api.forwardMedia(args);
+  assert.equal(grants, 1);
+  assert.deepEqual(copies[0], copies[1]);
+  assert.equal(copies[0].client_message_id, args.clientId);
+  assert.deepEqual(copies[0].attachment_ids, ['copy_old_photo', 'copy_old_video']);
+  const payload = JSON.parse(copies[0].cloud_content.slice(albumMarker.length));
+  assert.equal(payload.caption, 'caption');
+  assert.deepEqual(payload.items.map(item => item.key), [photo.key, video.key]);
+});
+
+test('preview falls back on a missing legacy route and respects explicit media denials', async t => {
+  const file = { ...pack(Buffer.from('photo'), 'photo.png').metadata, id: 'photo' };
+  let failure = 'missing';
+  let exports = 0;
+  const api = await start(t, (req, _body, data, response) => {
+    if (req.url === '/healthz') return data({ fixture_mode: true });
+    if (req.url === '/v1/auth/login') return data(active);
+    if (req.url === '/v1/messages/media') return data({ message_id: 'media', conversation_id: 'room', protocol_version: 1,
+      encryption_mode: 'CLOUD', attachment_ids: [file.id], cloud_content: marker + JSON.stringify(file) });
+    if (req.url.endsWith('/preview')) {
+      if (failure === 'unimplemented') return data('NOT_IMPLEMENTED', 501);
+      if (failure === 'denied') return data('FORBIDDEN', 403);
+      if (failure === 'gone') return data('RESOURCE_NOT_FOUND', 404);
+      response.writeHead(404, { 'Content-Type': 'application/json' });
+      return response.end(JSON.stringify({ statusCode: 404, message: 'Cannot GET ' + req.url, error: 'Not Found' }));
+    }
+    if (req.url.endsWith('/download')) { exports++; return data('MEDIA_DOWNLOAD_FORBIDDEN', 403); }
+    return data('RESOURCE_NOT_FOUND', 404);
+  });
+  await api.login({ phone: '+15551234567', password: 'abcdef' });
+  const row = await api.room({ operation: 'message', target: 'media' });
+  for (const reason of ['missing', 'unimplemented', 'denied', 'gone']) {
+    failure = reason;
+    const code = reason === 'denied' ? 'FORBIDDEN' : reason === 'gone' ? 'RESOURCE_NOT_FOUND' : 'MEDIA_DOWNLOAD_FORBIDDEN';
+    await assert.rejects(api.previewAttachment(row.fixture_attachment.id), { code });
+  }
+  assert.equal(exports, 2);
 });
 
 test('direct desktop startup uses the local fixture address and honors overrides', async t => {

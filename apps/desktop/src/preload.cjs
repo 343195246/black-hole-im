@@ -10,7 +10,7 @@ const methods = [
   'servers', 'defaultServer', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
   'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
   'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
-  'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
+  'pickAttachment', 'discardPickedAttachment', 'sendAttachment', 'forwardMedia', 'previewAttachment', 'thumbnailAttachment',
   'profile', 'updateProfile', 'copyUsername', 'sendVoice',
   'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
   'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',

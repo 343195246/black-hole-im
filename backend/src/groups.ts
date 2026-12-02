@@ -56,8 +56,9 @@ export class Groups {
   }
 
   private async event(q: Queryable, group: string) {
-    const state = await required<{ membership_version: string; crypto_state: string; banned: boolean; publishing_paused: boolean }>(q,
-      'SELECT membership_version,crypto_state,banned,publishing_paused FROM im.groups WHERE app_id=$1 AND id=$2', [this.app, group]);
+    const state = await required<{ membership_version: string; crypto_state: string; banned: boolean; publishing_paused: boolean;
+      media_allow_download: boolean; media_share_targets: string[] }>(q,
+      'SELECT membership_version,crypto_state,banned,publishing_paused,media_allow_download,media_share_targets FROM im.groups WHERE app_id=$1 AND id=$2', [this.app, group]);
     const { rows } = await q.query<{ user_id: string }>(`SELECT user_id FROM im.group_members
       WHERE app_id=$1 AND group_id=$2 AND state='ACTIVE'`, [this.app, group]);
     await this.sync.emit(q, 'group.updated', group, {
@@ -137,7 +138,7 @@ export class Groups {
     const room = await required(this.db.pool, `
       SELECT g.id AS group_id,c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,g.name,g.description,m.role,m.user_id AS self_user_id,
         g.membership_version,g.crypto_state,g.full_history,g.public_name,g.members_can_send,g.slow_seconds,g.discussion_group_id,g.join_approval,g.avatar_png,
-        g.banned,g.publishing_paused,
+        g.banned,g.publishing_paused,g.media_allow_download,g.media_share_targets,
         (SELECT pin.id FROM im.messages pin JOIN im.conversation_members cm ON cm.app_id=pin.app_id AND cm.conversation_id=pin.conversation_id
           WHERE pin.app_id=g.app_id AND pin.id=g.pinned_message_id AND cm.user_id=$3 AND cm.to_seq IS NULL AND cm.from_seq<=pin.seq) AS pinned_message_id,
         (SELECT count(*)::integer FROM im.group_members WHERE app_id=g.app_id AND group_id=g.id AND state='ACTIVE') AS member_count
@@ -258,8 +259,11 @@ export class Groups {
   configure(p: Principal, group: string, patch: {
     full_history?: boolean | null; public_name?: string; members_can_send?: boolean | null; slow_seconds?: number;
     join_approval?: boolean | null; discussion_group_id?: string; avatar_png?: string;
+    media_allow_download?: boolean | null; media_share_targets?: string[];
   }) {
     validateAvatarPng(patch.avatar_png);
+    const targets = patch.media_share_targets;
+    if (targets && (targets.some(kind => !['DIRECT', 'GROUP', 'CHANNEL'].includes(kind)) || new Set(targets).size !== targets.length)) throw invalid();
     if (patch.slow_seconds !== undefined && (patch.slow_seconds < 0 || patch.slow_seconds > 3600)) throw invalid();
     return this.change(p, async (q, user) => {
       if ((await this.member(q, group, user)).role !== 'OWNER') throw forbidden();
@@ -275,10 +279,12 @@ export class Groups {
       await q.query(`UPDATE im.groups SET full_history=COALESCE($3,full_history), public_name=CASE WHEN $4::text IS NULL THEN public_name ELSE NULLIF($4,'') END,
         members_can_send=COALESCE($5,members_can_send),slow_seconds=COALESCE($6,slow_seconds),join_approval=COALESCE($7,join_approval),
         discussion_group_id=CASE WHEN $8::text IS NULL THEN discussion_group_id ELSE NULLIF($8,'') END,
-        avatar_png=CASE WHEN $9::text IS NULL THEN avatar_png ELSE NULLIF($9,'') END WHERE app_id=$1 AND id=$2`,
+        avatar_png=CASE WHEN $9::text IS NULL THEN avatar_png ELSE NULLIF($9,'') END,
+        media_allow_download=coalesce($10,media_allow_download),media_share_targets=coalesce($11::text[],media_share_targets) WHERE app_id=$1 AND id=$2`,
       [this.app, group, patch.full_history ?? null, name ?? null, patch.members_can_send ?? null, patch.slow_seconds ?? null,
-        patch.join_approval ?? null, patch.discussion_group_id ?? null, patch.avatar_png ?? null]);
-      await this.event(q, group);
+        patch.join_approval ?? null, patch.discussion_group_id ?? null, patch.avatar_png ?? null, patch.media_allow_download ?? null, targets ?? null]);
+      if (targets !== undefined || patch.media_allow_download != null) await this.notifyRoomChange(q, group, room.id);
+      else await this.event(q, group);
     });
   }
 

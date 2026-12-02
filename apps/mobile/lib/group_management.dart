@@ -550,8 +550,55 @@ class _GroupDetailsState extends State<_GroupDetails> {
                       },
               ),
             ],
-            if ((cloud || mls) && owner) ...[
+            if (owner) ...[
               _sectionTitle(channel ? '频道设置' : '群设置'),
+              SwitchListTile(
+                title: const Text('允许下载媒体'),
+                value: group['media_allow_download'] != false,
+                onChanged: !enabled
+                    ? null
+                    : (value) => _run(
+                        () => widget.api.configureRoom(
+                          widget.session,
+                          widget.id,
+                          {'media_allow_download': value},
+                        ),
+                      ),
+              ),
+              for (final type in mediaShareTargets)
+                SwitchListTile(
+                  title: Text('允许分享至${mediaTargetLabel(type)}'),
+                  value:
+                      (group['media_share_targets'] as List? ??
+                              mediaShareTargets)
+                          .contains(type),
+                  onChanged: !enabled
+                      ? null
+                      : (value) {
+                          final targets = Set<String>.from(
+                            group['media_share_targets'] as List? ??
+                                mediaShareTargets,
+                          );
+                          if (value) {
+                            targets.add(type);
+                          } else {
+                            targets.remove(type);
+                          }
+                          _run(
+                            () => widget.api.configureRoom(
+                              widget.session,
+                              widget.id,
+                              {
+                                'media_share_targets': mediaShareTargets
+                                    .where(targets.contains)
+                                    .toList(),
+                              },
+                            ),
+                          );
+                        },
+                ),
+            ],
+            if ((cloud || mls) && owner) ...[
               ListTile(
                 title: const Text('更换头像'),
                 onTap: !enabled
