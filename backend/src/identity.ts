@@ -21,6 +21,13 @@ const badVerification = () => fail(400, 'VERIFICATION_INVALID', 'The verificatio
 const invalidInvite = () => fail(403, 'INVITE_REQUIRED', 'Request a valid server invitation.');
 const recoveryEmailPattern = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*\.[A-Za-z]{2,}$/;
 
+export async function revokeAccountSessions(tx: Queryable, app: string, user: string) {
+  await tx.query(`UPDATE im.auth_sessions s SET revoked_at=now() FROM im.user_devices d
+    WHERE s.app_id=$1 AND d.app_id=s.app_id AND d.id=s.device_id AND d.user_id=$2 AND s.revoked_at IS NULL`, [app, user]);
+  await tx.query(`UPDATE im.device_push_registrations r SET disabled_at=now(),token_ciphertext=NULL FROM im.user_devices d
+    WHERE r.app_id=$1 AND d.app_id=r.app_id AND d.id=r.device_id AND d.user_id=$2 AND r.disabled_at IS NULL`, [app, user]);
+}
+
 @Injectable()
 export class Identity {
   constructor(private readonly db: Database, private readonly config: FixtureConfig, private readonly tokens: Tokens,
@@ -37,6 +44,7 @@ export class Identity {
     const row = await first<Principal & { revoked: boolean }>(q, `
       SELECT d.user_id,d.id AS device_id,d.status,a.id AS session_id,a.revoked_at IS NOT NULL AS revoked
       FROM im.auth_sessions a JOIN im.user_devices d ON d.app_id=a.app_id AND d.id=a.device_id
+      JOIN im.users u ON u.app_id=d.app_id AND u.id=d.user_id AND u.account_enabled
       WHERE a.app_id=$1 AND a.id=$2 AND a.expires_at>now()`, [this.config.app, sessionId]);
     if (!row) throw unauthorized();
     if (row.status === 'REVOKED') throw fail(403, 'DEVICE_REVOKED', 'Device revoked.');
@@ -293,10 +301,7 @@ export class Identity {
       if (!changed.rowCount) return false;
       await tx.query(`UPDATE im.auth_verification_requests SET consumed_at=now() WHERE app_id=$1 AND user_id=$2
         AND purpose IN ('BIND_RECOVERY_EMAIL','RESET_PASSWORD','RECOVER_ACCOUNT') AND consumed_at IS NULL`, [app, mark.user_id]);
-      await tx.query(`UPDATE im.auth_sessions s SET revoked_at=now() FROM im.user_devices d
-        WHERE s.app_id=$1 AND d.app_id=s.app_id AND d.id=s.device_id AND d.user_id=$2 AND s.revoked_at IS NULL`, [app, mark.user_id]);
-      await tx.query(`UPDATE im.device_push_registrations r SET disabled_at=now(),token_ciphertext=NULL FROM im.user_devices d
-        WHERE r.app_id=$1 AND d.app_id=r.app_id AND d.id=r.device_id AND d.user_id=$2 AND r.disabled_at IS NULL`, [app, mark.user_id]);
+      await revokeAccountSessions(tx, app, mark.user_id);
       return true;
     });
     if (!accepted) throw badVerification();
@@ -313,7 +318,7 @@ export class Identity {
     const id = newId('session');
     const refresh = newId('refresh');
     const { deviceId, status } = await this.db.mutate(async tx => {
-      const current = await first(tx, 'SELECT 1 FROM im.users WHERE app_id=$1 AND id=$2 AND password_hash=$3',
+      const current = await first(tx, 'SELECT 1 FROM im.users WHERE app_id=$1 AND id=$2 AND password_hash=$3 AND account_enabled',
         [app, user.id, user.password_hash]);
       if (!current) throw unauthorized();
       const deviceId = device || newId('dev');

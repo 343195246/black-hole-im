@@ -14,6 +14,7 @@ export default defineConfig(({ mode }) => {
       strictPort: true,
       proxy: {
         '/v1/admin/service-configuration': { target: backend, changeOrigin: false },
+        '/v1/admin/node': { target: backend, changeOrigin: false },
         '/v1/admin': backend,
         '/admin/auth': backend,
         '/docs': backend,

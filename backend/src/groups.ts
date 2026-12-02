@@ -80,6 +80,9 @@ export class Groups {
     if (!name || name.includes('\0') || description.includes('\0') || [...name].length > 80 || [...description].length > 500 ||
         !(kind === 'GROUP' && ['CLOUD', 'E2EE'].includes(mode) || kind === 'CHANNEL' && (mode === 'CLOUD' || mls))) throw invalid();
     return this.change(p, async (q, user) => {
+      const policy = await required<{ can_create_groups: boolean; can_create_channels: boolean }>(q,
+        'SELECT can_create_groups,can_create_channels FROM im.users WHERE app_id=$1 AND id=$2', [this.app, user]);
+      if (!(kind === 'CHANNEL' ? policy.can_create_channels : policy.can_create_groups)) throw forbidden();
       const group = newId('grp');
       const conversation = newId('conv');
       const crypto = await required<{ membership_version: string; crypto_state: string }>(q,

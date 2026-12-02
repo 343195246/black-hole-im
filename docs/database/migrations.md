@@ -37,6 +37,7 @@ npm --prefix backend run db:init
 | [0019 设备密钥包](../../backend/migrations/0019_key_package_directory.sql) | 设备签名、有效期和一次性领取记录 |
 | [0020 MLS 会话](../../backend/migrations/0020_mls_relay.sql) | 会话协议、每一代的成员设备清单和按序持久化的提交及密文消息 |
 | [0021 MLS 附件顺序](../../backend/migrations/0021_mls_attachment_order.sql) | 保存发送端认证的附件顺序，供接收端校验 |
+| [0022 节点账号权限与通话设置](../../backend/migrations/0022_node_permissions.sql) | 按应用保存账号登录、创建群组、创建频道权限及节点通话开关。已有记录默认允许，通话同时需要本节点配置媒体服务 |
 
 使用原始 SQL 文件手动执行时，每个文件有独立事务。初始化在空数据库创建 `im` schema，业务账户由应用流程创建。已有部署执行文件前需核对已执行版本。
 

@@ -15,6 +15,8 @@ npm --prefix frontend run dev
 
 实际举报审核通过同源 HTTPS 和 OIDC 登录，部署方式见[运营后台身份与审核权限](../docs/security/admin-access.md#部署配置)。服务配置使用独立的配置管理员账号，菜单提供短信、恢复邮件、附件存储、消息推送的草稿、连接测试和启用版本。「消息推送」内分别管理 iOS APNs 与 Android FCM。通过 `?mode=live&section=services` 可直接打开实际配置入口。演示模式的测试操作不会联系服务商。
 
+「用户管理」和「音视频通话」使用同一节点的配置管理员登录。打开 `?mode=live&section=users` 可搜索账号并编辑登录、建群和建频道权限。打开 `?mode=live&section=calls` 可查看媒体配置状态并启停本节点的通话。请通过目标节点自己的后台地址操作。[节点管理操作说明](../docs/engineering/self-hosting.md#管理本节点的账号和通话)
+
 使用实际配置入口前，从仓库根目录运行 `npm --prefix backend run db:init` 应用迁移，在服务端设置配置管理员与主密钥，然后重启联调服务。 [配置与启动步骤](../docs/business-rules/service-configuration.md)
 
 ## 验证和构建

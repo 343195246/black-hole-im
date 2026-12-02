@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const backend = fileURLToPath(new URL('../../backend/', import.meta.url));
+const bcrypt = createRequire(new URL('../../backend/package.json', import.meta.url))('bcryptjs');
+
+async function startNode(t, database, mediaUrl, passwordHash) {
+  const app = 'node-admin-' + randomUUID();
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(IM_|LIVEKIT_)/.test(key)));
+  Object.assign(env, {
+    IM_APP_ID: app, IM_DATABASE_URL: database, IM_ADDR: '127.0.0.1:0', IM_DEV_FIXTURES: '1',
+    IM_DEV_SMS_CODE: '012345', IM_SIGNING_KEY: randomUUID(), IM_SERVICE_ADMIN_USER: 'operator',
+    IM_SERVICE_ADMIN_PASSWORD_HASH: passwordHash, IM_SERVICE_CONFIG_KEY: randomBytes(32).toString('base64'),
+    IM_CALLS_URL: mediaUrl, LIVEKIT_API_KEY: 'test', LIVEKIT_API_SECRET: 'isolated-test-key-for-media-service',
+  });
+  const server = spawn(process.execPath, ['dist/main.js', '--local-strict'], { cwd: backend, env });
+  const exited = once(server, 'exit');
+  t.after(async () => { server.kill(); await exited; });
+  let origin;
+  for await (const line of createInterface({ input: server.stdout })) {
+    origin = line.match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (origin) break;
+  }
+  assert.ok(origin, 'Start the local test database and apply the migrations first.');
+  async function request(path, { method = 'GET', body, headers = {}, status = 200 } = {}) {
+    const res = await fetch(origin + '/v1/' + path, { method, headers: { 'Content-Type': 'application/json', origin, ...headers },
+      ...(body !== undefined && { body: JSON.stringify(body) }) });
+    const json = await res.json();
+    assert.equal(res.status, status, method + ' ' + path + ': ' + (json.error?.code ?? res.status));
+    return { data: json.data ?? json.error, cookie: res.headers.get('set-cookie')?.split(';')[0] };
+  }
+  return { app, request };
+}
+
+async function signIn(node, password) {
+  const result = await node.request('admin/service-configuration/session', {
+    method: 'POST', body: { username: 'operator', password },
+  });
+  return { cookie: result.cookie, 'X-CSRF-Token': result.data.csrf_token };
+}
+
+async function register(node, username, phone) {
+  const sms = await node.request('auth/sms-verifications', { method: 'POST', status: 202, body: { phone_number: phone } });
+  const password = randomUUID();
+  const { data: account } = await node.request('auth/register', { method: 'POST', status: 201, body: {
+    verification_id: sms.data.verification_id, verification_code: '012345', username, password } });
+  const login = await node.request('auth/login', { method: 'POST', body: { username_or_phone: phone, password, device_name: 'test' } });
+  const { device_id, access_token, refresh_token } = login.data;
+  const headers = { authorization: 'Bearer ' + access_token };
+  const challenge = await node.request('auth/device-challenges', { method: 'POST', status: 201, body: { purpose: 'REGISTER_DEVICE', device_id } });
+  await node.request('devices/' + device_id + '/verification', { method: 'PUT', headers, body: {
+    public_identity: randomBytes(32).toString('base64'),
+    device_proof: { challenge_id: challenge.data.challenge_id, payload: challenge.data.nonce },
+  } });
+  return { id: account.user_id, headers, refresh_token, password };
+}
+
+test('node administrator controls local accounts and active calls independently of another node', { timeout: 90000 }, async t => {
+  const database = process.env.IM_DATABASE_URL;
+  assert.ok(database && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname));
+  const media = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(req.url.endsWith('/ListParticipants') ? '{"participants":[]}' : '{}');
+  });
+  media.listen(0, '127.0.0.1');
+  await once(media, 'listening');
+  t.after(() => { media.closeAllConnections(); media.close(); });
+  const address = 'ws://127.0.0.1:' + media.address().port;
+  const password = randomUUID();
+  const hash = await bcrypt.hash(password, 10);
+  const [a, b] = await Promise.all([startNode(t, database, address, hash), startNode(t, database, address, hash)]);
+  const [adminA, adminB] = await Promise.all([signIn(a, password), signIn(b, password)]);
+  const phone = '+12025550163';
+  const [alice, bob] = await Promise.all([register(a, 'LocalOwner', phone), register(b, 'LocalOwner', phone)]);
+  await register(a, 'LocalMember', '+12025550164');
+
+  const users = 'admin/node/users';
+  const calls = 'admin/node/calls';
+  await a.request(users, { headers: alice.headers, status: 401 });
+  await b.request(calls, { headers: adminA, status: 401 });
+  await a.request(users + '?app_id=' + b.app, { headers: adminA, status: 400 });
+  const first = (await a.request(users + '?limit=1', { headers: adminA })).data;
+  const next = (await a.request(users + '?limit=1&after=' + first.next_cursor, { headers: adminA })).data;
+  assert.equal(first.items.length, 1);
+  assert.equal(next.items.length, 1);
+  assert.notEqual(first.items[0].user_id, next.items[0].user_id);
+  assert.equal(next.next_cursor, null);
+  const found = (await a.request(users + '?search=owner', { headers: adminA })).data.items;
+  assert.deepEqual(found.map(user => user.user_id), [alice.id]);
+  const path = users + '/' + alice.id;
+  const patch = (body, status = 200, headers = adminA) => a.request(path, { method: 'PATCH', body, headers, status });
+  await a.request(users + '/' + bob.id, { method: 'PATCH', body: { account_enabled: false }, headers: adminA, status: 404 });
+  await patch({ account_enabled: false }, 403, { cookie: adminA.cookie });
+  await patch({ account_enabled: false }, 403, { ...adminA, origin: 'https://other.example' });
+  await patch({ app_id: b.app, account_enabled: false }, 400);
+  await patch({}, 400);
+  await patch({ account_enabled: null }, 400);
+  const create = async (node, member, type, status = 201) => (await node.request('groups', {
+    method: 'POST', headers: member.headers, status, body: { type, name: 'Test room', description: '', encryption_mode: 'CLOUD' },
+  })).data;
+  await patch({ can_create_groups: false });
+  await create(a, alice, 'GROUP', 403);
+  await create(a, alice, 'CHANNEL');
+  await patch({ can_create_groups: true, can_create_channels: false });
+  await create(a, alice, 'CHANNEL', 403);
+  await create(b, bob, 'CHANNEL');
+  const groupA = await create(a, alice, 'GROUP');
+  const groupB = await create(b, bob, 'GROUP');
+
+  const start = async (node, member, group, mode, status = 200) => (await node.request('conversations/' + group.conversation_id + '/calls',
+    { method: 'POST', headers: member.headers, status, body: { client_request_id: randomUUID(), media_mode: mode } })).data;
+  const [callA, callB] = await Promise.all([start(a, alice, groupA, 'AUDIO'), start(b, bob, groupB, 'VIDEO')]);
+  const put = (allowed, headers = adminA, status = 200) => a.request(calls, { method: 'PUT', headers, status, body: { calls_allowed: allowed } });
+  await put(false, { cookie: adminA.cookie }, 403);
+  await a.request(calls + '?app_id=' + b.app, { method: 'PUT', headers: adminA, status: 400, body: { calls_allowed: false } });
+  assert.deepEqual((await put(false)).data, { calls_allowed: false, media_configured: true, enabled: false });
+  assert.deepEqual((await a.request('calls/active', { headers: alice.headers })).data, { enabled: false, call: null });
+  assert.equal((await a.request('calls/' + callA.id, { headers: alice.headers })).data.end_reason, 'ADMIN_ENDED');
+  await start(a, alice, groupA, 'AUDIO', 503);
+  await start(a, alice, groupA, 'VIDEO', 503);
+  assert.equal((await b.request(calls, { headers: adminB })).data.enabled, true);
+  assert.notEqual((await b.request('calls/' + callB.id, { headers: bob.headers })).data.state, 'ENDED');
+  assert.equal((await put(true)).data.enabled, true);
+  assert.notEqual((await start(a, alice, groupA, 'VIDEO')).id, callA.id);
+
+  await patch({ account_enabled: false });
+  await a.request('conversations', { headers: alice.headers, status: 401 });
+  await a.request('auth/refresh', { method: 'POST', status: 401, body: { refresh_token: alice.refresh_token } });
+  const login = { username_or_phone: phone, password: alice.password, device_name: 'again' };
+  await a.request('auth/login', { method: 'POST', body: login, status: 401 });
+  await b.request('conversations', { headers: bob.headers });
+  assert.equal((await b.request(users, { headers: adminB })).data.items[0].account_enabled, true);
+  await patch({ account_enabled: true });
+  await a.request('conversations', { headers: alice.headers, status: 401 });
+  await a.request('auth/login', { method: 'POST', body: login });
+});

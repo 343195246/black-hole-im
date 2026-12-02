@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from 'vue';
 import { serviceConfigApi as api } from './api.js';
 import Icon from './Icon.vue';
 
-const { demo } = defineProps({ demo: Boolean });
+const { demo, session, logout } = defineProps({ demo: Boolean, session: Object, logout: Function });
+const emit = defineEmits(['expired']);
 const services = {
   sms: {
     title: '短信', provider: 'Twilio', credential: '账号令牌', recipient: '测试手机号',
@@ -61,15 +62,10 @@ const section = computed(() => isPush.value ? 'push' : kind.value);
 const values = ref({});
 const credential = ref('');
 const recipient = ref('');
-const username = ref('');
-const password = ref('');
-const session = ref(demo ? { subject_id: '演示管理员' } : null);
 const busy = ref('');
 const feedbackStep = ref('');
 const notice = ref('');
 const error = ref('');
-const ready = ref(demo);
-const loggedOut = ref(false);
 const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
 
 function savedValues() {
@@ -121,12 +117,6 @@ function resetForm() {
   credential.value = recipient.value = '';
 }
 
-function clearSession() {
-  session.value = null;
-  rows.value = emptyRows();
-  resetForm();
-}
-
 function select(next) {
   const nextKind = next === 'push' ? lastPush.value : next;
   if (nextKind === kind.value) return;
@@ -152,11 +142,9 @@ function importCredential(event) {
   });
 }
 
-function reportError(cause, signingIn = false) {
+function reportError(cause) {
   if (cause.status === 401) {
-    clearSession();
-    loggedOut.value = !signingIn;
-    error.value = signingIn ? '账号或密码不正确。' : '';
+    emit('expired');
   } else if (cause.code === 'SERVICE_ADMIN_UNAVAILABLE') {
     error.value = '服务配置后台尚未设置管理员账号或配置密钥。';
   } else if (cause.code === 'TEST_DESTINATION_UNAVAILABLE') {
@@ -182,7 +170,7 @@ async function run(action, work) {
   feedbackStep.value = feedbackSteps[action] ?? '';
   notice.value = error.value = '';
   try { await work(); }
-  catch (cause) { reportError(cause, action === 'login'); }
+  catch (cause) { reportError(cause); }
   finally { busy.value = ''; }
 }
 
@@ -194,31 +182,6 @@ async function reload() {
   resetForm();
 }
 
-async function connect() {
-  await run('connect', async () => {
-    session.value = await api.session();
-    await reload();
-  });
-  ready.value = true;
-}
-
-async function signIn() {
-  await run('login', async () => {
-    session.value = await api.login({ username: username.value.trim(), password: password.value });
-    loggedOut.value = false;
-    await reload();
-  });
-  password.value = '';
-}
-
-async function signOut() {
-  await run('logout', async () => {
-    await api.logout(session.value.csrf_token);
-    clearSession();
-    loggedOut.value = true;
-  });
-}
-
 function save() {
   if (!changed.value) return;
   void run('save', async () => {
@@ -226,7 +189,7 @@ function save() {
     const saved = demo ? {
       revision: body.revision + 1, settings: { ...body.settings }, saved_at: new Date().toISOString(),
       credential_set: Boolean(body.credential || current.value?.credential_set),
-    } : await api.save(kind.value, body, session.value.csrf_token);
+    } : await api.save(kind.value, body, session.csrf_token);
     selected.value.draft = saved;
     resetForm();
     notice.value = '草稿已保存。';
@@ -239,7 +202,7 @@ function testDraft() {
   void run('test', async () => {
     if (isPush.value) recipient.value = '';
     const result = demo ? { ...selected.value.draft, tested_at: new Date().toISOString(), test_passed: true }
-      : await api.test(kind.value, body, session.value.csrf_token);
+      : await api.test(kind.value, body, session.csrf_token);
     selected.value.draft = result;
     if (!result.test_passed) {
       error.value = isPush.value
@@ -258,7 +221,7 @@ function enable() {
   const body = { revision: selected.value.draft.revision };
   void run('enable', async () => {
     const enabled = demo ? { ...selected.value.draft, enabled_at: new Date().toISOString() }
-      : await api.enable(kind.value, body, session.value.csrf_token);
+      : await api.enable(kind.value, body, session.csrf_token);
     selected.value.active = enabled;
     selected.value.draft = null;
     resetForm();
@@ -268,33 +231,19 @@ function enable() {
 
 onMounted(() => {
   resetForm();
-  if (!demo) void connect();
+  if (!demo) void run('reload', reload);
 });
 </script>
 
 <template>
-  <section v-if="!ready" class="configuration-connect" role="status">正在连接服务配置后台…</section>
-  <section v-else-if="!session" class="configuration-login" aria-labelledby="service-login-heading">
-    <header>
-      <Icon name="lock" />
-      <h2 id="service-login-heading">配置管理员登录</h2>
-      <p>{{ loggedOut ? '会话已结束，请重新登录。' : '使用配置管理员账号登录。' }}</p>
-    </header>
-    <form class="configuration-fields" @submit.prevent="signIn">
-      <label>管理员账号<input v-model="username" name="username" autocomplete="username" required maxlength="128" :disabled="!!busy"></label>
-      <label>密码<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="72" :disabled="!!busy"></label>
-      <p v-if="error" class="configuration-feedback" data-tone="error" role="alert">{{ error }}</p>
-      <button class="button primary" type="submit" :disabled="!!busy">{{ busy ? '正在登录…' : '登录' }}</button>
-    </form>
-  </section>
-  <section v-else class="configuration" aria-label="服务配置">
+  <section class="configuration" aria-label="服务配置">
     <header class="configuration-toolbar">
       <p>{{ demo ? '演示配置仅保存在当前页面。' : '启用的版本用于部署配置。联调服务继续使用本机夹具。' }}</p>
       <div v-if="!demo" class="configuration-actions">
         <button class="button" type="button" :disabled="!!busy" @click="run('reload', reload)">
           <Icon name="refresh" />{{ busy === 'reload' ? '正在刷新…' : '刷新配置' }}
         </button>
-        <button class="button" type="button" :disabled="!!busy" @click="signOut">{{ busy === 'logout' ? '正在退出…' : '退出配置后台' }}</button>
+        <button class="button" type="button" :disabled="!!busy" @click="run('logout', logout)">{{ busy === 'logout' ? '正在退出…' : '退出配置后台' }}</button>
       </div>
     </header>
 
@@ -526,9 +475,7 @@ onMounted(() => {
   color: #942f28;
 }
 
-.configuration-editor,
-.configuration-login,
-.configuration-connect {
+.configuration-editor {
   min-width: 0;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -543,15 +490,13 @@ onMounted(() => {
   padding: 20px 22px;
 }
 
-.configuration-editor-head h2,
-.configuration-login h2 {
+.configuration-editor-head h2 {
   font-size: 20px;
   font-weight: 600;
   line-height: 1.25;
 }
 
-.configuration-editor-head p,
-.configuration-login p {
+.configuration-editor-head p {
   margin-top: 4px;
   color: var(--muted);
   overflow-wrap: anywhere;
@@ -686,16 +631,6 @@ onMounted(() => {
 .configuration-feedback { padding: 9px 11px; border-radius: var(--radius); }
 .configuration-unavailable { margin: 0; padding: 0 22px 20px; color: var(--muted); }
 
-.configuration-login,
-.configuration-connect {
-  max-width: 440px;
-  padding: 20px;
-}
-
-.configuration-login header { margin-bottom: 16px; }
-.configuration-login header svg { margin-bottom: 8px; color: var(--teal); }
-.configuration-login .button { justify-self: start; }
-
 @media (max-width: 900px) {
   .configuration-workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .configuration-services { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -708,7 +643,7 @@ onMounted(() => {
   .configuration-catalog { padding: 10px 8px 8px; }
   .configuration-editor-head, .configuration-versions { padding-inline: 14px; }
   .configuration-providers, .configuration-unavailable, .configuration-results, .configuration-steps { padding-inline: 14px; }
-  .configuration .button, .configuration-login .button { min-height: 44px; }
+  .configuration .button { min-height: 44px; }
   .configuration-step { padding-left: 29px; }
   .configuration-step::before { width: 21px; height: 21px; }
   .configuration-field-grid { grid-template-columns: minmax(0, 1fr); }

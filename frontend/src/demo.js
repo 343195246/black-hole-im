@@ -73,3 +73,28 @@ export function createDemoApi() {
     },
   };
 }
+const nodeUsers = [
+  ['u_aurora', 'aurora', '林遥', true, true, true],
+  ['u_bamboo', 'bamboo', '竹青', true, true, false],
+  ['u_harbor', 'harbor', '港湾', false, false, false],
+  ['u_morning', 'morning', '早川', true, false, false],
+].map(([user_id, username, display_name, account_enabled, can_create_groups, can_create_channels]) =>
+  ({ user_id, username, display_name, account_enabled, can_create_groups, can_create_channels }));
+let callsAllowed = true;
+
+export const demoNodeAdmin = {
+  async users(search, after) {
+    const query = search.toLowerCase();
+    const matches = nodeUsers.filter(user => user.user_id > (after || '') && (user.user_id === search ||
+      [user.username, user.display_name].some(value => value.toLowerCase().includes(query))));
+    return { items: matches.map(user => ({ ...user })), next_cursor: null };
+  },
+  async updateUser(id, changes) {
+    const user = nodeUsers.find(item => item.user_id === id);
+    if (!user) throw new ApiError(404);
+    Object.assign(user, changes);
+    return { ...user };
+  },
+  async calls() { return { calls_allowed: callsAllowed, media_configured: true, enabled: callsAllowed }; },
+  async updateCalls(allowed) { callsAllowed = allowed; return this.calls(); },
+};

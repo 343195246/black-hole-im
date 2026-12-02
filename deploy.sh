@@ -33,8 +33,9 @@ while (($#)); do
   shift
 done
 
-# Compose normally gives exported IM_* values precedence over the deployment file.
+# Keep instance configuration and media credentials scoped to the selected deployment file.
 for variable in ${!IM_@}; do unset "$variable"; done
+unset LIVEKIT_API_KEY LIVEKIT_API_SECRET
 compose_files=(-f "$root/infrastructure/self-hosted/compose.yaml")
 if [[ -n $override ]]; then
   [[ -f $override ]] || fail "找不到 Compose 覆盖文件 $override"

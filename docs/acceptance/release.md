@@ -57,6 +57,8 @@
 | 检查 | 验证范围 |
 | --- | --- |
 | [私有实例与账号](../../tests/integration/self-hosted.test.mjs) | 公开、持钥连接和邀请码，REST、WebSocket、已批准设备和媒体入口 |
+| [节点管理](../../tests/integration/node-admin.test.mjs) | 两个后端共用测试库时分别管理账号和通话，验证管理员会话、同源及 CSRF 校验、账号停用、单项建房权限和关闭本节点的通话 |
+| [通话关停与媒体清理](../../tests/integration/call-policy-media.test.mjs) | 已发媒体令牌停止准入，媒体控制面删除失败后跨服务重启重试，其他节点房间保留 |
 | [MLS 跨设备回归](../../tests/integration/mls.test.mjs) | 三类会话与 OpenAPI 响应、单条消息损坏、成员提交验证、分批领取和重启恢复 |
 | [Flutter 与桌面端互通](../../apps/mobile/test/hosted_chat_live.dart) | 本机 HTTPS、设备指纹、MLS 双向收发及对端已读状态 |
 | [通知投递](../../tests/integration/push-delivery.test.mjs) | PostgreSQL 持久任务、免打扰、重试、并行领取和令牌轮换，供应商传输单测使用模拟服务 |

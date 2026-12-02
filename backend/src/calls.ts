@@ -44,14 +44,40 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
       if (!['ws:', 'wss:'].includes(url.protocol) || url.pathname !== '/' || url.username || url.password || url.search || url.hash) {
         throw new Error('IM_CALLS_URL must be a WebSocket origin.');
       }
-      this.rooms = new RoomServiceClient(process.env.IM_CALLS_INTERNAL_URL ?? this.url, this.key, this.secret, { requestTimeout: 4 });
+      this.rooms = new RoomServiceClient(process.env.IM_CALLS_INTERNAL_URL || this.url, this.key, this.secret, { requestTimeout: 4 });
     }
   }
 
-  get enabled() { return this.rooms !== undefined; }
+  async callSettings(q: Queryable = this.db.pool) {
+    const { calls_allowed } = await required<{ calls_allowed: boolean }>(q,
+      'SELECT calls_allowed FROM im.applications WHERE id=$1', [this.app]);
+    return { calls_allowed, media_configured: !!this.rooms, enabled: calls_allowed && !!this.rooms };
+  }
+
+  async setCallSettings(allowed: boolean, actor: string) {
+    const settings = await this.db.mutate(async q => {
+      const updated = await q.query('UPDATE im.applications SET calls_allowed=$2 WHERE id=$1 AND calls_allowed<>$2',
+        [this.app, allowed]);
+      if (updated.rowCount) {
+        if (!allowed) {
+          const { rows } = await q.query<Call>("SELECT * FROM im.calls WHERE app_id=$1 AND state<>'ENDED'", [this.app]);
+          for (const call of rows) await this.finish(q, call, 'ADMIN_ENDED');
+        }
+        await q.query(`INSERT INTO im.audit_logs(app_id,actor_subject,action,target_id,result)
+          VALUES($1,$2,$3,'calls','SUCCESS')`, [this.app, 'service-admin:' + actor, allowed ? 'ENABLE_CALLS' : 'DISABLE_CALLS']);
+      }
+      return this.callSettings(q);
+    });
+    if (!allowed && this.rooms) this.wake();
+    return settings;
+  }
+
+  private async requireEnabled(q: Queryable) {
+    if (!this.rooms || !(await this.callSettings(q)).enabled) throw unavailable();
+  }
 
   onApplicationBootstrap() {
-    if (!this.enabled) return;
+    if (!this.rooms) return;
     this.timer = setInterval(() => this.wake(), 700).unref();
   }
 
@@ -102,7 +128,7 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async active(p: Principal, conversation?: string) {
-    if (!this.enabled) return { enabled: false, call: null };
+    if (!this.rooms || !(await this.callSettings()).enabled) return { enabled: false, call: null };
     const q = this.db.pool;
     if (conversation) await conversationAccess(q, this.app, p, conversation);
     const call = conversation
@@ -178,7 +204,7 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
 
   private async queueRoom(q: Queryable, call: Call) {
     await q.query("INSERT INTO im.call_media_rooms(app_id,call_id,generation,name,status) VALUES($1,$2,$3,$4,'PENDING')",
-      [this.app, call.id, call.generation, newId('rtc')]);
+      [this.app, call.id, call.generation, newId('rtc_' + this.db.instanceId)]);
   }
 
   private async changed(q: Queryable, call: Call, users: string[]) {
@@ -188,9 +214,9 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async start(p: Principal, conversation: string, request: string, mode: string) {
-    if (!this.enabled) throw unavailable();
     if (!identifier.test(conversation) || (mode !== 'AUDIO' && mode !== 'VIDEO')) throw invalid();
     const result = await this.db.mutate(async q => {
+      await this.requireEnabled(q);
       await this.identity.sessionPrincipal(q, p.session_id);
       const room = await conversationAccess(q, this.app, p, conversation);
       if (room.encryption_mode !== 'CLOUD' || room.kind === 'CHANNEL') throw missing();
@@ -260,10 +286,10 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async action(p: Principal, id: string, request: string, action: string, target?: string) {
-    if (!this.enabled) throw unavailable();
     if (!['ACCEPT', 'DECLINE', 'CANCEL', 'JOIN', 'LEAVE', 'END', 'REMOVE_PARTICIPANT'].includes(action)
         || (action === 'REMOVE_PARTICIPANT' ? !target || !identifier.test(target) : target !== undefined)) throw invalid();
     await this.db.mutate(async q => {
+      await this.requireEnabled(q);
       await this.identity.sessionPrincipal(q, p.session_id);
       const call = await this.get(q, id);
       const room = await conversationAccess(q, this.app, p, call.conversation_id);
@@ -331,8 +357,8 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async token(p: Principal, id: string) {
-    if (!this.enabled) throw unavailable();
     return this.db.mutate(async q => {
+      await this.requireEnabled(q);
       await this.identity.sessionPrincipal(q, p.session_id);
       const { call, member } = await this.grant(q, p, id);
       const room = await first<{ name: string }>(q, "SELECT name FROM im.call_media_rooms WHERE app_id=$1 AND call_id=$2 AND generation=$3 AND status='READY'",
@@ -347,26 +373,31 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async admit(token: string) {
-    if (!this.enabled || !token) throw missing();
+    if (!this.rooms || !token) throw missing();
     let claims;
     try { claims = await new TokenVerifier(this.key, this.secret).verify(token); } catch { throw missing(); }
     if (!claims.sub || !claims.video?.room || !claims.video.roomJoin) throw missing();
-    const q = this.db.pool;
-    const entry = await required<{ call_id: string; session_id: string; generation: number }>(q, `SELECT m.call_id,m.session_id,r.generation
-      FROM im.call_participants m JOIN im.call_media_rooms r ON r.app_id=m.app_id AND r.call_id=m.call_id
-      WHERE m.app_id=$1 AND m.identity=$2 AND r.name=$3 AND r.status='READY' AND m.status <> 'LEFT'`,
-    [this.app, claims.sub, claims.video.room]);
-    const p = await this.identity.sessionPrincipal(q, entry.session_id);
-    const { call, member } = await this.grant(q, p, entry.call_id);
-    if (call.generation !== entry.generation || member.identity !== claims.sub) throw missing();
+    const { sub, video } = claims;
+    await this.db.mutate(async q => {
+      await this.requireEnabled(q);
+      const entry = await required<{ call_id: string; session_id: string; generation: number }>(q, `SELECT m.call_id,m.session_id,r.generation
+        FROM im.call_participants m JOIN im.call_media_rooms r ON r.app_id=m.app_id AND r.call_id=m.call_id
+        WHERE m.app_id=$1 AND m.identity=$2 AND r.name=$3 AND r.status='READY' AND m.status <> 'LEFT'`,
+      [this.app, sub, video.room]);
+      const p = await this.identity.sessionPrincipal(q, entry.session_id);
+      const { call, member } = await this.grant(q, p, entry.call_id);
+      if (call.generation !== entry.generation || member.identity !== sub) throw missing();
+    });
   }
 
   async webhook(body: string, authorization: string | undefined) {
-    if (!this.enabled) throw missing();
+    if (!this.rooms) throw missing();
+    let event;
     try {
-      await new WebhookReceiver(this.key, this.secret).receive(body, authorization);
+      event = await new WebhookReceiver(this.key, this.secret).receive(body, authorization);
     } catch { throw missing(); }
-    this.wake();
+    if (event.room?.name && await first(this.db.pool,
+      "SELECT 1 FROM im.call_media_rooms WHERE app_id=$1 AND name=$2 AND status<>'DELETED'", [this.app, event.room.name])) this.wake();
   }
 
   private async validSeat(q: Queryable, call: Call, member: Participant) {

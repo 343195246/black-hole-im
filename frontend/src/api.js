@@ -52,6 +52,19 @@ export const liveApi = {
 };
 
 const configPath = '/v1/admin/service-configuration';
+const nodePath = '/v1/admin/node';
+export const nodeAdminApi = {
+  users: (search, after, signal) => {
+    const params = new URLSearchParams({ limit: '25' });
+    if (search) params.set('search', search);
+    if (after) params.set('after', after);
+    return request(nodePath + '/users?' + params, { signal });
+  },
+  updateUser: (id, changes, csrf) => request(nodePath + '/users/' + encodeURIComponent(id), { method: 'PATCH', body: changes, csrf }),
+  calls: signal => request(nodePath + '/calls', { signal }),
+  updateCalls: (allowed, csrf) => request(nodePath + '/calls', { method: 'PUT', body: { calls_allowed: allowed }, csrf }),
+};
+
 export const serviceConfigApi = {
   session: () => request(configPath + '/session'),
   login: body => request(configPath + '/session', { method: 'POST', body }),

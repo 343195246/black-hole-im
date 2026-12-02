@@ -21,6 +21,7 @@ import { Media, MediaModule } from './media.js';
 import { MlsRelay, MlsRelayModule, commitInput, mlsMessageInput } from './mls-relay.js';
 import { Groups, GroupsModule } from './groups.js';
 import { Messages, MessagesModule, sendInput } from './messages.js';
+import { NodeAccounts } from './node-accounts.js';
 import { packageInput, packageTargets } from './key-packages.js';
 import { PushModule, PushRegistration } from './push.js';
 import { Reports, ReportsModule } from './reports.js';
@@ -684,6 +685,57 @@ const configSaveInput = fields({ revision: integer, settings: value => value, cr
 const configTestInput = fields({ revision: integer, recipient: string });
 const configEnableInput = fields({ revision: integer });
 
+const strictBoolean = (value: unknown) => {
+  if (typeof value !== 'boolean') throw invalid();
+  return value;
+};
+const permissionFlag = (value: unknown) => value === undefined ? undefined : strictBoolean(value);
+const nodeUserInput = fields({
+  account_enabled: permissionFlag, can_create_groups: permissionFlag, can_create_channels: permissionFlag,
+});
+const nodeCallsInput = fields({ calls_allowed: strictBoolean });
+
+@Controller('v1/admin/node')
+class NodeAdminController {
+  constructor(private readonly admin: ServiceConfigAdmin, private readonly accounts: NodeAccounts,
+    private readonly calls: Calls) {}
+
+  private authorize(req: Request, query: URLSearchParams, allowed: string[] = []) {
+    const session = this.admin.session(req, req.method !== 'GET');
+    for (const key of query.keys()) {
+      if (!allowed.includes(key) || query.getAll(key).length !== 1) throw invalid();
+    }
+    return session.subject_id;
+  }
+
+  @Get('users')
+  users(@Req() req: Request, @QueryParams() query: URLSearchParams) {
+    this.authorize(req, query, ['search', 'after', 'limit']);
+    return this.accounts.list(query.get('search') ?? '', query.get('after') ?? '', pageLimit(query));
+  }
+
+  @Patch('users/:id')
+  permissions(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
+    @JsonBody(nodeUserInput) body: ReturnType<typeof nodeUserInput>) {
+    const actor = this.authorize(req, query);
+    if (Object.values(body).every(value => value === undefined)) throw invalid();
+    return this.accounts.patch(id, body, actor);
+  }
+
+  @Get('calls')
+  callSettings(@Req() req: Request, @QueryParams() query: URLSearchParams) {
+    this.authorize(req, query);
+    return this.calls.callSettings();
+  }
+
+  @Put('calls')
+  setCallSettings(@Req() req: Request, @QueryParams() query: URLSearchParams,
+    @JsonBody(nodeCallsInput) body: ReturnType<typeof nodeCallsInput>) {
+    const actor = this.authorize(req, query);
+    return this.calls.setCallSettings(body.calls_allowed, actor);
+  }
+}
+
 @Controller('v1/admin/service-configuration')
 class ServiceConfigController {
   constructor(private readonly service: ServiceConfigAdmin) {}
@@ -859,8 +911,9 @@ class CallsController {
 
 @Module({
   imports: [IdentityModule, SocialModule, GroupsModule, MessagesModule, SyncModule, MediaModule, PushModule, ReportsModule, ServiceConfigModule, AdminModule, CallsModule, MlsRelayModule],
-  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, MlsController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, AdminAuthController, AdminController, CallsController, StatusController],
+  controllers: [AuthController, DeviceController, SocialController, GroupsController, MessagesController, MlsController, SyncController, DocsController, MediaController, PushRegistrationController, ReportsController, ServiceConfigController, NodeAdminController, AdminAuthController, AdminController, CallsController, StatusController],
   providers: [
+    NodeAccounts,
     { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: ApiFilter },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelope },
   ],

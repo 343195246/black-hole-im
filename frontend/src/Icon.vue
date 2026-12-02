@@ -1,6 +1,8 @@
 <script setup>
 defineProps({ name: { type: String, required: true } });
 const paths = {
+  users: 'M16 20v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M16 4.5a3 3 0 0 1 0 5.5 M17 14.5a4 4 0 0 1 3 3.8V20',
+  video: 'M3 6h12v12H3z M15 10l6-4v12l-6-4',
   queue: 'M4 4h16v12H4z M4 16l2 4h12l2-4 M8 8h8 M8 12h5',
   shield: 'M12 22s7-3.5 7-10V5l-7-3-7 3v7c0 6.5 7 10 7 10z M9 12l2 2 4-4',
   settings: 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4',

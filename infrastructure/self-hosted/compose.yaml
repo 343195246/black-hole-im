@@ -42,6 +42,10 @@ services:
       IM_SMS_HOURLY_LIMIT: ${IM_SMS_HOURLY_LIMIT:-60}
       IM_SERVICE_CONFIG_TEST_DESTINATIONS: ${IM_SERVICE_CONFIG_TEST_DESTINATIONS:-}
       IM_PUSH_ENVIRONMENT: ${IM_PUSH_ENVIRONMENT:-production}
+      IM_CALLS_URL: ${IM_CALLS_URL:-}
+      IM_CALLS_INTERNAL_URL: ${IM_CALLS_INTERNAL_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
     volumes:
       - attachments:/app/backend/build/local-media
     depends_on:

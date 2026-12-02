@@ -2948,6 +2948,47 @@
         }
       }
     },
+    "/v1/admin/node/users": {
+      "get": {
+        "operationId":"listNodeUsers","tags":["节点管理"],"summary":"分页查询当前节点的聊天账号和权限",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[
+          {"in":"query","name":"search","schema":{"type":"string","maxLength":128},"description":"按用户名、显示名或完整用户 ID 搜索"},
+          {"in":"query","name":"after","schema":{"$ref":"#/components/schemas/Id"}},
+          {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":200,"default":50}}
+        ],
+        "responses":{
+          "200":{"description":"当前节点账号列表","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["items","next_cursor"],"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/NodeAccount"}},"next_cursor":{"type":["string","null"]}}}}}}}},
+          "400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/v1/admin/node/users/{id}": {
+      "patch": {
+        "operationId":"updateNodeUser","tags":["节点管理"],"summary":"修改当前节点的账号权限",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"in":"path","name":"id","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{"account_enabled":{"type":"boolean"},"can_create_groups":{"type":"boolean"},"can_create_channels":{"type":"boolean"}}}}}},
+        "responses":{
+          "200":{"description":"保存后的本节点权限","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/NodeAccount"}}}}}},
+          "400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/admin/node/calls": {
+      "get": {
+        "operationId":"getNodeCallSettings","tags":["节点管理"],"summary":"读取本节点音视频策略与媒体配置状态",
+        "security":[{"serviceConfigSession":[]}],
+        "responses":{"200":{"$ref":"#/components/responses/NodeCallSettings"},"401":{"$ref":"#/components/responses/Unauthorized"}}
+      },
+      "put": {
+        "operationId":"setNodeCallSettings","tags":["节点管理"],"summary":"启停当前节点的语音与视频通话",
+        "security":[{"serviceConfigSession":[]}],
+        "parameters":[{"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["calls_allowed"],"additionalProperties":false,"properties":{"calls_allowed":{"type":"boolean"}}}}}},
+        "responses":{"200":{"$ref":"#/components/responses/NodeCallSettings"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"}}
+      }
+    },
     "/v1/admin/service-configuration/session": {
       "post": {
         "operationId":"loginServiceConfigAdmin",
@@ -3224,6 +3265,7 @@
       "serviceConfigSession": {"type":"apiKey","in":"cookie","name":"im_service_config_session","description":"独立服务配置管理员会话。"}
     },
     "responses": {
+      "NodeCallSettings":{"description":"管理员策略、媒体服务是否已配置以及实际启用状态","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["calls_allowed","media_configured","enabled"],"properties":{"calls_allowed":{"type":"boolean"},"media_configured":{"type":"boolean"},"enabled":{"type":"boolean"}}}}}}}},
       "BadRequest": {"description":"参数或协议无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "UserProfile": {
         "description": "登录设备可见的用户资料",
@@ -3243,6 +3285,7 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "NodeAccount":{"type":"object","required":["user_id","username","display_name","account_enabled","can_create_groups","can_create_channels"],"properties":{"user_id":{"$ref":"#/components/schemas/Id"},"username":{"type":"string"},"display_name":{"type":"string"},"account_enabled":{"type":"boolean"},"can_create_groups":{"type":"boolean"},"can_create_channels":{"type":"boolean"}}},
       "MlsMember": {
         "type": "object",
         "properties": {"device_id":{"$ref":"#/components/schemas/Id"},"user_id":{"$ref":"#/components/schemas/Id"},"public_identity":{"$ref":"#/components/schemas/OpaqueBytes"},"fingerprint":{"type":"string","pattern":"^[a-f0-9]{64}$"},"role":{"$ref":"#/components/schemas/Role"}},

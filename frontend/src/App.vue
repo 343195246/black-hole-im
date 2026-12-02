@@ -2,6 +2,8 @@
 import { computed, nextTick, onMounted, ref } from 'vue';
 import Icon from './Icon.vue';
 import ServiceConfiguration from './ServiceConfiguration.vue';
+import ServiceAdminSession from './ServiceAdminSession.vue';
+import NodeManagement from './NodeManagement.vue';
 import { describeError, liveApi } from './api.js';
 import './review-workspace.css';
 
@@ -34,11 +36,14 @@ const detail = ref(null);
 const evidence = ref(null);
 const decision = ref('');
 const note = ref('');
-const screen = ref(new URLSearchParams(location.search).get('section') === 'services' ? 'services' : 'queue');
-const pageTitle = computed(() => ({ queue: '举报审核', permissions: '权限与会话', services: '服务配置' })[screen.value]);
+const nodePages = { users: '用户管理', calls: '音视频通话', services: '服务配置' };
+const initialPage = new URLSearchParams(location.search).get('section');
+const screen = ref(Object.hasOwn(nodePages, initialPage) ? initialPage : 'queue');
+const nodePage = computed(() => Object.hasOwn(nodePages, screen.value));
+const pageTitle = computed(() => ({ queue: '举报审核', permissions: '权限与会话', ...nodePages })[screen.value]);
 const modeHref = computed(() => '?' + new URLSearchParams({
   mode: demo ? 'live' : 'demo',
-  ...(screen.value === 'services' ? { section: 'services' } : {}),
+  ...(nodePage.value ? { section: screen.value } : {}),
 }));
 const smallDetail = ref(false);
 const menu = ref(false);
@@ -288,10 +293,10 @@ async function show(page) {
   screen.value = page;
   menu.value = false;
   const target = new URL(location.href);
-  if (page === 'services') target.searchParams.set('section', 'services');
+  if (nodePage.value) target.searchParams.set('section', page);
   else target.searchParams.delete('section');
   history.replaceState(history.state, '', target);
-  if (page !== 'services') void initializeReports();
+  if (!nodePage.value) void initializeReports();
   await nextTick();
   if (changed) window.scrollTo(0, 0);
   pageHeading.value?.focus({ preventScroll: true });
@@ -323,7 +328,7 @@ async function initializeReports() {
 }
 
 onMounted(() => {
-  if (screen.value !== 'services') void initializeReports();
+  if (!nodePage.value) void initializeReports();
 });
 </script>
 
@@ -337,10 +342,12 @@ onMounted(() => {
       <nav id="admin-menu" ref="menuNav" class="admin-nav" aria-label="管理菜单">
         <button type="button" title="举报审核" :aria-current="screen === 'queue' ? 'page' : undefined" @click="show('queue')"><Icon name="queue" /><span>举报审核</span></button>
         <button type="button" title="权限与会话" :aria-current="screen === 'permissions' ? 'page' : undefined" @click="show('permissions')"><Icon name="shield" /><span>权限与会话</span></button>
+        <button type="button" title="用户管理" :aria-current="screen === 'users' ? 'page' : undefined" @click="show('users')"><Icon name="users" /><span>用户管理</span></button>
+        <button type="button" title="音视频通话" :aria-current="screen === 'calls' ? 'page' : undefined" @click="show('calls')"><Icon name="video" /><span>音视频通话</span></button>
         <button type="button" title="服务配置" :aria-current="screen === 'services' ? 'page' : undefined" @click="show('services')"><Icon name="settings" /><span>服务配置</span></button>
         <a href="/docs" title="接口文档" target="_blank" rel="noopener"><Icon name="book" /><span>接口文档</span><Icon class="admin-external" name="arrow" /></a>
       </nav>
-      <div v-if="session && screen !== 'services'" class="admin-identity">
+      <div v-if="session && !nodePage" class="admin-identity">
         <span class="admin-avatar" aria-hidden="true">{{ demo ? '审' : session.subject_id.slice(0, 1).toUpperCase() }}</span>
         <span class="admin-identity-text"><strong>{{ demo ? '演示审核员' : session.subject_id }}</strong><small>{{ activeApp }}</small></span>
       </div>
@@ -354,7 +361,7 @@ onMounted(() => {
       <div class="admin-top-actions">
         <span v-if="demo" class="admin-mode">演示数据</span>
         <a v-if="dev" class="admin-mode-link" :href="modeHref">{{ demo ? '接口模式' : '打开演示' }}<Icon name="arrow" /></a>
-        <button v-if="screen !== 'services' && session && !demo" class="button" type="button" :disabled="saving || signingOut" @click="signOut">{{ signingOut ? '正在退出…' : '退出' }}</button>
+        <button v-if="!nodePage && session && !demo" class="button" type="button" :disabled="saving || signingOut" @click="signOut">{{ signingOut ? '正在退出…' : '退出' }}</button>
       </div>
     </header>
 
@@ -377,8 +384,11 @@ onMounted(() => {
         </div>
       </header>
 
-      <p v-if="accountError && screen !== 'services'" class="inline-error admin-account-error" role="alert">{{ accountError }}</p>
-      <ServiceConfiguration v-if="screen === 'services'" :demo="demo" />
+      <p v-if="accountError && !nodePage" class="inline-error admin-account-error" role="alert">{{ accountError }}</p>
+      <ServiceAdminSession v-if="nodePage" v-slot="{ session: adminSession, logout, expire }" :demo="demo">
+        <ServiceConfiguration v-if="screen === 'services'" :demo="demo" :session="adminSession" :logout="logout" @expired="expire" />
+        <NodeManagement v-else :key="screen" :page="screen" :demo="demo" :session="adminSession" :logout="logout" @expired="expire" />
+      </ServiceAdminSession>
       <section v-else-if="!session" class="panel admin-empty" aria-labelledby="connection-heading">
         <h2 id="connection-heading">运营会话</h2>
         <p v-if="connecting" role="status">正在连接审核服务…</p>
