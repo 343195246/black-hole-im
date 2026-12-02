@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, net, Notification, session } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, nativeTheme, net, Notification, session } = require('electron');
 const { createHash, randomUUID } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { access, mkdir, stat } = require('node:fs/promises');
@@ -14,7 +14,7 @@ const page = 'blackhole://desktop/index.html';
 const callPage = 'blackhole://desktop/call.html';
 const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
 
-function createServerWindow(profile, { directory, openServer, cache }) {
+function createServerWindow(profile, { directory, openServer, cache, firstWindow, pendingDefault }) {
   const fixtures = profile.instanceId && directory.fixtures(profile.url);
   const key = createHash('sha256').update(profile.url + '|' + (profile.instanceId || 'setup')).digest('hex');
   const browserSession = session.fromPartition('persist:im-' + key);
@@ -25,6 +25,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
   let accountDisabledNotice = false;
   let pickedAttachment;
   let serverCandidate;
+  let defaultCandidate;
   const inlineTransfers = new Map();
   const activeVideos = new Map();
 
@@ -44,6 +45,11 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     const assets = new Map([
       ['/index.html', join(renderer, 'index.html')],
       ['/style.css', join(renderer, 'style.css')],
+      ['/appearance.css', join(renderer, 'appearance.css')],
+      ['/appearance.js', join(renderer, 'appearance.js')],
+      ['/brand/horizon-mark.png', join(renderer, 'brand', 'horizon-mark.png')],
+      ['/wallpapers/horizon-light.webp', join(renderer, 'wallpapers', 'horizon-light.webp')],
+      ['/wallpapers/horizon-dark.webp', join(renderer, 'wallpapers', 'horizon-dark.webp')],
       ['/wallpapers/orbit-light.webp', join(renderer, 'wallpapers', 'orbit-light.webp')],
       ['/wallpapers/orbit-dark.webp', join(renderer, 'wallpapers', 'orbit-dark.webp')],
       ['/app.js', join(renderer, 'app.js')],
@@ -126,9 +132,10 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     window = new BrowserWindow({
       title: 'Black Hole IM · ' + profile.name,
       width: 1180, height: 820, minWidth: 560, minHeight: 540,
-      backgroundColor: '#f5eef1', autoHideMenuBar: true,
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#121519' : '#f5f0e8', autoHideMenuBar: true,
       webPreferences: { session: browserSession,
         preload: join(__dirname, 'preload.cjs'),
+        additionalArguments: firstWindow ? ['--blackhole-cold-start'] : [],
         devTools,
         autoplayPolicy: 'no-user-gesture-required',
         sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -266,7 +273,7 @@ function createServerWindow(profile, { directory, openServer, cache }) {
     }
   });
   const methods = new Set([
-    'servers', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
+    'servers', 'defaultServer', 'discoverServer', 'openServer', 'replenishKeys', 'unverifiedDevices', 'trustDevices', 'deviceFingerprint',
     'mode', 'instance', 'requestSms', 'register', 'login', 'activate', 'verification', 'approve', 'logout',
     'list', 'search', 'requestFriend', 'decide', 'open', 'revoke', 'history', 'markRead', 'pending', 'send',
     'pickAttachment', 'sendAttachment', 'previewAttachment', 'thumbnailAttachment',
@@ -319,7 +326,11 @@ function createServerWindow(profile, { directory, openServer, cache }) {
       return { ok: false, error: 'FORBIDDEN' };
     }
     try {
-      if (command === 'servers') return { ok: true, data: { current: profile, saved: directory.list() } };
+      if (command === 'servers') return { ok: true, data: { current: profile, saved: directory.list(), checkingDefault: Boolean(pendingDefault) } };
+      if (command === 'defaultServer') {
+        defaultCandidate = await pendingDefault;
+        return { ok: true, data: defaultCandidate };
+      }
       if (command === 'discoverServer') {
         const { url, instanceId, accessKey } = typeof args === 'string' ? { url: args } : args;
         serverCandidate = undefined;
@@ -331,7 +342,10 @@ function createServerWindow(profile, { directory, openServer, cache }) {
         const key = serverCandidate?.url === args.url && serverCandidate.instanceId === args.instanceId
           ? serverCandidate.accessKey : undefined;
         serverCandidate = undefined;
-        await openServer(args, key);
+        const verified = args.useDefault === true && defaultCandidate?.instanceId &&
+          defaultCandidate.url === args.url && defaultCandidate.instanceId === args.instanceId ? defaultCandidate : undefined;
+        defaultCandidate = undefined;
+        await openServer(args, key, verified);
         if (!profile.instanceId) setImmediate(() => window?.close());
         return { ok: true };
       }

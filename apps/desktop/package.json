@@ -9,7 +9,7 @@
     "package:windows:signed": "npm run build:mls && pwsh -NoProfile -File scripts/package-windows.ps1 -RequireSignature",
     "dev": "electron . --black-hole-devtools",
     "start": "electron .",
-    "check": "node --check src/main.cjs && node --check src/server-window.cjs && node --check src/mls-worker.cjs && node --check src/server-directory.cjs && node --check src/local-store.cjs && node --check src/preload.cjs && node --check src/call-preload.cjs && node --check src/api.cjs && node --check src/attachments.cjs && node --check src/chat-cache.cjs && node --check src/realtime.cjs && node --check src/runtime-config.cjs && node --check src/renderer/app.js && node --check src/renderer/voice.js && node --check src/renderer/calls.js && node --check src/renderer/call-window.js",
+    "check": "node --check src/main.cjs && node --check src/server-window.cjs && node --check src/mls-worker.cjs && node --check src/server-directory.cjs && node --check src/local-store.cjs && node --check src/preload.cjs && node --check src/call-preload.cjs && node --check src/api.cjs && node --check src/attachments.cjs && node --check src/chat-cache.cjs && node --check src/realtime.cjs && node --check src/runtime-config.cjs && node --check src/renderer/appearance.js && node --check src/renderer/app.js && node --check src/renderer/voice.js && node --check src/renderer/calls.js && node --check src/renderer/call-window.js",
     "test": "node --test"
   },
   "dependencies": {

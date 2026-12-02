@@ -1013,8 +1013,8 @@ class _CallPageState extends State<_CallPage> {
                       ),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xff9b2a53),
-                          foregroundColor: Colors.white,
+                          backgroundColor: colors.error,
+                          foregroundColor: colors.onError,
                         ),
                         onPressed: !calls.onDevice || calls.busy
                             ? null

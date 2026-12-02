@@ -20,6 +20,7 @@ import 'api/realtime.dart';
 import 'app_theme.dart';
 import 'chat_surfaces.dart';
 import 'appearance_preferences.dart';
+import 'brand_launch.dart';
 import 'attachment_message.dart';
 import 'user_profile.dart';
 import 'voice_message.dart';
@@ -46,6 +47,8 @@ Future<Uint8List?> _videoPoster(String? path) async {
 }
 
 void main() {
+  final binding = WidgetsFlutterBinding.ensureInitialized();
+  binding.deferFirstFrame();
   const fixture = !kReleaseMode && bool.fromEnvironment('IM_DEV_FIXTURES');
   const configured = String.fromEnvironment('IM_API_BASE_URL');
   const port = int.fromEnvironment('IM_API_PORT', defaultValue: 8080);
@@ -57,6 +60,7 @@ void main() {
       : '';
   runApp(
     BlackHoleApp(
+      onNativeHandoff: binding.allowFirstFrame,
       appearancePreferences: const AppearancePreferences(),
       initialServer: address,
       allowLocalFixtures: fixture,
@@ -70,10 +74,12 @@ class BlackHoleApp extends StatefulWidget {
     this.api,
     this.appearancePreferences,
     this.initialServer,
+    this.onNativeHandoff,
     this.allowLocalFixtures = false,
   });
   final ImApi? api;
   final String? initialServer;
+  final VoidCallback? onNativeHandoff;
   final bool allowLocalFixtures;
   final AppearancePreferences? appearancePreferences;
 
@@ -83,7 +89,9 @@ class BlackHoleApp extends StatefulWidget {
 
 class _BlackHoleAppState extends State<BlackHoleApp> {
   ThemeMode _themeMode = ThemeMode.system;
+  AppSkin _skin = AppSkin.horizon;
   int _appearanceRevision = 0;
+  int _skinRevision = 0;
   Future<void> _appearanceWrites = Future.value();
 
   @override
@@ -91,6 +99,7 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
     super.initState();
     if (widget.appearancePreferences case final preferences?) {
       unawaited(_restoreAppearance(preferences));
+      unawaited(_restoreSkin(preferences));
     }
   }
 
@@ -106,24 +115,49 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
     }
   }
 
+  Future<void> _restoreSkin(AppearancePreferences preferences) async {
+    final revision = _skinRevision;
+    try {
+      final skin = await preferences.loadSkin();
+      if (mounted && revision == _skinRevision && _skin != skin) {
+        setState(() => _skin = skin);
+      }
+    } catch (_) {
+      // The default skin is bundled with the app.
+    }
+  }
+
   Future<bool> _changeAppearance(ThemeMode mode) async {
     final revision = ++_appearanceRevision;
     if (_themeMode != mode) setState(() => _themeMode = mode);
     final preferences = widget.appearancePreferences;
     if (preferences == null) return true;
 
-    // Write in selection order even when the platform store is slow.
+    final saved = await _persistAppearance(() => preferences.save(mode));
+    return saved || revision != _appearanceRevision;
+  }
+
+  Future<bool> _changeSkin(AppSkin skin) async {
+    final revision = ++_skinRevision;
+    if (_skin != skin) setState(() => _skin = skin);
+    final preferences = widget.appearancePreferences;
+    if (preferences == null) return true;
+    final saved = await _persistAppearance(() => preferences.saveSkin(skin));
+    return saved || revision != _skinRevision;
+  }
+
+  // Preserve selection order even when the platform store is slow.
+  Future<bool> _persistAppearance(Future<void> Function() save) {
     final write = _appearanceWrites.then((_) async {
       try {
-        await preferences.save(mode);
+        await save();
         return true;
       } catch (_) {
         return false;
       }
     });
     _appearanceWrites = write.then<void>((_) {});
-    final saved = await write;
-    return saved || revision != _appearanceRevision;
+    return write;
   }
 
   @override
@@ -134,9 +168,17 @@ class _BlackHoleAppState extends State<BlackHoleApp> {
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      theme: lightAppTheme,
-      darkTheme: darkAppTheme,
+      theme: _skin == AppSkin.horizon ? horizonLightTheme : lightAppTheme,
+      darkTheme: _skin == AppSkin.horizon ? horizonDarkTheme : darkAppTheme,
       themeMode: _themeMode,
+      builder: (context, child) => SkinScope(
+        skin: _skin,
+        change: _changeSkin,
+        child: BrandLaunch(
+          onNativeHandoff: widget.onNativeHandoff,
+          child: child!,
+        ),
+      ),
       home: widget.api == null
           ? _ServerWorkspaces(
               initial: widget.initialServer ?? '',
@@ -307,10 +349,11 @@ class _Brand extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [
-      Icon(
-        Icons.trip_origin,
-        color: Theme.of(context).colorScheme.primary,
-        size: 25,
+      const Image(
+        image: horizonMark,
+        width: 30,
+        height: 30,
+        excludeFromSemantics: true,
       ),
       const SizedBox(width: 10),
       Flexible(
@@ -2219,6 +2262,59 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _chooseSkin() async {
+    final scope = SkinScope.maybeOf(context)!;
+    final selected = await showModalBottomSheet<AppSkin>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (sheet) {
+        final theme = Theme.of(sheet);
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text('选择皮肤', style: theme.textTheme.titleMedium),
+                ),
+                for (final skin in AppSkin.values)
+                  ListTile(
+                    minTileHeight: 68,
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.asset(
+                        skin.wallpaper(theme.brightness),
+                        width: 66,
+                        height: 44,
+                        fit: BoxFit.cover,
+                        excludeFromSemantics: true,
+                      ),
+                    ),
+                    title: Text(skin.label),
+                    selected: skin == scope.skin,
+                    trailing: skin == scope.skin
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () => Navigator.pop(sheet, skin),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (selected == null || !mounted) return;
+    final saved = await scope.change(selected);
+    if (!saved && mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已切换皮肤，未能保存本设备的皮肤偏好。')));
+    }
+  }
+
   Widget _usageSettings(_Calls? calls) {
     final showCalls = calls?.enabled == true;
     if (!showCalls && !api.supportsOfflineCache) {
@@ -2293,6 +2389,12 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
       ),
     ),
     _sectionTitle('外观'),
+    _settingsTile(
+      Icons.layers_outlined,
+      '皮肤',
+      _chooseSkin,
+      detail: SkinScope.maybeOf(context)!.skin.label,
+    ),
     _settingsTile(
       Icons.palette_outlined,
       '主题',

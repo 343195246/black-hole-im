@@ -1,0 +1,63 @@
+:root {
+  color-scheme: light dark;
+  --wallpaper: var(--day-wallpaper);
+  --ground: light-dark(#f8f3f6, #171319);
+  --surface: light-dark(#ffffff, #211b23);
+  --raised: light-dark(#f5edf2, #2d2530);
+  --rule: light-dark(#eee6ea, #423644);
+  --control: light-dark(#867482, #9a8497);
+  --ink: light-dark(#251d24, #f6eef5);
+  --muted: light-dark(#62565e, #c9bac6);
+  --dim: var(--muted);
+  --accent: light-dark(#a82d60, #f193b7);
+  --on-accent: light-dark(#ffffff, #251320);
+  --accent-hover: light-dark(#8d2350, #ffc1d7);
+  --accent-soft: light-dark(#f8e6ee, #4a263c);
+  --accent-ink: light-dark(#742345, #f193b7);
+  --negative: light-dark(#a62a45, #ffa0ae);
+  --on-negative: light-dark(#ffffff, #32141f);
+  --negative-hover: light-dark(#882139, #ffbdc9);
+  --warning: light-dark(#7a490b, #f4c17d);
+  --warning-surface: light-dark(#fbf4e9, #37291f);
+  --success: light-dark(#216344, #81dab0);
+  --backdrop: light-dark(#251d2473, #080709b8);
+  --shadow: light-dark(#251d2430, #0007);
+  --day-wallpaper: url("wallpapers/orbit-light.webp");
+  --night-wallpaper: url("wallpapers/orbit-dark.webp");
+  --glass: light-dark(rgb(255 251 253 / 76%), rgb(40 32 48 / 80%));
+  --glass-panel: light-dark(rgb(255 252 254 / 88%), rgb(32 27 39 / 90%));
+  --glass-edge: light-dark(rgb(255 255 255 / 82%), rgb(235 216 243 / 20%));
+  --glass-shadow: 0 4px 18px light-dark(rgb(64 32 64 / 11%), rgb(7 3 12 / 27%));
+  --frost: blur(16px) saturate(115%);
+}
+:root:where(:not([data-skin="orbit"])) {
+  --ground: light-dark(#f5f0e8, #121519);
+  --surface: light-dark(#fffdf8, #202428);
+  --raised: light-dark(#f2eae0, #2c3034);
+  --rule: light-dark(#e4dbcf, #3c4144);
+  --control: light-dark(#817464, #918a7e);
+  --ink: light-dark(#2c261f, #f7eee1);
+  --muted: light-dark(#64594d, #c5bcb0);
+  --accent: light-dark(#974b20, #ffb979);
+  --on-accent: light-dark(#fff, #2d1608);
+  --accent-hover: light-dark(#7e3814, #ffcca0);
+  --accent-soft: light-dark(#f1dfc9, #473528);
+  --accent-ink: light-dark(#6a3314, #ffca99);
+  --glass: light-dark(rgb(255 252 244 / 84%), rgb(29 34 38 / 86%));
+  --glass-panel: light-dark(rgb(255 252 246 / 90%), rgb(26 30 34 / 90%));
+  --glass-edge: light-dark(rgb(255 255 255 / 87%), rgb(255 224 186 / 24%));
+  --glass-shadow: 0 4px 18px light-dark(rgb(64 44 22 / 12%), rgb(0 4 8 / 29%));
+  --day-wallpaper: url("wallpapers/horizon-light.webp");
+  --night-wallpaper: url("wallpapers/horizon-dark.webp");
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; --wallpaper: var(--night-wallpaper); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --wallpaper: var(--night-wallpaper); }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --glass: var(--surface); --glass-panel: var(--surface); --glass-edge: var(--control);
+    --glass-shadow: none; --frost: none;
+  }
+}

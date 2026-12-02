@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="LaunchTheme" parent="NormalTheme">
+        <item name="android:windowSplashScreenBackground">@color/launch_canvas</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/horizon_splash_icon</item>
+    </style>
+</resources>

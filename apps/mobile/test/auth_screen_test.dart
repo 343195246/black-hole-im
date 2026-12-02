@@ -10,6 +10,13 @@ class _MemoryAppearancePreferences extends AppearancePreferences {
   ThemeMode mode = ThemeMode.system;
   final initialLoad = Completer<ThemeMode>();
   final savedModes = <ThemeMode>[];
+  AppSkin skin = AppSkin.horizon;
+
+  @override
+  Future<AppSkin> loadSkin() async => skin;
+
+  @override
+  Future<void> saveSkin(AppSkin skin) async => this.skin = skin;
 
   @override
   Future<ThemeMode> load() =>
@@ -1519,6 +1526,12 @@ void main() {
     }
 
     expect(brightness(), Brightness.light);
+    expect(find.text('事件视界'), findsOneWidget);
+    await tester.tap(find.text('皮肤'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('轨道星图'));
+    await tester.pumpAndSettle();
+    expect(preferences.skin, AppSkin.orbit);
     await selectTheme('深色');
     expect(brightness(), Brightness.dark);
     preferences.initialLoad.complete(ThemeMode.light);
@@ -1547,6 +1560,10 @@ void main() {
     await tester.pumpAndSettle();
     final login = find.widgetWithText(FilledButton, '登录');
     expect(Theme.of(tester.element(login)).brightness, Brightness.light);
+    expect(
+      Theme.of(tester.element(login)).colorScheme.primary,
+      const Color(0xffa82d60),
+    );
     expect(
       tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
       ThemeMode.light,
@@ -1585,7 +1602,7 @@ void main() {
           widget is DecoratedBox &&
           widget.decoration is BoxDecoration &&
           (widget.decoration as BoxDecoration).image?.image ==
-              AssetImage('assets/wallpapers/orbit-$mode.webp'),
+              AssetImage('assets/wallpapers/horizon-$mode.webp'),
     );
     expect(wallpaper('light'), findsOneWidget);
     await tester.enterText(composer, '待发送的草稿');

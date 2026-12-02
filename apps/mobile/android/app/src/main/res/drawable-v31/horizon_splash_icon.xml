@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android's background-free splash icon uses a 288dp artboard.
+     An 88dp inset per edge leaves the same 112dp mark as Flutter. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="30.55556%"
+    android:drawable="@drawable/horizon_mark" />

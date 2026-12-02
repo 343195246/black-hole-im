@@ -2,7 +2,7 @@ const { Room, RoomEvent, Track } = LivekitClient;
 const byId = id => document.getElementById(id);
 const tiles = new Map();
 const sounds = new Map();
-const themePreference = 'blackhole.appearance.theme';
+
 let info;
 let preferences;
 let room;
@@ -12,19 +12,6 @@ let retry;
 let stopping = false;
 let chosenSpeaker;
 let pinnedParticipant;
-
-function applyAppearance() {
-  let mode;
-  try { mode = localStorage.getItem(themePreference); }
-  catch { /* The system appearance remains available without storage. */ }
-  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
-  else delete document.documentElement.dataset.theme;
-}
-
-applyAppearance();
-window.addEventListener('storage', event => {
-  if (event.key === themePreference || event.key === null) applyAppearance();
-});
 
 function status() {
   const state = info?.state;

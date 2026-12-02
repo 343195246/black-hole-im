@@ -3,6 +3,9 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'app_theme.dart';
+import 'appearance_preferences.dart';
+
 class ChatScaffold extends StatelessWidget {
   const ChatScaffold({
     super.key,
@@ -21,6 +24,7 @@ class ChatScaffold extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
+    final skin = SkinScope.maybeOf(context)?.skin ?? AppSkin.horizon;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -35,9 +39,7 @@ class ChatScaffold extends StatelessWidget {
               decoration: BoxDecoration(
                 color: theme.scaffoldBackgroundColor,
                 image: DecorationImage(
-                  image: AssetImage(
-                    'assets/wallpapers/orbit-${dark ? 'dark' : 'light'}.webp',
-                  ),
+                  image: AssetImage(skin.wallpaper(theme.brightness)),
                   fit: BoxFit.cover,
                   opacity: MediaQuery.highContrastOf(context)
                       ? 0.06
@@ -88,7 +90,7 @@ class FrostedPanel extends StatelessWidget {
           color: opaque
               ? theme.colorScheme.outline
               : dark
-              ? const Color(0x40ead9ee)
+              ? theme.colorScheme.onSurface.withValues(alpha: 0.24)
               : const Color(0xe0ffffff),
         ),
       ),
@@ -99,7 +101,7 @@ class FrostedPanel extends StatelessWidget {
         borderRadius: curve,
         boxShadow: [
           BoxShadow(
-            color: dark ? const Color(0x38070010) : const Color(0x16371e37),
+            color: Colors.black.withValues(alpha: dark ? 0.22 : 0.09),
             blurRadius: 12,
             offset: const Offset(0, 3),
           ),

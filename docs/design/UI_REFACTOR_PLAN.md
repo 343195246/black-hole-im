@@ -2,6 +2,17 @@
 
 已从 [设计方向](../../DESIGN.md) 和 [设计系统](DESIGN_SYSTEM.md) 进入首批实施。重构前证据见 [现状报告](PROJECT_UI_AUDIT.md)。
 
+## 事件视界皮肤与品牌开屏
+
+| 查看内容 | 预览 |
+| --- | --- |
+| Windows 独立节点的合成会话 | [浅色聊天](../../output/playwright/event-horizon/desktop-horizon-light.png) · [深色聊天](../../output/playwright/event-horizon/desktop-horizon-dark.png) |
+| Flutter 同一会话的日夜效果 | [浅色聊天](../../output/playwright/event-horizon/mobile-horizon-light.png) · [深色聊天](../../output/playwright/event-horizon/mobile-horizon-dark.png) |
+| Windows 冷启动 | [播放桌面开屏](../../output/playwright/event-horizon/desktop-launch.webm) · [查看桌面关键帧](../../output/playwright/event-horizon/desktop-launch-dark.png) |
+| Flutter 冷启动到登录页 | [播放移动开屏](../../output/playwright/event-horizon/mobile-launch.webm) · [查看移动关键帧](../../output/playwright/event-horizon/mobile-launch-dark.png) |
+
+桌面预览取自 Electron 的 27 帧画面。移动预览由 Flutter 实际组件按 50 毫秒间隔渲染，共 22 帧，最后几帧展示登录页。测试覆盖轻触跳过、减少动态效果、底层界面未收到跳过手势，以及切换皮肤后保留亮度选择。Android 和 iOS 系统启动画面的初始亮度取自系统，进入客户端后使用已保存的界面偏好。
+
 ## 客户端日夜壁纸与悬浮控件
 
 | 场景 | 样例与验证 |

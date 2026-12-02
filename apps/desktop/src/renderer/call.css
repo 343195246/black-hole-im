@@ -4,25 +4,19 @@
   color: var(--call-text);
   background: var(--call-canvas);
   color-scheme: light dark;
-  --call-text: light-dark(#251d24, #f6eef5);
-  --call-canvas: light-dark(#f8f3f6, #171319);
-  --call-muted: light-dark(#62565e, #c9bac6);
-  --call-surface: light-dark(#fff, #211b23);
-  --call-raised: light-dark(#f5edf2, #2d2530);
-  --call-line: light-dark(#eee6ea, #423644);
-  --call-control: light-dark(#867482, #9a8497);
-  --call-accent: light-dark(#a82d60, #f193b7);
-  --call-initial: light-dark(#f8e6ee, #4a263c);
-  --call-error: light-dark(#a62a45, #ffa0ae);
-  --call-wallpaper: url('wallpapers/orbit-light.webp');
-  --call-glass: light-dark(rgb(255 252 253 / 84%), rgb(36 28 42 / 87%));
-  --call-edge: light-dark(rgb(255 255 255 / 86%), rgb(241 216 235 / 23%));
-}
-
-:root[data-theme="light"] { color-scheme: light; }
-:root[data-theme="dark"] { color-scheme: dark; --call-wallpaper: url('wallpapers/orbit-dark.webp'); }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --call-wallpaper: url('wallpapers/orbit-dark.webp'); }
+  --call-text: var(--ink);
+  --call-canvas: var(--ground);
+  --call-muted: var(--muted);
+  --call-surface: var(--surface);
+  --call-raised: var(--raised);
+  --call-line: var(--rule);
+  --call-control: var(--control);
+  --call-accent: var(--accent);
+  --call-initial: var(--accent-soft);
+  --call-error: var(--negative);
+  --call-wallpaper: var(--wallpaper);
+  --call-glass: var(--glass-panel);
+  --call-edge: var(--glass-edge);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }

@@ -28,11 +28,13 @@ async function start() {
   }
   app.on('will-quit', () => cache?.close());
   const windows = new Map();
-  function show(profile) {
+  let firstWindow = true;
+  function show(profile, pendingDefault) {
     const key = profile.url + '|' + (profile.instanceId || '');
     let surface = windows.get(key);
     if (!surface) {
-      surface = createServerWindow(profile, { directory, openServer, cache });
+      surface = createServerWindow(profile, { directory, openServer, cache, firstWindow, pendingDefault });
+      firstWindow = false;
       windows.set(key, surface);
       surface.once('closed', () => windows.delete(key));
     }
@@ -40,8 +42,8 @@ async function start() {
     surface.show();
     surface.focus();
   }
-  async function openServer(selected, accessKey) {
-    const current = await directory.discover(selected?.url, selected?.instanceId, accessKey);
+  async function openServer(selected, accessKey, verifiedDefault) {
+    const current = verifiedDefault ?? await directory.discover(selected?.url, selected?.instanceId, accessKey);
     if (current.instanceId !== selected?.instanceId) throw new DesktopError('INSTANCE_CHANGED');
     const previous = directory.list().find(p => p.url === current.url && p.instanceId === current.instanceId);
     if (previous?.legacyStorage) current.legacyStorage = true;
@@ -54,16 +56,19 @@ async function start() {
     const current = directory.list()[0];
     if (current) show(current);
   });
-  let initial = directory.list()[0];
-  if (!initial) {
-    try {
-      initial = await directory.discover(config.url);
-      if (directory.fixtures(initial.url)) initial.legacyStorage = true;
-      await directory.save(initial);
-    } catch (error) {
-      initial = { url: config.url, name: '选择服务器',
-        ...(error.code === 'INSTANCE_KEY_REQUIRED' && { keyChallenge: error.instanceId }) };
-    }
+  const saved = directory.list()[0];
+  if (saved) return show(saved);
+
+  const setup = { url: config.url, name: '选择服务器' };
+  const discovery = directory.discover(config.url).then(profile => {
+    if (directory.fixtures(profile.url)) profile.legacyStorage = true;
+    return profile;
+  }, error => ({ ...setup, ...(error.code === 'INSTANCE_KEY_REQUIRED' && { keyChallenge: error.instanceId }) }));
+  // A slow first-run discovery can finish in the background while the user selects a node.
+  const initial = await Promise.race([discovery, new Promise(resolve => setTimeout(resolve, 160))]);
+  if (!initial) return show(setup, discovery);
+  if (initial.instanceId) {
+    await directory.save(initial);
   }
   show(initial);
 }

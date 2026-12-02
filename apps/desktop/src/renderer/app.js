@@ -21,44 +21,67 @@ let directoryNavigation = 0;
 let contactOpenVersion = 0;
 let contactRevision = 0;
 let settingsProfileRevision = 0;
-const appearanceKey = 'blackhole.appearance.theme';
-const themeMode = element('theme-mode');
-let appearanceUnsaved = false;
+const launchFinished = playLaunch();
 
-function applyTheme(mode) {
-  if (mode === 'light' || mode === 'dark') {
-    document.documentElement.dataset.theme = mode;
-    themeMode.value = mode;
-  } else {
-    delete document.documentElement.dataset.theme;
-    themeMode.value = 'system';
-  }
+function playLaunch() {
+  const root = document.documentElement;
+  if (!root.hasAttribute('data-starting')) return Promise.resolve();
+  const cover = element('launch-cover');
+  cover.showModal();
+  return new Promise(resolve => {
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const timer = setTimeout(finish, 980);
+    function finish() {
+      clearTimeout(timer);
+      motion.removeEventListener('change', motionChanged);
+      delete root.dataset.starting;
+      cover.close();
+      resolve();
+    }
+    function motionChanged(event) { if (event.matches) finish(); }
+    motion.addEventListener('change', motionChanged);
+    cover.addEventListener('animationend', event => {
+      if (event.target === cover && cover.open) finish();
+    });
+    cover.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish();
+    }, { once: true });
+    cover.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const released = e => {
+        if (e.code !== event.code) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        window.removeEventListener('keyup', released, true);
+      };
+      window.addEventListener('keyup', released, true);
+      finish();
+    }, { once: true });
+  });
 }
 
-try {
-  applyTheme(localStorage.getItem(appearanceKey));
-} catch {
-  applyTheme('system');
+function syncAppearanceControls() {
+  const { skin, theme } = document.documentElement.dataset;
+  element('skin-mode').value = skin || 'horizon';
+  element('theme-mode').value = theme || 'system';
 }
-themeMode.addEventListener('change', () => {
-  applyTheme(themeMode.value);
-  try {
-    localStorage.setItem(appearanceKey, themeMode.value);
-    appearanceUnsaved = false;
-    feedback('appearance-feedback');
-  } catch {
-    appearanceUnsaved = true;
-    feedback('appearance-feedback', '已切换主题，未能保存本设备的主题偏好。', true);
-  }
-});
-window.addEventListener('storage', event => {
-  if (appearanceUnsaved || event.key !== appearanceKey && event.key !== null) return;
-  try {
-    applyTheme(localStorage.getItem(appearanceKey));
-  } catch {
-    applyTheme(event.newValue);
-  }
-});
+syncAppearanceControls();
+window.addEventListener('storage', syncAppearanceControls);
+for (const kind of ['theme', 'skin']) {
+  const select = element(kind + '-mode');
+  select.addEventListener('change', () => {
+    try {
+      clientAppearance.save(kind, select.value);
+      feedback('appearance-feedback');
+    } catch {
+      feedback('appearance-feedback', '已切换外观，未能保存本机偏好。', true);
+    }
+  });
+}
 
 const errors = {
   INVALID_ENDPOINT: '请输入有效的 HTTPS 服务器地址。',
@@ -4960,6 +4983,7 @@ function requestServerKey(url, instanceId, invalid = false) {
   feedback('server-feedback', invalid ? '密钥无效，请核对部署者提供的访问密钥。' : '请输入部署者提供的实例访问密钥。', invalid);
 }
 async function chooseServer(requireKey = false) {
+  await launchFinished;
   const { current, saved } = await call('servers');
   const list = element('saved-servers');
   list.replaceChildren();
@@ -5037,12 +5061,19 @@ serverDialog.addEventListener('close', () => {
   serverLookup++;
   element('choose-server').focus();
 });
-void call('servers').then(({ current }) => {
+void call('servers').then(async ({ current, checkingDefault }) => {
   element('choose-server').textContent = current.instanceId ? current.name + ' · ' + new URL(current.url).host : '添加服务器';
   element('choose-server').title = current.url;
   if (!current.instanceId) {
     element('auth').hidden = true;
-    void chooseServer();
+    await chooseServer();
+    if (checkingDefault) {
+      const lookup = serverLookup;
+      const candidate = await call('defaultServer');
+      if (!serverDialog.open || lookup !== serverLookup) return;
+      if (candidate?.keyChallenge) requestServerKey(current.url, candidate.keyChallenge);
+      else if (candidate?.instanceId) await call('openServer', { ...candidate, useDefault: true });
+    }
   }
 }).catch(() => {});
 

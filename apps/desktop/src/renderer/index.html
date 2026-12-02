@@ -5,12 +5,20 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
   <title>Black Hole IM</title>
+  <script src="appearance.js"></script>
+  <link rel="stylesheet" href="appearance.css">
   <link rel="stylesheet" href="style.css">
   <script src="voice.js" defer></script>
   <script src="app.js" defer></script>
   <script src="calls.js" defer></script>
 </head>
 <body>
+  <dialog id="launch-cover" aria-labelledby="launch-name">
+    <div class="launch-lockup">
+      <div class="launch-symbol" aria-hidden="true"><span class="launch-ring"></span><img src="brand/horizon-mark.png" width="176" height="176" alt=""></div>
+      <strong id="launch-name">Black Hole IM</strong>
+    </div>
+  </dialog>
   <header class="topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Black Hole IM</div>
     <div class="top-actions">
@@ -161,6 +169,13 @@
         </div>
         <section class="settings-group" aria-labelledby="settings-appearance-title">
           <h2 id="settings-appearance-title" class="settings-group-title">外观</h2>
+          <label class="appearance-setting">
+            <span class="settings-label">皮肤</span>
+            <select id="skin-mode">
+              <option value="horizon">事件视界</option>
+              <option value="orbit">轨道星图</option>
+            </select>
+          </label>
           <label class="appearance-setting">
             <span class="settings-label">主题</span>
             <select id="theme-mode">

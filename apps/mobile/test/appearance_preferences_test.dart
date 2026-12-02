@@ -18,4 +18,22 @@ void main() {
       }
     },
   );
+
+  test(
+    'skins preserve the saved brightness on upgrade and round-trip separately',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({
+        'blackhole.appearance.theme': 'dark',
+      });
+      const preferences = AppearancePreferences();
+      expect(await preferences.loadSkin(), AppSkin.horizon);
+      await preferences.saveSkin(AppSkin.orbit);
+      expect(await preferences.loadSkin(), AppSkin.orbit);
+      expect(await preferences.load(), ThemeMode.dark);
+      await preferences.save(ThemeMode.light);
+      expect(await preferences.loadSkin(), AppSkin.orbit);
+      await preferences.saveSkin(AppSkin.horizon);
+      expect(await preferences.loadSkin(), AppSkin.horizon);
+    },
+  );
 }

@@ -6,51 +6,12 @@
 }
 :root {
   color-scheme: light dark;
-  --ground: light-dark(#f8f3f6, #171319);
-  --surface: light-dark(#ffffff, #211b23);
-  --raised: light-dark(#f5edf2, #2d2530);
-  --rule: light-dark(#eee6ea, #423644);
-  --control: light-dark(#867482, #9a8497);
-  --ink: light-dark(#251d24, #f6eef5);
-  --muted: light-dark(#62565e, #c9bac6);
-  --dim: var(--muted);
-  --accent: light-dark(#a82d60, #f193b7);
-  --on-accent: light-dark(#ffffff, #251320);
-  --accent-hover: light-dark(#8d2350, #ffc1d7);
-  --accent-soft: light-dark(#f8e6ee, #4a263c);
-  --accent-ink: light-dark(#742345, #f193b7);
-  --negative: light-dark(#a62a45, #ffa0ae);
-  --on-negative: light-dark(#ffffff, #32141f);
-  --negative-hover: light-dark(#882139, #ffbdc9);
-  --warning: light-dark(#7a490b, #f4c17d);
-  --warning-surface: light-dark(#fbf4e9, #37291f);
-  --success: light-dark(#216344, #81dab0);
-  --backdrop: light-dark(#251d2473, #080709b8);
-  --shadow: light-dark(#251d2430, #0007);
-  --wallpaper: url("wallpapers/orbit-light.webp");
-  --night-wallpaper: url("wallpapers/orbit-dark.webp");
-  --glass: light-dark(rgb(255 251 253 / 76%), rgb(40 32 48 / 80%));
-  --glass-panel: light-dark(rgb(255 252 254 / 88%), rgb(32 27 39 / 90%));
-  --glass-edge: light-dark(rgb(255 255 255 / 82%), rgb(235 216 243 / 20%));
-  --glass-shadow: 0 4px 18px light-dark(rgb(64 32 64 / 11%), rgb(7 3 12 / 27%));
-  --frost: blur(16px) saturate(115%);
   font: 14px/1.55 Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   background: var(--ground);
   color: var(--ink);
   accent-color: var(--accent);
   scrollbar-color: var(--control) transparent;
-}
-:root[data-theme="light"] { color-scheme: light; }
-:root[data-theme="dark"] { color-scheme: dark; --wallpaper: var(--night-wallpaper); }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --wallpaper: var(--night-wallpaper); }
-}
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  :root {
-    --glass: var(--surface); --glass-panel: var(--surface); --glass-edge: var(--control);
-    --glass-shadow: none; --frost: none;
-  }
 }
 ::selection { background: var(--accent-soft); color: var(--ink); }
 * { box-sizing: border-box; }
@@ -87,8 +48,38 @@ h1, h2 { font-size: 20px; line-height: 1.3; font-weight: 600; }
 .topbar { min-height: 48px; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; border-bottom: 1px solid var(--rule); }
 .brand, .top-actions { display: flex; align-items: center; gap: 12px; }
 .brand { font-weight: 600; white-space: nowrap; }
-.brand-mark { width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--accent); display: block; }
-.brand-mark::after { content: ""; display: block; width: 12px; height: 1px; background: var(--accent); transform: translate(-1px, 5px) rotate(-34deg); }
+.brand-mark { width: 27px; height: 27px; display: block; background: url("brand/horizon-mark.png") center / contain no-repeat; }
+#launch-cover {
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  overflow: hidden; padding: 12px; margin: 0; border: 0; border-radius: 0;
+  color: var(--ink); background: var(--ground); outline: 0;
+}
+#launch-cover[open], :root[data-starting] #launch-cover { display: grid; place-items: center; }
+#launch-cover[open] { animation: lift-launch 900ms ease-out forwards; }
+#launch-cover::backdrop { background: transparent; }
+#launch-cover::before { content: ""; position: absolute; inset: 0; background: var(--wallpaper) center / cover; opacity: .34; }
+.launch-lockup { position: relative; display: grid; justify-items: center; gap: 16px; }
+.launch-symbol { position: relative; display: grid; place-items: center; }
+.launch-symbol img { width: clamp(112px, 18vmin, 176px); height: auto; }
+#launch-cover[open] .launch-symbol img { animation: resolve-mark 610ms cubic-bezier(.22,.72,.22,1) both; }
+.launch-ring {
+  position: absolute; inset: 28% -12%; border: 1px solid var(--accent);
+  border-radius: 50%; opacity: 0; transform: rotate(-17deg);
+}
+#launch-cover[open] .launch-ring { animation: settle-ring 600ms ease-out both; }
+#launch-name { font-size: clamp(22px, 3.7vmin, 34px); line-height: 1.15; letter-spacing: -.035em; font-weight: 600; }
+#launch-cover[open] #launch-name { animation: resolve-name 480ms 80ms ease-out both; }
+@keyframes settle-ring {
+  from { opacity: 0; transform: rotate(-28deg) scale(1.4); }
+  28% { opacity: .5; }
+  to { opacity: 0; transform: rotate(-14deg) scale(.8); }
+}
+@keyframes resolve-mark { from { opacity: .45; transform: scale(.92); } to { opacity: 1; transform: none; } }
+@keyframes resolve-name { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+@keyframes lift-launch { 0%, 74% { opacity: 1; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  #launch-cover[open], #launch-cover[open] :is(img, .launch-ring, #launch-name) { animation: none; }
+}
 .connection { font-size: 12px; color: var(--dim); }
 .connection::before { content: ""; display: inline-block; vertical-align: 1px; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: currentColor; }
 .connection[data-connected="true"] { color: var(--success); }
