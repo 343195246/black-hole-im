@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { liveApi, nodeAdminApi } from '../src/api.js';
+import { isDemoPreview, liveApi, nodeAdminApi } from '../src/api.js';
 import { createDemoApi, demoNodeAdmin } from '../src/demo.js';
+
+test('ordinary admin links always use the node and only an explicit development preview uses sample data', () => {
+  for (const search of ['', '?section=users', '?section=channels', '?mode=live', '?mode=typo', '?mode=']) {
+    assert.equal(isDemoPreview(true, search), false);
+    assert.equal(isDemoPreview(false, search), false);
+  }
+  assert.equal(isDemoPreview(true, '?section=channels&mode=demo'), true);
+  assert.equal(isDemoPreview(false, '?section=channels&mode=demo'), false);
+});
 
 test('demo review updates a report and isolates evidence by role and application', async () => {
   const api = createDemoApi();

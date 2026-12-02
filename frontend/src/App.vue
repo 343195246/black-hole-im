@@ -4,7 +4,7 @@ import Icon from './Icon.vue';
 import ServiceConfiguration from './ServiceConfiguration.vue';
 import ServiceAdminSession from './ServiceAdminSession.vue';
 import NodeManagement from './NodeManagement.vue';
-import { describeError, liveApi } from './api.js';
+import { describeError, isDemoPreview, liveApi } from './api.js';
 import './review-workspace.css';
 
 const statuses = [
@@ -17,7 +17,7 @@ const statusLabel = Object.fromEntries(statuses);
 const typeLabel = { USER: '用户', GROUP: '群组', MESSAGE: '消息' };
 const permissionLabel = { REPORT_READ: '查看举报', REPORT_EVIDENCE_READ: '查看证据', REPORT_RESOLVE: '处理举报' };
 const dev = import.meta.env.DEV;
-const demo = dev && new URLSearchParams(location.search).get('mode') !== 'live';
+const demo = isDemoPreview(dev, location.search);
 let api = liveApi;
 let appLabels = {};
 let queueRequest;
@@ -361,7 +361,7 @@ onMounted(() => {
       </div>
       <div class="admin-top-actions">
         <span v-if="demo" class="admin-mode">演示数据</span>
-        <a v-if="dev" class="admin-mode-link" :href="modeHref">{{ demo ? '接口模式' : '打开演示' }}<Icon name="arrow" /></a>
+        <a v-if="dev" class="admin-mode-link" :href="modeHref">{{ demo ? '返回节点后台' : '打开演示' }}<Icon name="arrow" /></a>
         <button v-if="!nodePage && session && !demo" class="button" type="button" :disabled="saving || signingOut" @click="signOut">{{ signingOut ? '正在退出…' : '退出' }}</button>
       </div>
     </header>

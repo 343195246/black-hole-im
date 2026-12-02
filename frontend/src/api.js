@@ -1,3 +1,7 @@
+export function isDemoPreview(development, search) {
+  return development && new URLSearchParams(search).get('mode') === 'demo';
+}
+
 export class ApiError extends Error {
   constructor(status, code) {
     super('审核接口响应异常');

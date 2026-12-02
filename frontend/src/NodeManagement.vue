@@ -36,6 +36,7 @@ function reportError(cause) {
   else if (cause.status === 403) error.value = '当前会话无权执行此操作，请刷新页面后重试。';
   else if (cause.status === 409 && channelsPage) error.value = '公开名称已被占用，请更换后重试。';
   else if (cause.status === 404) error.value = '找不到这项记录或管理接口，请刷新并确认节点版本。';
+  else if (cause.status === 501) error.value = '当前后端版本尚未提供此管理接口。请更新并重启目标节点。';
   else if (cause.status === 400) error.value = '提交的设置无效，请检查后重试。';
   else if (cause.status === 429) error.value = '操作过于频繁，请稍后重试。';
   else error.value = '请求未完成，请检查节点连接后重试。';
@@ -123,7 +124,8 @@ onUnmounted(() => controller.abort());
 <template>
   <section class="node-workspace" :aria-label="channelsPage ? '本节点频道管理' : usersPage ? '本节点用户管理' : '本节点通话能力'">
     <div class="node-toolbar">
-      <p>当前节点 <strong>{{ host }}</strong></p>
+      <p v-if="demo">示例数据仅保存在当前页面</p>
+      <p v-else>当前节点 <strong>{{ host }}</strong></p>
       <div class="node-actions">
         <button v-if="channelsPage" class="button primary" type="button" :disabled="!!busy" @click="openChannel(null)">创建频道</button>
         <button class="button" type="button" :disabled="!!busy" @click="run('load', load)"><Icon name="refresh" />刷新</button>

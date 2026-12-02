@@ -41,11 +41,11 @@
 
 ## 浏览器运营后台
 
-Vue 3 + Vite，入口为 [main.js](../../frontend/src/main.js) 和 [App.vue](../../frontend/src/App.vue)。本地的 `?mode=live` 切换 API 模式，`?section=services` 定位服务配置。导航由组件状态驱动，无 Vue Router 或通用 IM 聊天入口。
+Vue 3 + Vite，入口为 [main.js](../../frontend/src/main.js) 和 [App.vue](../../frontend/src/App.vue)。页面默认读取节点 API。`?section=users`、`?section=channels` 和 `?section=services` 分别定位用户管理、频道管理和服务配置。导航由组件状态驱动，无 Vue Router 或通用 IM 聊天入口。
 
 | 页面或状态 | 实现与入口 | 文件 |
 | --- | --- | --- |
-| 举报审核入口及运营身份 | OIDC 登录／退出、无法连接、无权限等状态。开发默认使用演示数据 | `App.vue`、[api.js](../../frontend/src/api.js)、[demo.js](../../frontend/src/demo.js) |
+| 举报审核入口及运营身份 | OIDC 登录／退出、无法连接、无权限等状态。开发版可用 `?mode=demo` 预览示例 | `App.vue`、[api.js](../../frontend/src/api.js)、[demo.js](../../frontend/src/demo.js) |
 | 审核队列及举报详情 | 应用空间、状态筛选、搜索已加载举报、详情、按权查看证据、提交处理或驳回、查看记录 | `App.vue`、[style.css](../../frontend/src/style.css) |
 | 权限与会话 | 查看运营身份、会话及各应用审核权限 | `App.vue` |
 | 服务配置 | 独立管理员登录，短信、恢复邮件、附件存储、APNs／FCM 的草稿、测试、启用及版本状态 | [ServiceConfiguration.vue](../../frontend/src/ServiceConfiguration.vue) |
