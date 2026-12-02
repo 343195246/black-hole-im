@@ -34,6 +34,18 @@
 
 ## 字体、尺寸与图标
 
+### 应用图标
+
+「事件视界」图标用倾斜的铜金色吸积盘围住黑洞，石墨底色在浅色和深色桌面上都能衬出亮环。40 像素及以下的版本加宽盘面与环缘，省去两条细光纹。[三端图标预览](../../output/playwright/app-icons/platform-icons.png)
+
+- Windows 的 EXE、主窗口和独立通话窗口共用一份含 16 至 256 像素九档尺寸的 [ICO](../../apps/desktop/src/renderer/brand/app-icon.ico)。
+- Android 的自适应图标将前景置于 108 dp 画布中央的 66 dp 安全区内。支持主题图标的启动器可为单色图层着色。传统启动器使用按屏幕密度提供的方形或圆形图标。
+- iOS 的 iPhone、iPad 和商店图标使用满幅、不透明的 RGB 图像，圆角由系统裁切。[1024 像素原图](../../apps/mobile/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png)
+
+修改图形后，在仓库根目录运行 `npm --prefix apps/desktop ci` 安装绘图所用的 Electron，再运行 `node scripts/generate-app-icons.cjs` 重新生成三端资源。
+
+### 界面字号与控件尺寸
+
 | 字阶 | 移动 | 桌面 | 字重及用途 |
 | --- | --- | --- | --- |
 | 页标题 | 20 / 28 | 20 / 28 | 600，主导航标题 |

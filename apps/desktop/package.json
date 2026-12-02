@@ -19,6 +19,7 @@
     "undici": "7.30.2"
   },
   "devDependencies": {
-    "electron": "45.5.0"
+    "electron": "45.5.0",
+    "resedit": "3.1.1"
   }
 }

@@ -33,6 +33,7 @@ Copy-Item -LiteralPath (Join-Path $desktop 'package.json'),(Join-Path $desktop '
 Copy-Item -LiteralPath (Join-Path $desktop '../../contracts/protobuf') -Destination (Join-Path $resources 'protobuf') -Recurse
 npm --prefix $appRoot ci --omit=dev
 $executable = Join-Path $destination 'BlackHoleIM.exe'
+node (Join-Path $PSScriptRoot 'set-app-icon.mjs') $executable
 if ($certificate) {
   Sign-ReleaseFile $executable
   Sign-ReleaseFile (Join-Path $resources 'mls/bin/worker.exe')

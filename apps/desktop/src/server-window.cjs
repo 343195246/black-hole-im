@@ -12,6 +12,7 @@ const { maxAttachmentSize, mediaType, requestedVideoRange, validVoiceDuration } 
 
 const page = 'blackhole://desktop/index.html';
 const callPage = 'blackhole://desktop/call.html';
+const windowIcon = process.platform === 'win32' ? join(__dirname, 'renderer', 'brand', 'app-icon.ico') : undefined;
 const devTools = !app.isPackaged && process.argv.includes('--black-hole-devtools');
 
 function createServerWindow(profile, { directory, openServer, cache, firstWindow, pendingDefault }) {
@@ -108,6 +109,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     callContext = { state, choices: choices ?? callContext?.choices ?? {} };
     if (!callWindow) {
       callWindow = new BrowserWindow({
+        icon: windowIcon,
         title: 'Black Hole IM · 通话', show: false, autoHideMenuBar: true,
         width: 740, height: 580, minWidth: 400, minHeight: 420,
         backgroundColor: '#211a22',
@@ -130,6 +132,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
 
   function createWindow() {
     window = new BrowserWindow({
+      icon: windowIcon,
       title: 'Black Hole IM · ' + profile.name,
       width: 1180, height: 820, minWidth: 560, minHeight: 540,
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#121519' : '#f5f0e8', autoHideMenuBar: true,
