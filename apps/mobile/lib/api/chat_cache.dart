@@ -199,13 +199,21 @@ class ChatCache {
     DatabaseExecutor db,
     String owner,
     Iterable<JsonObject> rows,
-  ) => _put(db, owner, 'list', '', {
-    'items': rows
+  ) async {
+    final cloud = rows
         .where((row) => row['encryption_mode'] == 'CLOUD')
-        .take(500)
-        .toList(),
-    'next_page_token': null,
-  });
+        .toList();
+    for (final row in cloud) {
+      if (row['conversation_id'] case final String id
+          when row['banned'] == true) {
+        await _removeConversation(db, owner, id);
+      }
+    }
+    await _put(db, owner, 'list', '', {
+      'items': cloud.take(500).toList(),
+      'next_page_token': null,
+    });
+  }
 
   Future<void> saveHistory(
     String owner,
@@ -256,16 +264,22 @@ class ChatCache {
     );
   }
 
-  Future<void> invalidate(String owner, String id) async {
+  Future<void> invalidate(
+    String owner,
+    String id, {
+    bool banned = false,
+  }) async {
     await (await _open()).transaction((tx) async {
       await _removeConversation(tx, owner, id);
       final list = await _get(tx, owner, 'list');
       if (list != null) {
-        await _saveList(
-          tx,
-          owner,
-          resultItems(list).where((row) => row['conversation_id'] != id),
-        );
+        await _saveList(tx, owner, [
+          for (final row in resultItems(list))
+            if (row['conversation_id'] != id)
+              row
+            else if (banned)
+              {...row, 'banned': true, 'can_send': false},
+        ]);
       }
     });
   }

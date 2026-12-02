@@ -12,7 +12,7 @@ import { Social, SocialModule } from './social.js';
 import { claimPackages, packageKind, publishPackages, type packageInput } from './key-packages.js';
 import { loadMlsState } from './mls-state.js';
 import { Sync, SyncModule } from './sync.js';
-import { assertRoomPublisher, conversationAccess, counterpart, roomRecipients } from './room-access.js';
+import { assertRoomOpen, assertRoomPublisher, conversationAccess, counterpart, roomRecipients } from './room-access.js';
 
 type Direct = { id: string; user_low_id: string; user_high_id: string; last_seq: string; device_set_version: string; encryption_mode: 'CLOUD' | 'E2EE' };
 type PublicKey = { device_id: string; public_identity: Buffer; fingerprint: string; protocol_version: number; identity_generation: string };
@@ -124,6 +124,7 @@ export class Messages {
           SELECT 1 FROM im.conversation_members WHERE app_id=$1 AND conversation_id=$2 AND user_id=$3 AND to_seq IS NULL
         ) RETURNING pinned,muted`, [this.config.app, id, p.user_id, pinned, muted]);
       const [conversation] = await conversationList(tx, this.config.app, p.user_id, '', 1, id);
+      assertRoomOpen({ banned: conversation?.banned ?? false });
       await this.sync.emit(tx, 'conversation.updated', id, { conversation_id: id, visible: true, conversation }, p.user_id);
       return settings;
     });
@@ -229,6 +230,7 @@ export class Messages {
     const app = this.config.app;
     return this.db.mutate(async tx => {
       await this.identity.sessionPrincipal(tx, p.session_id);
+      const d = await conversationAccess(tx, app, p, req.conversation_id);
       const original = await first<Omit<Ack, 'client_message_id'> & { request_fingerprint: Buffer }>(tx, `
         SELECT id AS message_id,conversation_id,seq,committed_at,request_fingerprint FROM im.messages
         WHERE app_id=$1 AND sender_device_id=$2 AND client_message_id=$3`, [app, p.device_id, clientId]);
@@ -237,7 +239,6 @@ export class Messages {
         if (!request_fingerprint.equals(fingerprint)) throw fail(409, 'IDEMPOTENCY_CONFLICT', 'Message identifier already used.');
         return { created: false, value: { ...ack, client_message_id: clientId } };
       }
-      const d = await conversationAccess(tx, app, p, req.conversation_id);
       if (d.crypto_protocol) throw fail(409, 'PROTOCOL_UNSUPPORTED', 'Use the MLS message endpoint.');
       if (d.kind === 'DIRECT') await this.social.assertFriends(tx, p.user_id, counterpart(d, p.user_id));
       else assertRoomPublisher(d);
@@ -314,7 +315,7 @@ export class Messages {
       JOIN im.groups g ON g.app_id=discussion.app_id AND g.id=discussion.group_id
       WHERE c.app_id=$1 AND c.id=$2 AND c.kind='CHANNEL'`, [app, channel]);
     const access = await conversationAccess(q, app, p, room.conversation_id);
-    return { ...access, name: room.name, can_send: access.role !== 'MEMBER' || access.members_can_send === true };
+    return { ...access, name: room.name, can_send: !access.publishing_paused && (access.role !== 'MEMBER' || access.members_can_send === true) };
   }
 
   async discussion(p: Principal, id: string) {

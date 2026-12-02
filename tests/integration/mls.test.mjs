@@ -362,14 +362,25 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
       'x-csrf-token': (await login.json()).data.csrf_token };
     return async (method, suffix, body) => {
       const response = await fetch(url + '/v1/admin/node/' + resource + suffix, { method, headers, body: JSON.stringify(body) });
-      assert.equal(response.status, method === 'POST' ? 201 : 200);
+      assert.equal(response.status, 200);
       return (await response.json()).data;
     };
   }
 
   await t.test('node-provisioned MLS group applies member posting changes through signed epochs', async () => {
     const manage = await nodeAdmin('groups');
-    const room = await manage('POST', '', { name: 'Provisioned group', owner_id: alice.userId });
+    const room = await alice.request('POST', '/v1/groups', {
+      type: 'GROUP', encryption_mode: 'E2EE', crypto_protocol: 'MLS_1', name: 'Existing provisioned group',
+    });
+    // Historical node-provisioned rooms have no designated creator device.
+    const { Client } = createRequire(new URL('../../backend/package.json', import.meta.url))('pg');
+    const db = new Client({ connectionString: env.IM_DATABASE_URL });
+    await db.connect();
+    try {
+      await db.query('UPDATE im.conversations SET mls_creator=NULL WHERE app_id=$1 AND id=$2', [app, room.conversation_id]);
+    } finally {
+      await db.end();
+    }
     const id = room.conversation_id;
     const base = '/v1/conversations/' + id + '/mls/';
     const invite = await alice.request('POST', '/v1/groups/' + room.group_id + '/members', { user_id: bob.userId });
@@ -384,22 +395,33 @@ test('native MLS clients exchange messages through the HTTP relay', { timeout: 3
     const args = { conversationId: id, message: 'Group history', clientId: randomUUID() };
     await alice.run('prepare', { conversationId: id });
     const prior = await bob.run('sendText', args);
-    await manage('PATCH', '/' + room.group_id, { members_can_send: false });
+    const moderate = body => manage('PATCH', '/' + room.group_id, body);
+    await moderate({ publishing_paused: true });
+    for (const client of [alice, bob]) {
+      await assert.rejects(client.run('sendText', { ...args, clientId: randomUUID() }), { code: 'FORBIDDEN' });
+    }
+    await moderate({ banned: true });
+    for (const suffix of ['state', 'updates?after=0']) await assert.rejects(bob.request('GET', base + suffix), { code: 'ROOM_BANNED' });
+    await assert.rejects(alice.run('sendText', { ...args, clientId: randomUUID() }), { code: 'ROOM_BANNED' });
+    await moderate({ banned: false, publishing_paused: false });
+    await alice.request('PATCH', '/v1/groups/' + room.group_id + '/settings', { members_can_send: false });
     const policy = await alice.request('GET', base + 'state');
     assert.notEqual(policy.roster_version, policy.committed_version);
     await alice.run('prepare', { conversationId: id });
     await assert.rejects(bob.run('sendText', { ...args, clientId: randomUUID() }), { code: 'FORBIDDEN' });
     const history = (await alice.request('GET', base + 'updates?after=0')).items.find(item => item.position === prior.position);
     assert.equal(await alice.run('readText', { conversationId: id, message: history }), args.message);
-    await manage('PATCH', '/' + room.group_id, { members_can_send: true });
+    await alice.request('PATCH', '/v1/groups/' + room.group_id + '/settings', { members_can_send: true });
     await alice.run('prepare', { conversationId: id });
     const resumed = await bob.run('sendText', { ...args, clientId: randomUUID() });
     assert.ok(resumed.epoch > prior.epoch);
   });
 
-  await t.test('node-provisioned channel keeps MLS membership and history during a publication pause', async () => {
+  await t.test('channel keeps MLS membership and history during a publication pause', async () => {
     const manage = await nodeAdmin('channels');
-    const room = await manage('POST', '', { name: 'Provisioned', owner_id: alice.userId });
+    const room = await alice.request('POST', '/v1/groups', {
+      type: 'CHANNEL', encryption_mode: 'E2EE', crypto_protocol: 'MLS_1', name: 'Channel',
+    });
     const id = room.conversation_id;
     const change = (paused) => manage('PATCH', '/' + room.group_id, { publishing_paused: paused });
     const base = '/v1/conversations/' + id;

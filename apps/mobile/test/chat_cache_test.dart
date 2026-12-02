@@ -13,6 +13,51 @@ void main() {
   databaseFactory = databaseFactoryFfi;
 
   test(
+    'ban clears cached history and media while keeping the room listed',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final directory = await Directory.systemTemp.createTemp('blackhole-ban-');
+      final cache = ChatCache(() async => directory, 'https://fixture.test');
+      addTearDown(() async {
+        await cache.close();
+        await directory.delete(recursive: true);
+      });
+      const room = {'conversation_id': 'room', 'encryption_mode': 'CLOUD'};
+      await cache.saveConversations('device', {
+        'items': [room],
+      }, () => true);
+      await cache.saveHistory('device', 'room', {
+        'items': [room],
+      }, () => true);
+      await cache.saveMedia(
+        'device',
+        'room|msg|file',
+        Uint8List(1),
+        () => true,
+      );
+      await cache.sync(
+        'device',
+        'ban',
+        [
+          {
+            'event': 'conversation.updated',
+            'data': {
+              'conversation_id': 'room',
+              'conversation': {...room, 'banned': true, 'can_send': false},
+            },
+          },
+        ],
+        {},
+        current: () => true,
+      );
+      final rows = (await cache.conversations('device'))!['items'] as List;
+      expect(rows.single['banned'], true);
+      expect(await cache.history('device', 'room'), isNull);
+      expect(await cache.media('device', 'room|msg|file'), isNull);
+    },
+  );
+
+  test(
     'restores cloud history and chunked media and commits recall with cursor',
     () async {
       FlutterSecureStorage.setMockInitialValues({});

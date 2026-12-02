@@ -5,6 +5,7 @@ import { Identity, IdentityModule } from './identity.js';
 import { Social, SocialModule } from './social.js';
 import { Sync, SyncModule } from './sync.js';
 import { conversationList, loadMessage } from './projections.js';
+import { assertRoomOpen } from './room-access.js';
 import { validateAvatarPng } from './input.js';
 
 type Member = { user_id: string; role: 'OWNER' | 'ADMIN' | 'MEMBER' };
@@ -17,17 +18,17 @@ const conflict = (message: string) => fail(409, 'STATE_CONFLICT', message);
 const forbidden = () => fail(403, 'FORBIDDEN', 'The group operation is unavailable.');
 const linkHash = (token: string) => createHash('sha256').update(token).digest();
 const publicName = /^[a-z][a-z0-9_]{2,31}$/;
-const roomPreview = `SELECT g.id AS group_id,g.name,g.description,g.full_history,c.kind AS type,g.public_name,g.join_approval
+const roomPreview = `SELECT g.id AS group_id,g.name,g.description,g.full_history,c.kind AS type,g.public_name,g.join_approval,g.banned
   FROM im.groups g JOIN im.conversations c ON c.app_id=g.app_id AND c.group_id=g.id
   WHERE g.app_id=$1 AND (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1')`;
 
-export function roomName(value: string) {
+function roomName(value: string) {
   const name = value.trim();
   if (!name || name.includes('\0') || [...name].length > 80) throw invalid();
   return name;
 }
 
-export function roomDescription(value: string) {
+function roomDescription(value: string) {
   if (value.includes('\0') || [...value].length > 500) throw invalid();
   return value;
 }
@@ -46,18 +47,21 @@ export class Groups {
     });
   }
 
-  private member(q: Queryable, group: string, user: string) {
-    return required<Member>(q, `SELECT user_id,role FROM im.group_members
-      WHERE app_id=$1 AND group_id=$2 AND user_id=$3 AND state='ACTIVE'`, [this.app, group, user]);
+  private async member(q: Queryable, group: string, user: string) {
+    const member = await required<Member & { banned: boolean }>(q, `SELECT m.user_id,m.role,g.banned FROM im.group_members m
+      JOIN im.groups g ON g.app_id=m.app_id AND g.id=m.group_id
+      WHERE m.app_id=$1 AND m.group_id=$2 AND m.user_id=$3 AND m.state='ACTIVE'`, [this.app, group, user]);
+    assertRoomOpen(member);
+    return member;
   }
 
   private async event(q: Queryable, group: string) {
-    const state = await required<{ membership_version: string; crypto_state: string }>(q,
-      'SELECT membership_version,crypto_state FROM im.groups WHERE app_id=$1 AND id=$2', [this.app, group]);
+    const state = await required<{ membership_version: string; crypto_state: string; banned: boolean; publishing_paused: boolean }>(q,
+      'SELECT membership_version,crypto_state,banned,publishing_paused FROM im.groups WHERE app_id=$1 AND id=$2', [this.app, group]);
     const { rows } = await q.query<{ user_id: string }>(`SELECT user_id FROM im.group_members
       WHERE app_id=$1 AND group_id=$2 AND state='ACTIVE'`, [this.app, group]);
     await this.sync.emit(q, 'group.updated', group, {
-      group_id: group, membership_version: state.membership_version, crypto_state: state.crypto_state, visible: true,
+      group_id: group, ...state, visible: true,
     }, ...rows.map(row => row.user_id));
     return rows;
   }
@@ -95,7 +99,7 @@ export class Groups {
       this.createRoom(q, user, p.device_id, { name, description, requestedMode, kind, protocol }));
   }
 
-  async createRoom(q: Queryable, user: string, creatorDevice: string | null, options: {
+  private async createRoom(q: Queryable, user: string, creatorDevice: string, options: {
     name: string; description: string; requestedMode: string | undefined; kind: string; protocol?: string;
   }) {
     const { requestedMode, kind } = options;
@@ -129,11 +133,11 @@ export class Groups {
     return { group_id: group, conversation_id: conversation, type: kind, encryption_mode: mode, ...(mls && { crypto_protocol: protocol }), ...crypto };
   }
 
-  detail(p: Principal, group: string) {
-    return required(this.db.pool, `
+  async detail(p: Principal, group: string) {
+    const room = await required(this.db.pool, `
       SELECT g.id AS group_id,c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,g.name,g.description,m.role,m.user_id AS self_user_id,
         g.membership_version,g.crypto_state,g.full_history,g.public_name,g.members_can_send,g.slow_seconds,g.discussion_group_id,g.join_approval,g.avatar_png,
-        g.publishing_paused,
+        g.banned,g.publishing_paused,
         (SELECT pin.id FROM im.messages pin JOIN im.conversation_members cm ON cm.app_id=pin.app_id AND cm.conversation_id=pin.conversation_id
           WHERE pin.app_id=g.app_id AND pin.id=g.pinned_message_id AND cm.user_id=$3 AND cm.to_seq IS NULL AND cm.from_seq<=pin.seq) AS pinned_message_id,
         (SELECT count(*)::integer FROM im.group_members WHERE app_id=g.app_id AND group_id=g.id AND state='ACTIVE') AS member_count
@@ -141,6 +145,8 @@ export class Groups {
       JOIN im.conversations c ON c.app_id=g.app_id AND c.group_id=g.id
       JOIN im.group_members m ON m.app_id=g.app_id AND m.group_id=g.id AND m.user_id=$3 AND m.state='ACTIVE'
       WHERE g.app_id=$1 AND g.id=$2`, [this.app, group, p.user_id]);
+    assertRoomOpen({ banned: room.banned });
+    return room;
   }
 
   async members(p: Principal, group: string, after: string, limit: number) {
@@ -151,15 +157,18 @@ export class Groups {
       SELECT m.user_id,m.role,u.username FROM im.group_members m JOIN im.users u ON u.app_id=m.app_id AND u.id=m.user_id
       WHERE m.app_id=$1 AND m.group_id=$2 AND m.state='ACTIVE' AND m.user_id>$4
       AND EXISTS (SELECT 1 FROM im.group_members viewer JOIN im.conversations c ON c.app_id=viewer.app_id AND c.group_id=viewer.group_id
+        JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id AND NOT g.banned
         WHERE viewer.app_id=m.app_id AND viewer.group_id=m.group_id AND viewer.user_id=$3 AND viewer.state='ACTIVE'
         AND (c.kind<>'CHANNEL' OR viewer.role IN ('OWNER','ADMIN')))
       ORDER BY m.user_id LIMIT $5`, [this.app, group, p.user_id, after, limit])).rows;
   }
 
-  private managedRoom(q: Queryable, group: string, includeMls = false) {
-    return required<{ id: string; last_seq: string; full_history: boolean; kind: string; join_approval: boolean; crypto_protocol: string | null }>(q,
-      `SELECT c.id,c.last_seq,c.kind,c.crypto_protocol,g.full_history,g.join_approval FROM im.conversations c JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
+  private async managedRoom(q: Queryable, group: string, includeMls = false) {
+    const room = await required<{ banned: boolean; id: string; last_seq: string; full_history: boolean; kind: string; join_approval: boolean; crypto_protocol: string | null }>(q,
+      `SELECT c.id,c.last_seq,c.kind,c.crypto_protocol,g.banned,g.full_history,g.join_approval FROM im.conversations c JOIN im.groups g ON g.app_id=c.app_id AND g.id=c.group_id
       WHERE c.app_id=$1 AND c.group_id=$2 AND (c.encryption_mode='CLOUD' OR ($3 AND c.crypto_protocol='MLS_1'))`, [this.app, group, includeMls]);
+    assertRoomOpen(room);
+    return room;
   }
 
   private async joinRoom(q: Queryable, group: string, user: string, approved = true) {
@@ -225,17 +234,19 @@ export class Groups {
       'SELECT group_id FROM im.room_links WHERE app_id=$1 AND token_hash=$2 AND expires_at>now()', [this.app, linkHash(token)]);
   }
 
-  previewLink(token: string) {
+  async previewLink(token: string) {
     if (!/^[\w-]{32}$/.test(token)) throw invalid();
-    return required(this.db.pool, roomPreview + ` AND EXISTS (SELECT 1 FROM im.room_links link
+    const { banned, ...preview } = await required(this.db.pool, roomPreview + ` AND EXISTS (SELECT 1 FROM im.room_links link
       WHERE link.app_id=g.app_id AND link.group_id=g.id AND link.token_hash=$2 AND link.expires_at>now())`, [this.app, linkHash(token)]);
+    assertRoomOpen({ banned });
+    return preview;
   }
 
   joinLink(p: Principal, token: string) {
     return this.change(p, async (q, user) => this.joinRoom(q, (await this.linkGroup(q, token)).group_id, user, false));
   }
 
-  async checkedPublicName(q: Queryable, group: string, value: string | undefined) {
+  private async checkedPublicName(q: Queryable, group: string, value: string | undefined) {
     const name = value?.trim().toLowerCase();
     if (name && !publicName.test(name)) throw invalid();
     if (name && await first(q, 'SELECT 1 FROM im.groups WHERE app_id=$1 AND public_name=$2 AND id<>$3', [this.app, name, group])) {
@@ -274,8 +285,8 @@ export class Groups {
   async discover(query: string) {
     const name = query.trim().toLowerCase().replace(/^@/, '');
     if (!publicName.test(name)) throw invalid();
-    const { rows } = await this.db.pool.query(roomPreview + ' AND g.public_name=$2', [this.app, name]);
-    return { items: rows };
+    const { rows } = await this.db.pool.query(roomPreview + ' AND NOT g.banned AND g.public_name=$2', [this.app, name]);
+    return { items: rows.map(({ banned, ...preview }) => preview) };
   }
 
   joinPublic(p: Principal, group: string) {
@@ -288,7 +299,8 @@ export class Groups {
   async requests(p: Principal, group: string) {
     const q = this.db.pool;
     if ((await this.member(q, group, p.user_id)).role === 'MEMBER') throw forbidden();
-    const { rows } = await q.query(`SELECT r.user_id,u.username FROM im.room_join_requests r JOIN im.users u ON u.app_id=r.app_id AND u.id=r.user_id
+    const { rows } = await q.query(`SELECT r.user_id,u.username FROM im.room_join_requests r JOIN im.groups g ON g.app_id=r.app_id AND g.id=r.group_id AND NOT g.banned
+      JOIN im.users u ON u.app_id=r.app_id AND u.id=r.user_id
       JOIN im.group_members manager ON manager.app_id=r.app_id AND manager.group_id=r.group_id AND manager.user_id=$3
         AND manager.state='ACTIVE' AND manager.role IN ('OWNER','ADMIN')
       WHERE r.app_id=$1 AND r.group_id=$2 ORDER BY r.requested_at LIMIT 100`, [this.app, group, p.user_id]);
@@ -306,7 +318,9 @@ export class Groups {
   }
 
   async topics(p: Principal, group: string) {
+    await this.member(this.db.pool, group, p.user_id);
     const { rows } = await this.db.pool.query(`SELECT t.id AS topic_id,t.name FROM im.room_topics t
+      JOIN im.groups g ON g.app_id=t.app_id AND g.id=t.group_id AND NOT g.banned
       JOIN im.group_members gm ON gm.app_id=t.app_id AND gm.group_id=t.group_id AND gm.user_id=$3 AND gm.state='ACTIVE'
       WHERE t.app_id=$1 AND t.group_id=$2 ORDER BY t.name`, [this.app, group, p.user_id]);
     return { items: rows };

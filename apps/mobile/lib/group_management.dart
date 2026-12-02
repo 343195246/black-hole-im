@@ -75,6 +75,8 @@ class _GroupDetails extends StatefulWidget {
     required this.session,
     required this.id,
     required this.updates,
+    required this.onBanned,
+    this.detail,
     this.channel = false,
     this.openConversation,
     this.showOpen = true,
@@ -84,6 +86,8 @@ class _GroupDetails extends StatefulWidget {
   final String id;
   final bool channel;
   final Stream<RealtimeUpdate>? updates;
+  final VoidCallback onBanned;
+  final JsonObject? detail;
   final ValueChanged<JsonObject>? openConversation;
   final bool showOpen;
 
@@ -92,17 +96,33 @@ class _GroupDetails extends StatefulWidget {
 }
 
 class _GroupDetailsState extends State<_GroupDetails> {
-  late Future<List<JsonObject>> _group = _load();
+  late Future<List<JsonObject>> _group = _load(initial: true);
   StreamSubscription<RealtimeUpdate>? _updates;
   bool _busy = false;
   bool _refreshPending = false;
   bool _accessLost = false;
   int _accessEpoch = 0;
 
-  Future<List<JsonObject>> _load() => Future.wait([
-    widget.api.groupDetail(widget.session, widget.id),
-    widget.api.groupMembers(widget.session, widget.id),
-  ]);
+  Future<List<JsonObject>> _load({bool initial = false}) async {
+    try {
+      final result = await Future.wait([
+        initial && widget.detail != null
+            ? Future.value(widget.detail!)
+            : widget.api.groupDetail(widget.session, widget.id),
+        widget.api.groupMembers(widget.session, widget.id),
+      ]);
+      if (result.first['banned'] == true) {
+        throw const ImApiError('ROOM_BANNED', status: 403);
+      }
+      return result;
+    } on ImApiError catch (error) {
+      if (error.code == 'ROOM_BANNED' &&
+          mounted &&
+          ModalRoute.of(context)?.isActive == true)
+        widget.onBanned();
+      rethrow;
+    }
+  }
 
   Future<void> _reload() async {
     final accessEpoch = _accessEpoch;
@@ -127,6 +147,12 @@ class _GroupDetailsState extends State<_GroupDetails> {
   void initState() {
     super.initState();
     _updates = widget.updates?.listen((update) {
+      if (update.event == 'group.updated' &&
+          update.data['group_id'] == widget.id &&
+          update.data['banned'] == true) {
+        if (ModalRoute.of(context)?.isActive == true) widget.onBanned();
+        return;
+      }
       if (update.event != 'snapshot' &&
           (update.event != 'group.updated' ||
               update.data['group_id'] != widget.id))

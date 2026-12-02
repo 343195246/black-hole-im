@@ -57,26 +57,31 @@ export class Sync {
       after = BigInt(position);
       if (event.event === 'call.updated' && !await first(q, `SELECT 1 FROM im.calls call JOIN im.conversations c
         ON c.app_id=call.app_id AND c.id=call.conversation_id WHERE call.app_id=$1 AND call.id=$2
-        AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members m
+        AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members m JOIN im.groups g ON g.app_id=m.app_id AND g.id=m.group_id AND NOT g.banned
           WHERE m.app_id=c.app_id AND m.group_id=c.group_id AND m.user_id=$3 AND m.state='ACTIVE'))`, [app, target_id, p.user_id])) {
         // The missed event still advances the cursor. A room removal also revokes media admission.
         continue;
       }
       if (event.event === 'message.receive' || event.event === 'message.edited') {
-        const message = await loadMessage(q, app, p, target_id, false, { key: this.cloudKey });
+        const message = await loadMessage(q, app, p, target_id, false, { key: this.cloudKey, omitBanned: true });
         if (!message) continue;
         event.data = message;
       }
       if (event.event === 'group.updated') {
         const data = event.data as { visible: boolean };
-        if (data.visible && !await first(q, `SELECT 1 FROM im.group_members
-          WHERE app_id=$1 AND group_id=$2 AND user_id=$3 AND state='ACTIVE'`, [app, target_id, p.user_id])) continue;
-        event.data = { ...data, version: position };
+        const flags = data.visible && await first(q, `SELECT g.banned,g.publishing_paused FROM im.group_members m
+          JOIN im.groups g ON g.app_id=m.app_id AND g.id=m.group_id
+          WHERE m.app_id=$1 AND m.group_id=$2 AND m.user_id=$3 AND m.state='ACTIVE'`, [app, target_id, p.user_id]);
+        if (data.visible && !flags) continue;
+        event.data = { ...data, ...flags, version: position };
       }
       if (event.event === 'conversation.updated') {
         const data = event.data as { visible: boolean; conversation?: { group_id?: string } };
-        if (data.visible && data.conversation?.group_id && !await first(q, `SELECT 1 FROM im.group_members
-          WHERE app_id=$1 AND group_id=$2 AND user_id=$3 AND state='ACTIVE'`, [app, data.conversation.group_id, p.user_id])) continue;
+        if (data.visible && data.conversation?.group_id) {
+          const [current] = await conversationList(q, app, p.user_id, '', 1, target_id);
+          if (!current) continue;
+          data.conversation = current;
+        }
         event.data = { ...data, version: position };
       }
       items.push(event);

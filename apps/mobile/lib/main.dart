@@ -1034,6 +1034,9 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   Future<JsonObject>? _pagingSource;
   bool _openingContactChat = false;
   bool _creatingGroup = false;
+  bool _checkingRoom = false;
+  bool _showingRoomBan = false;
+  final _bannedConversations = <String>{};
   int _listGeneration = 0;
   RealtimeSession? _realtime;
   StreamSubscription<RealtimeUpdate>? _realtimeSubscription;
@@ -1095,6 +1098,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   }
 
   void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (update.data['conversation'] case final JsonObject summary
+        when update.event == 'conversation.updated') {
+      _rememberModeration(summary);
+    }
     if (!_selectedWorkspace &&
         update.event == 'message.receive' &&
         update.data['is_own'] != true) {
@@ -1152,11 +1159,23 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
   };
 
   Future<JsonObject> _loadConversations(int generation) async {
+    Future<JsonObject> loadOnline() async {
+      final page = await api.conversations(session);
+      if (generation == _listGeneration) {
+        for (final room in resultItems(page)) {
+          _rememberModeration(room);
+        }
+      }
+      return page;
+    }
+
     final saved = await api.cachedConversations(session);
-    if (saved == null || resultItems(saved).isEmpty)
-      return api.conversations(session);
+    if (saved == null || resultItems(saved).isEmpty) return loadOnline();
+    for (final room in resultItems(saved)) {
+      if (room['banned'] == true) _rememberModeration(room);
+    }
     unawaited(
-      api.conversations(session).then((online) {
+      loadOnline().then((online) {
         if (mounted && _tab == 0 && generation == _listGeneration) {
           setState(() {
             _rows = Future.value(online);
@@ -1219,6 +1238,122 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     }
   }
 
+  void _rememberModeration(JsonObject room) {
+    final id = room['conversation_id'];
+    if (id is! String) return;
+    if (room['banned'] == true) {
+      _bannedConversations.add(id);
+    } else if (room['banned'] == false) {
+      _bannedConversations.remove(id);
+    }
+  }
+
+  Future<void> _roomBan(JsonObject room, {bool exit = false}) async {
+    final id = room['conversation_id'];
+    if (id is String) {
+      _bannedConversations.add(id);
+      unawaited(api.rememberRoomBan(session, id));
+    }
+    if (_showingRoomBan || !mounted) return;
+    _showingRoomBan = true;
+    try {
+      if (exit) {
+        final navigator = Navigator.of(context);
+        final root = Navigator.of(context, rootNavigator: true);
+        if (root != navigator && _selectedWorkspace) {
+          root.popUntil((route) => route.isFirst);
+        }
+        navigator.popUntil((route) => route.isFirst);
+      }
+      final label = switch (room['type']) {
+        'CHANNEL' => '频道',
+        'GROUP' => '群组',
+        _ => '会话',
+      };
+      await showDialog<void>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialog) => AlertDialog(
+          title: Text('${label}已封禁'),
+          content: Text('此${label}已被本节点管理员封禁，暂时无法进入。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      );
+      if (mounted && _tab == 0) await _reload();
+    } finally {
+      _showingRoomBan = false;
+    }
+  }
+
+  Future<JsonObject?> _checkRoom(
+    BuildContext source,
+    JsonObject row, {
+    bool exitIfBanned = false,
+  }) async {
+    if (_checkingRoom) return null;
+    _checkingRoom = true;
+    final route = ModalRoute.of(source);
+    bool current() => mounted && source.mounted && route?.isCurrent != false;
+    var room = row;
+    try {
+      if (room['group_id'] == null) {
+        // Older group call records only carry the conversation ID.
+        final id = room['conversation_id'];
+        String? cursor;
+        do {
+          final page = await api.conversations(session, page: cursor);
+          final match = resultItems(page)
+              .where((item) => item['conversation_id'] == id)
+              .firstOrNull;
+          if (match != null) {
+            room = {...room, ...match};
+            break;
+          }
+          cursor = page['next_page_token'] as String?;
+        } while (cursor != null && current());
+      }
+      if (!current()) return null;
+      if (room['banned'] == true) {
+        await _roomBan(room, exit: exitIfBanned);
+        return null;
+      }
+      final id = room['group_id'];
+      if (id is! String) throw const ImApiError('RESOURCE_NOT_FOUND');
+      final alreadyBanned = _bannedConversations.contains(
+        room['conversation_id'],
+      );
+      final detail = await api.groupDetail(session, id);
+      if (!current()) return null;
+      if (detail['banned'] == true ||
+          !alreadyBanned &&
+              _bannedConversations.contains(room['conversation_id'])) {
+        await _roomBan({...room, ...detail}, exit: exitIfBanned);
+        return null;
+      }
+      final checked = {...room, ...detail};
+      _rememberModeration(checked);
+      return {...checked, 'can_send': _canSendInRoom(checked)};
+    } on ImApiError catch (error) {
+      if (!current()) return null;
+      if (error.code == 'ROOM_BANNED' ||
+          error.code == 'NETWORK' &&
+              _bannedConversations.contains(room['conversation_id'])) {
+        await _roomBan(room, exit: exitIfBanned);
+      } else {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(_roomEntryError(error))));
+      }
+      return null;
+    } finally {
+      _checkingRoom = false;
+    }
+  }
+
   Future<void> _chat(
     String id,
     String title, {
@@ -1226,8 +1361,18 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     String? peer,
     String encryptionMode = 'E2EE',
     JsonObject? room,
+    BuildContext? source,
+    bool exitIfBanned = false,
   }) async {
     FocusScope.of(context).unfocus();
+    final checked = group
+        ? await _checkRoom(
+            source ?? context,
+            room ?? {'conversation_id': id, 'type': 'GROUP'},
+            exitIfBanned: exitIfBanned,
+          )
+        : null;
+    if (!mounted || group && checked == null) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _Conversation(
@@ -1236,7 +1381,17 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           id: id,
           title: title,
           group: group,
-          room: room,
+          room: checked,
+          onBanned: (room, exit) => _roomBan(room, exit: exit),
+          openRoom: (source, room, title) => _chat(
+            stringField(room, 'conversation_id'),
+            title,
+            group: true,
+            room: room,
+            encryptionMode: _chatMode(room),
+            source: source,
+            exitIfBanned: room['conversation_id'] == id,
+          ),
           peer: peer,
           encryptionMode: encryptionMode,
           realtime: _realtime?.updates,
@@ -1292,18 +1447,29 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openGroup(String id, {bool channel = false}) async {
+  Future<void> _openGroup(
+    String id, {
+    bool channel = false,
+    JsonObject? row,
+  }) async {
     FocusScope.of(context).unfocus();
+    final checked = await _checkRoom(context, {
+      'group_id': id,
+      'type': channel ? 'CHANNEL' : 'GROUP',
+      ...?row,
+    });
+    if (!mounted || checked == null) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => _GroupDetails(
+        builder: (route) => _GroupDetails(
           api: api,
           session: session,
           id: id,
           channel: channel,
+          onBanned: () => _roomBan(checked, exit: true),
+          detail: checked,
           updates: _realtime?.updates,
           openConversation: (room) {
-            Navigator.of(context).pop();
             unawaited(
               _chat(
                 stringField(room, 'conversation_id'),
@@ -1311,6 +1477,8 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                 group: true,
                 encryptionMode: _chatMode(room),
                 room: {...room, 'can_send': _canSendInRoom(room)},
+                source: route,
+                exitIfBanned: true,
               ),
             );
           },
@@ -1376,6 +1544,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
             .showSnackBar(const SnackBar(content: Text('未找到公开会话')));
         return;
       }
+      if (room['banned'] == true) {
+        await _roomBan(room);
+        return;
+      }
       final join = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -1417,12 +1589,15 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
         await _openGroup(
           stringField(room, 'group_id'),
           channel: room['type'] == 'CHANNEL',
+          row: room,
         );
       }
     } on ImApiError catch (error) {
-      if (mounted)
+      if (mounted && error.code == 'ROOM_BANNED') {
+        await _roomBan({});
+      } else if (mounted)
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+            .showSnackBar(SnackBar(content: Text(_roomEntryError(error))));
     }
   }
 
@@ -1722,6 +1897,10 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                             '秘密聊天（联调）',
                           if (row['pinned'] == true) '已置顶',
                           if (row['muted'] == true) '免打扰',
+                          if (row['banned'] == true)
+                            '已封禁'
+                          else if (row['publishing_paused'] == true)
+                            '已暂停发布',
                         ].join(' · '),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -1775,7 +1954,11 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
                           groupId is String &&
                               row['encryption_mode'] != 'CLOUD' &&
                               row['crypto_protocol'] != 'MLS_1'
-                          ? () => _openGroup(groupId)
+                          ? () => _openGroup(
+                              groupId,
+                              channel: row['type'] == 'CHANNEL',
+                              row: row,
+                            )
                           : () => _chat(
                               id,
                               title,
@@ -2022,12 +2205,13 @@ class _InboxState extends State<_Inbox> with WidgetsBindingObserver {
           _settingsTile(Icons.call_outlined, '通话记录', () {
             Navigator.of(context).push<void>(
               MaterialPageRoute(
-                builder: (_) => _CallHistory(
+                builder: (route) => _CallHistory(
                   calls,
                   (record) => _chat(
                     stringField(record, 'conversation_id'),
                     stringField(record, 'title'),
                     group: record['kind'] == 'GROUP',
+                    source: route,
                     peer: record['peer_user_id'] as String?,
                     encryptionMode: 'CLOUD',
                   ),
@@ -2349,12 +2533,17 @@ class _ApprovalDialogState extends State<_ApprovalDialog> {
 String _usernameLabel(Object? value, {String fallback = '用户名暂不可用'}) =>
     value is String && value.isNotEmpty ? value : fallback;
 
-bool _canSendInRoom(JsonObject room) => switch (room['role']) {
-  'OWNER' ||
-  'ADMIN' => room['type'] != 'CHANNEL' || room['publishing_paused'] != true,
-  'MEMBER' => room['type'] == 'GROUP' && room['members_can_send'] == true,
-  _ => false,
-};
+String _roomEntryError(ImApiError error) =>
+    error.code == 'NETWORK' ? '无法连接节点确认此会话的状态，请联网后重试。' : error.message;
+
+bool _canSendInRoom(JsonObject room) =>
+    room['banned'] != true &&
+    room['publishing_paused'] != true &&
+    switch (room['role']) {
+      'OWNER' || 'ADMIN' => true,
+      'MEMBER' => room['type'] == 'GROUP' && room['members_can_send'] == true,
+      _ => room['can_send'] == true,
+    };
 
 String _chatMode(JsonObject row) => row['crypto_protocol'] == 'MLS_1'
     ? 'MLS_1'
@@ -2548,6 +2737,8 @@ class _Conversation extends StatefulWidget {
     required this.title,
     required this.group,
     required this.encryptionMode,
+    required this.onBanned,
+    required this.openRoom,
     this.room,
     this.peer,
     this.realtime,
@@ -2560,6 +2751,8 @@ class _Conversation extends StatefulWidget {
   final String title;
   final bool group;
   final String encryptionMode;
+  final Future<void> Function(JsonObject, bool exit) onBanned;
+  final Future<void> Function(BuildContext, JsonObject, String) openRoom;
   final JsonObject? room;
   final String? peer;
   final Stream<RealtimeUpdate>? realtime;
@@ -2579,6 +2772,7 @@ class _ConversationState extends State<_Conversation>
   bool _composerHasText = false;
   late JsonObject? _room = widget.room;
   int _roomRefreshGeneration = 0;
+  bool _banned = false;
   JsonObject? _reply;
   bool get _channel => _room?['type'] == 'CHANNEL';
   bool get _manager => const {'OWNER', 'ADMIN'}.contains(_room?['role']);
@@ -2587,7 +2781,11 @@ class _ConversationState extends State<_Conversation>
   bool _mlsPreparing = false;
   List<MlsPeer> _unverified = [];
   final _cleartext = <String, String>{};
-  bool get _canSend => !widget.group || _room?['can_send'] == true;
+  bool get _canSend =>
+      !widget.group ||
+      !_banned &&
+          _room?['publishing_paused'] != true &&
+          _room?['can_send'] == true;
   String? get _groupId => _room?['group_id'] as String?;
   String? get _topicId => widget.room?['topic_id'] as String?;
   String? get _discussionPost => widget.room?['reply_to'] as String?;
@@ -2699,6 +2897,7 @@ class _ConversationState extends State<_Conversation>
       await _restoreComposer();
       if (mounted) await _refresh();
     } on ImApiError catch (error) {
+      if (_handleBan(error)) return;
       if (mounted)
         setState(() {
           _mlsStatus = error.message;
@@ -2816,6 +3015,7 @@ class _ConversationState extends State<_Conversation>
   Future<void> _refresh() => _loadHistory(older: false);
 
   Future<void> _loadHistory({required bool older}) async {
+    if (_banned) return;
     final before = older ? _before : null;
     if (older ? _loadingOlder || before == null : _loadingHistory) return;
     setState(() {
@@ -2837,7 +3037,7 @@ class _ConversationState extends State<_Conversation>
           widget.session,
           widget.id,
         );
-        if (!mounted) return;
+        if (!mounted || _banned) return;
         if (cached != null && _messageIndex.isEmpty && !_snapshotPending) {
           final rows = resultItems(cached);
           setState(() {
@@ -2857,7 +3057,7 @@ class _ConversationState extends State<_Conversation>
         topicId: _topicId,
         replyTo: _discussionPost,
       );
-      if (!mounted || (older && _before != before)) return;
+      if (!mounted || _banned || (older && _before != before)) return;
       final items = resultItems(page);
       if (_mlsChat) {
         for (final row in items) {
@@ -2928,6 +3128,7 @@ class _ConversationState extends State<_Conversation>
       }
     } on Exception catch (error) {
       if (!mounted) return;
+      if (_handleBan(error)) return;
       final message = error is ImApiError ? error.message : '无法加载，请刷新重试。';
       setState(() {
         if (!older &&
@@ -2973,7 +3174,39 @@ class _ConversationState extends State<_Conversation>
     unawaited(_refresh());
   }
 
+  bool _handleBan(Object error) {
+    if (!mounted ||
+        error is! ImApiError ||
+        error.code != 'ROOM_BANNED' ||
+        !widget.group) {
+      return false;
+    }
+    _leaveBannedRoom();
+    return true;
+  }
+
+  void _leaveBannedRoom() {
+    if (!mounted || _banned || ModalRoute.of(context)?.isActive != true) return;
+    setState(() => _banned = true);
+    _voicePlayback.value = null;
+    _inlinePlayback.setForeground(false);
+    unawaited(widget.onBanned({...?_room, 'conversation_id': widget.id}, true));
+  }
+
   void _onRealtimeUpdate(RealtimeUpdate update) {
+    if (_banned) return;
+    if (update.data['conversation'] case final JsonObject row
+        when update.event == 'conversation.updated' &&
+            update.data['conversation_id'] == widget.id &&
+            widget.group) {
+      if (row['banned'] == true) {
+        _leaveBannedRoom();
+      } else {
+        _roomRefreshGeneration++;
+        setState(() => _room = {...?_room, ...row});
+      }
+      return;
+    }
     if (update.event == 'snapshot') {
       _reloadSnapshotHistory();
       if (_groupId != null) unawaited(_refreshRoom());
@@ -2983,7 +3216,9 @@ class _ConversationState extends State<_Conversation>
     if (update.event == 'group.updated' &&
         _groupId != null &&
         data['group_id'] == _groupId) {
-      if (data['visible'] == false) {
+      if (data['banned'] == true) {
+        _leaveBannedRoom();
+      } else if (data['visible'] == false) {
         setState(() {
           _roomRefreshGeneration++;
           _room = {...?_room, 'can_send': false, 'pinned_message_id': null};
@@ -2993,6 +3228,9 @@ class _ConversationState extends State<_Conversation>
           _historyError = '已退出此会话';
         });
       } else {
+        if (data['publishing_paused'] case final bool paused) {
+          setState(() => _room = {...?_room, 'publishing_paused': paused});
+        }
         unawaited(_refreshRoom());
         if (_mlsChat) unawaited(_prepareEncrypted());
       }
@@ -3090,13 +3328,19 @@ class _ConversationState extends State<_Conversation>
     try {
       final room = await widget.api.groupDetail(widget.session, id);
       if (!mounted || generation != _roomRefreshGeneration) return;
+      if (room['banned'] == true) {
+        _leaveBannedRoom();
+        return;
+      }
       setState(() {
         _mentionMembers = _mentionToken() == null
             ? null
             : _loadMentionMembers(id);
-        _room = {...room, 'can_send': _canSendInRoom(room)};
+        final updated = {...?_room, ...room};
+        _room = {...updated, 'can_send': _canSendInRoom(updated)};
       });
     } on ImApiError catch (error) {
+      if (generation == _roomRefreshGeneration && _handleBan(error)) return;
       if (mounted &&
           generation == _roomRefreshGeneration &&
           error.status == 404)
@@ -3119,7 +3363,7 @@ class _ConversationState extends State<_Conversation>
           message,
         );
       }
-      if (mounted)
+      if (mounted && !_banned && ModalRoute.of(context)?.isCurrent == true)
         await showDialog<void>(
           context: context,
           builder: (context) => AlertDialog(
@@ -3134,7 +3378,12 @@ class _ConversationState extends State<_Conversation>
           ),
         );
     } on ImApiError catch (error) {
-      _attachmentNotice(error.message);
+      if (!mounted) return;
+      if (error.code == 'ROOM_BANNED' && id == _discussionPost) {
+        await _blockedReference('CHANNEL');
+      } else if (!_handleBan(error)) {
+        _attachmentNotice(error.message);
+      }
     }
   }
 
@@ -3246,6 +3495,8 @@ class _ConversationState extends State<_Conversation>
       return true;
     } on ImApiError catch (error) {
       if (!mounted) return false;
+      if (_handleBan(error)) return false;
+      if (widget.group && error.code == 'FORBIDDEN') unawaited(_refreshRoom());
       if (_mlsChat &&
           (error.code.startsWith('MLS_') || error.code == 'STATE_CONFLICT')) {
         unawaited(_prepareEncrypted());
@@ -3324,7 +3575,7 @@ class _ConversationState extends State<_Conversation>
         _rebuildMessageList();
       });
     } on ImApiError catch (error) {
-      if (mounted) _attachmentNotice(error.message);
+      if (mounted && !_handleBan(error)) _attachmentNotice(error.message);
     } finally {
       _changingMessage = false;
     }
@@ -3366,7 +3617,8 @@ class _ConversationState extends State<_Conversation>
           _room?['pinned_message_id'] == row['message_id'] ? '取消置顶' : '置顶消息',
           Icons.push_pin_outlined,
         ),
-        if (!_mlsChat &&
+        if (_canSend &&
+            !_mlsChat &&
             _channel &&
             (row['attachment_ids'] is! List ||
                 (row['attachment_ids'] as List).isEmpty))
@@ -3407,23 +3659,14 @@ class _ConversationState extends State<_Conversation>
     }
   }
 
-  Future<void> _openScopedRoom(JsonObject room, String title) async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => _Conversation(
-          api: widget.api,
-          session: widget.session,
-          id: stringField(room, 'conversation_id'),
-          title: title,
-          group: true,
-          encryptionMode: _chatMode(room),
-          room: room,
-          realtime: widget.realtime,
-          recordHistory: widget.recordHistory,
-          calls: widget.calls,
-        ),
-      ),
-    );
+  Future<void> _openScopedRoom(JsonObject room, String title) =>
+      widget.openRoom(context, room, title);
+
+  Future<void> _blockedReference(String type) async {
+    await _refreshRoom();
+    if (mounted && !_banned && ModalRoute.of(context)?.isCurrent == true) {
+      await widget.onBanned({'type': type}, false);
+    }
   }
 
   Future<void> _openDiscussion(String post) async {
@@ -3435,7 +3678,12 @@ class _ConversationState extends State<_Conversation>
           'reply_to': post,
         }, '${widget.title} · 评论');
     } on ImApiError catch (error) {
-      _attachmentNotice(error.message);
+      if (!mounted) return;
+      if (error.code == 'ROOM_BANNED') {
+        await _blockedReference('GROUP');
+      } else {
+        _attachmentNotice(_roomEntryError(error));
+      }
     }
   }
 
@@ -3457,12 +3705,13 @@ class _ConversationState extends State<_Conversation>
           '编辑帖子',
           initial: _message(row),
         );
-        if (content == null || content.trim().isEmpty || !mounted) return;
+        if (content == null || content.trim().isEmpty || !mounted || !_canSend)
+          return;
         await widget.api.editChannelPost(widget.session, id, content.trim());
         await _refresh();
       }
     } on ImApiError catch (error) {
-      _attachmentNotice(error.message);
+      if (mounted && !_handleBan(error)) _attachmentNotice(error.message);
     }
   }
 
@@ -3926,7 +4175,6 @@ class _ConversationState extends State<_Conversation>
   Future<void> _openChatDetails() async {
     _voicePlayback.value = null;
     if (_groupId case final id?) {
-      JsonObject? scoped;
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
           builder: (routeContext) => _GroupDetails(
@@ -3934,24 +4182,20 @@ class _ConversationState extends State<_Conversation>
             session: widget.session,
             id: id,
             channel: _channel,
+            onBanned: _leaveBannedRoom,
             updates: widget.realtime,
             showOpen: false,
-            openConversation: (room) {
-              scoped = room;
-              Navigator.of(routeContext).pop();
-            },
+            openConversation: (room) => unawaited(
+              widget.openRoom(
+                routeContext,
+                room,
+                stringField(room, 'topic_title'),
+              ),
+            ),
           ),
         ),
       );
-      if (!mounted) return;
-      if (scoped case final room?) {
-        await _openScopedRoom({
-          ...room,
-          'can_send': _canSendInRoom(room),
-        }, stringField(room, 'topic_title'));
-      } else {
-        await _refreshRoom();
-      }
+      if (mounted && !_banned) await _refreshRoom();
     } else if (widget.peer case final peer?) {
       final calls = widget.calls;
       final mode = await Navigator.of(context).push<String>(
@@ -3980,7 +4224,10 @@ class _ConversationState extends State<_Conversation>
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) =>
+      _banned ? const Scaffold() : _buildConversation();
+
+  Widget _buildConversation() => Scaffold(
     appBar: AppBar(
       centerTitle: false,
       titleSpacing: 0,
@@ -4284,8 +4531,8 @@ class _ConversationState extends State<_Conversation>
             top: false,
             minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             child: Text(
-              _room?['publishing_paused'] == true && _channel
-                  ? '此频道已暂停发布'
+              _room?['publishing_paused'] == true
+                  ? (_channel ? '此频道已暂停发布' : '此群组已暂停发布')
                   : _channel
                   ? '你可以阅读此频道的消息'
                   : '当前无法在此群聊发送消息',

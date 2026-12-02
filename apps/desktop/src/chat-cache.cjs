@@ -24,6 +24,7 @@ function chatCache(filename, storage) {
   const write = db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?, ?)');
   const remove = db.prepare('DELETE FROM cache WHERE owner=? AND kind=? AND key=?');
   const clearKind = db.prepare('DELETE FROM cache WHERE owner=? AND kind=?');
+  const roomBans = db.prepare("SELECT key FROM cache WHERE owner=? AND kind='room-ban'");
   const removeMediaPrefix = db.prepare("DELETE FROM cache WHERE owner=? AND kind='media' AND substr(key, 1, length(?))=?");
   const pruneExpiredMedia = db.prepare("DELETE FROM cache WHERE kind='media' AND used<?");
   pruneExpiredMedia.run(Date.now() - mediaLifetime);
@@ -51,6 +52,14 @@ function chatCache(filename, storage) {
     remove.run(owner, 'history', conversationId);
     const prefix = conversationId + '|';
     removeMediaPrefix.run(owner, prefix, prefix);
+  };
+  const setRoomBan = (owner, conversationId, banned) => {
+    if (banned === true) {
+      put(owner, 'room-ban', conversationId, true);
+      invalidate(owner, conversationId);
+    } else if (banned === false) {
+      remove.run(owner, 'room-ban', conversationId);
+    }
   };
   const storeHistory = (owner, conversationId, rows) => {
     const items = [];
@@ -96,10 +105,29 @@ function chatCache(filename, storage) {
       put(owner, 'contacts', '', rows.map(row => ({ user_id: row.user_id, name: row.display_name || row.username })));
     },
     saveConversations(owner, page) {
-      put(owner, 'list', '', { items: page.items.filter(cachedConversation), next_page_token: null });
+      transaction(() => {
+        for (const room of page.items) setRoomBan(owner, room.conversation_id, room.banned);
+        put(owner, 'list', '', { items: page.items.filter(cachedConversation), next_page_token: null });
+      });
+    },
+    banRoom(owner, { conversationId, groupId }) {
+      return transaction(() => {
+        const list = get(owner, 'list', '');
+        const checkpoint = get(owner, 'sync', '');
+        const matches = row => conversationId ? row.conversation_id === conversationId : row.group_id === groupId;
+        const known = list?.items.find(matches) ?? checkpoint?.conversations.find(matches);
+        const id = conversationId ?? known?.conversation_id;
+        if (!id) return;
+        setRoomBan(owner, id, true);
+        if (list) put(owner, 'list', '', { ...list, items: list.items.map(row => matches(row) ? { ...row, banned: true } : row) });
+        if (checkpoint) put(owner, 'sync', '', { ...checkpoint, conversations: checkpoint.conversations.map(row =>
+          matches(row) ? { ...row, banned: true } : row) });
+        return id;
+      });
     },
     history: (owner, conversationId) => get(owner, 'history', conversationId),
     saveHistory(owner, conversationId, page) {
+      if (get(owner, 'room-ban', conversationId)) return;
       transaction(() => {
         storeHistory(owner, conversationId, page.items);
         db.prepare(`DELETE FROM cache WHERE owner=? AND kind='history' AND key IN (
@@ -126,20 +154,19 @@ function chatCache(filename, storage) {
         if (reset) {
           clearKind.run(owner, 'history');
           clearKind.run(owner, 'media');
+          clearKind.run(owner, 'room-ban');
+          for (const room of state.conversations) setRoomBan(owner, room.conversation_id, room.banned);
         }
         const list = get(owner, 'list', '')?.items ?? [];
         const labels = new Map(list.map(row => [row.conversation_id, row.peer_username]));
-        const retained = state.conversations.filter(cachedConversation).slice(0, 500);
-        if (reset || state.events.some(item => item.event === 'conversation.updated')) {
-          put(owner, 'list', '', { items: retained.map(row => ({
-            ...row, peer_username: row.peer_username ?? labels.get(row.conversation_id),
-          })), next_page_token: null });
-        }
         for (const { event, data } of state.events) {
           if (event === 'block.updated') remove.run(owner, 'media', 'profile|' + data.user_id);
           const conversation = data.conversation_id;
           if (event === 'conversation.updated' && data.visible === false) {
             invalidate(owner, conversation);
+          } else if (event === 'conversation.updated') {
+            const room = data.conversation ?? data;
+            setRoomBan(owner, room.conversation_id, room.banned);
           } else if (['message.receive', 'message.edited', 'message.recall', 'message.view_deleted'].includes(event)) {
             if (event === 'message.recall' || event === 'message.view_deleted') {
               removeMessage(owner, conversation, data.message_id, event === 'message.recall');
@@ -154,6 +181,14 @@ function chatCache(filename, storage) {
             storeHistory(owner, conversation, rows);
           }
         }
+        const banned = new Set(roomBans.all(owner).map(row => row.key));
+        const retained = state.conversations.filter(cachedConversation).slice(0, 500)
+          .map(row => banned.has(row.conversation_id) ? { ...row, banned: true } : row);
+        if (reset || state.events.some(item => item.event === 'conversation.updated')) {
+          put(owner, 'list', '', { items: retained.map(row => ({
+            ...row, peer_username: row.peer_username ?? labels.get(row.conversation_id),
+          })), next_page_token: null });
+        }
         // The encrypted history pages already contain the applied changes.
         put(owner, 'sync', '', { ...state, conversations: retained, events: [] });
       });
@@ -166,7 +201,7 @@ function chatCache(filename, storage) {
       return Buffer.from(row.data);
     },
     saveMedia(owner, key, bytes) {
-      if (bytes.length > mediaEntryLimit) return;
+      if (bytes.length > mediaEntryLimit || get(owner, 'room-ban', key.split('|', 1)[0])) return;
       transaction(() => {
         const now = Date.now();
         write.run(owner, 'media', key, bytes, now, bytes.length);

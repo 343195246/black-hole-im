@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ApiError, Database, FixtureConfig, Tokens, fail, first, identifier, invalid, missing,
-  newId, nowSeconds, required, sqlState, type Principal,
+  newId, nowSeconds, required, sqlState, type Principal, type Queryable,
 } from './core.js';
 import { Identity, IdentityModule } from './identity.js';
 import { MediaStore } from './media-store.js';
@@ -111,11 +111,13 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
     return join(storage, id);
   }
 
-  private uploadRow(p: Principal, id: string) {
-    return required<Upload>(this.db.pool, `
-      SELECT id,ciphertext_size,ciphertext_sha256,state,object_version_id,expires_at,object_key,storage_revision
+  private async uploadRow(p: Principal, id: string, q: Queryable = this.db.pool) {
+    const row = await required<Upload & { conversation_id: string }>(q, `
+      SELECT id,conversation_id,ciphertext_size,ciphertext_sha256,state,object_version_id,expires_at,object_key,storage_revision
       FROM im.message_attachments WHERE app_id=$1 AND id=$2 AND uploader_device_id=$3`,
     [this.config.app, id, p.device_id]);
+    assertRoomPublisher(await conversationAccess(q, this.config.app, p, row.conversation_id));
+    return row;
   }
 
   async create(p: Principal, origin: string, conversation: string, size: number, checksum: string) {
@@ -172,9 +174,8 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
       }
       await this.db.mutate(async tx => {
         await this.identity.sessionPrincipal(tx, principal.session_id);
-        await required(tx, `SELECT id FROM im.message_attachments
-          WHERE app_id=$1 AND id=$2 AND uploader_device_id=$3 AND expires_at>now() AND state<>'EXPIRED'`,
-        [this.config.app, id, principal.device_id]);
+        const current = await this.uploadRow(principal, id, tx);
+        if (current.expires_at.getTime() <= Date.now() || current.state === 'EXPIRED') throw expired();
         try {
           await link(temporary, this.filename(id));
         } catch (error) {
@@ -226,6 +227,7 @@ export class Media implements OnApplicationBootstrap, OnModuleDestroy {
       }
       await this.db.mutate(async tx => {
         await this.identity.sessionPrincipal(tx, p.session_id);
+        assertRoomPublisher(await conversationAccess(tx, this.config.app, p, row.conversation_id));
         const updated = await tx.query(`UPDATE im.message_attachments SET state='READY',object_version_id=$4
           WHERE app_id=$1 AND id=$2 AND uploader_device_id=$3 AND
             ((state='UPLOADING' AND expires_at>now()) OR (state='READY' AND object_version_id=$4))`,

@@ -376,7 +376,8 @@ class _GroupReplyApi extends _CloudGroupCallApi {
 }
 
 class _GroupApi extends _PhoneApi {
-  _GroupApi() : super(profile: 'development');
+  _GroupApi({bool realtime = false})
+    : super(profile: 'development', realtime: realtime);
 
   String? groupName;
   String? invitedUser;
@@ -534,6 +535,186 @@ class _ChannelApi extends _GroupApi {
   Future<JsonObject> groupMembers(Session session, String group) async => {
     'items': [],
   };
+}
+
+class _ModeratedRoomApi extends _GroupApi {
+  _ModeratedRoomApi(this.type, {super.realtime});
+  final String type;
+  bool listedBan = false;
+  bool denied = false;
+  bool paused = false;
+  int cachedHistoryReads = 0;
+  int detailReads = 0;
+  String get label => type == 'GROUP' ? '群组' : '频道';
+  String get title => '测试$label';
+  JsonObject get summary => {
+    'group_id': 'grp_demo',
+    'conversation_id': 'conv_grp',
+    'group_name': title,
+    'type': type,
+    'encryption_mode': 'CLOUD',
+    'role': 'OWNER',
+    'banned': listedBan,
+    'publishing_paused': paused,
+    'can_send': !paused && !listedBan,
+  };
+
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async => {
+    'items': [summary],
+  };
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async {
+    detailReads++;
+    if (denied) throw const ImApiError('ROOM_BANNED', status: 403);
+    return {...summary, 'name': title, 'member_count': 1};
+  }
+
+  @override
+  Future<JsonObject?> cachedHistory(
+    Session session,
+    String conversation,
+  ) async {
+    cachedHistoryReads++;
+    return null;
+  }
+}
+
+class _OfflineRoomApi extends _PhoneApi {
+  _OfflineRoomApi() : super(profile: 'development');
+  final cacheReads = <String>[];
+  final historyReads = <String>[];
+
+  @override
+  bool hasCachedSession(Session session) => true;
+
+  @override
+  Future<JsonObject?> cachedConversations(Session session) async => {
+    'items': [
+      for (final type in ['GROUP', 'CHANNEL'])
+        {
+          'group_id': type,
+          'conversation_id': type,
+          'group_name': type,
+          'type': type,
+          'encryption_mode': 'CLOUD',
+          if (type == 'GROUP') 'banned': false,
+        },
+      {
+        'group_id': 'banned',
+        'conversation_id': 'banned',
+        'group_name': '原已封禁',
+        'type': 'GROUP',
+        'encryption_mode': 'CLOUD',
+        'banned': true,
+      },
+      {
+        'conversation_id': 'direct',
+        'peer_user_id': 'friend',
+        'peer_username': '离线好友',
+        'type': 'DIRECT',
+        'encryption_mode': 'CLOUD',
+      },
+    ],
+  };
+
+  @override
+  Future<JsonObject> conversations(Session session, {String? page}) async =>
+      throw const ImApiError('NETWORK');
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async =>
+      throw const ImApiError('NETWORK');
+
+  @override
+  Future<JsonObject?> cachedHistory(
+    Session session,
+    String conversation,
+  ) async {
+    cacheReads.add(conversation);
+    return {
+      'items': [
+        {
+          'message_id': 'cached',
+          'seq': '1',
+          'cloud_content': '本地消息 $conversation',
+        },
+      ],
+    };
+  }
+
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+    String? topicId,
+    String? replyTo,
+  }) async {
+    historyReads.add(conversation);
+    throw const ImApiError('NETWORK');
+  }
+}
+
+class _DiscussionBanApi extends _ModeratedRoomApi {
+  _DiscussionBanApi() : super('CHANNEL');
+  bool stale = true;
+  bool offline = false;
+
+  @override
+  Future<JsonObject> discussionFor(Session session, String messageId) async {
+    if (!stale) {
+      if (offline) throw const ImApiError('NETWORK');
+      throw const ImApiError('ROOM_BANNED', status: 403);
+    }
+    return {
+      'group_id': 'linked',
+      'conversation_id': 'linked_chat',
+      'type': 'GROUP',
+      'encryption_mode': 'CLOUD',
+    };
+  }
+
+  @override
+  Future<JsonObject> groupDetail(Session session, String group) async {
+    if (group == 'linked') {
+      if (offline) throw const ImApiError('NETWORK');
+      throw const ImApiError('ROOM_BANNED', status: 403);
+    }
+    return {
+      ...await super.groupDetail(session, group),
+      'discussion_group_id': 'linked',
+    };
+  }
+}
+
+class _LiveRoomApi extends _ModeratedRoomApi {
+  _LiveRoomApi() : super('GROUP', realtime: true);
+  final changes = Completer<JsonObject>();
+
+  @override
+  Future<JsonObject> activeCall(
+    Session session, {
+    String? conversation,
+  }) async => {'enabled': false, 'call': null};
+
+  @override
+  Future<JsonObject?> loadSyncCheckpoint(Session session) async => {
+    'cursor': 'start',
+  };
+
+  @override
+  Future<JsonObject> syncEvents(Session session, String cursor) =>
+      changes.future;
+
+  @override
+  Future<void> saveSyncCheckpoint(
+    Session session,
+    String cursor,
+    List<JsonObject> events,
+    Set<String> deliveries,
+  ) async {}
 }
 
 class _RecoveryApi extends _PhoneApi {
@@ -1437,6 +1618,179 @@ void main() {
     expect(find.text('消息 100'), findsOneWidget);
     expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
   });
+
+  for (final kind in ['GROUP', 'CHANNEL']) {
+    testWidgets(
+      '$kind blocks listed and stale bans before history, then reopens',
+      (tester) async {
+        final api = _ModeratedRoomApi(kind)..listedBan = true;
+        await openAuth(tester, source: api);
+        await tester.enterText(
+          find.widgetWithText(TextFormField, '手机号'),
+          '12345678901',
+        );
+        await tester.enterText(
+          find.widgetWithText(TextFormField, '密码'),
+          'abcdef',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, '登录'));
+        await tester.pumpAndSettle();
+        Future<void> tapRoom() async {
+          await tester.tap(find.text(api.title));
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> dismissBan() async {
+          expect(find.text('${api.label}已封禁'), findsOneWidget);
+          expect(find.text('消息 100'), findsNothing);
+          await tester.tap(find.widgetWithText(TextButton, '确定'));
+          await tester.pumpAndSettle();
+        }
+
+        await tapRoom();
+        expect(api.detailReads, 0);
+        api.listedBan = false;
+        api.denied = true;
+        await dismissBan();
+        await tapRoom();
+        expect(api.detailReads, 1);
+        expect(api.historyCursors, isEmpty);
+        expect(api.cachedHistoryReads, 0);
+        api.denied = false;
+        api.paused = true;
+        await dismissBan();
+        await tapRoom();
+        expect(find.text('此${api.label}已暂停发布'), findsOneWidget);
+        expect(find.text('消息 100'), findsOneWidget);
+        expect(find.widgetWithText(TextField, '输入消息'), findsNothing);
+
+        // A new denial while viewing details also closes the underlying timeline.
+        api.denied = true;
+        await tester.tap(find.byTooltip(kind == 'CHANNEL' ? '频道资料' : '群资料'));
+        await tester.pumpAndSettle();
+        await dismissBan();
+        expect(find.text(api.title), findsOneWidget);
+      },
+    );
+  }
+
+  testWidgets(
+    'offline room entry requires the node even with an old cloud cache',
+    (tester) async {
+      final api = _OfflineRoomApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      for (final type in ['GROUP', 'CHANNEL']) {
+        await tester.tap(find.byKey(ValueKey(type)));
+        await tester.pumpAndSettle();
+        expect(find.text('无法连接节点确认此会话的状态，请联网后重试。'), findsOneWidget);
+        expect(find.byKey(ValueKey(type)), findsOneWidget);
+        expect(api.cacheReads, isEmpty);
+        expect(api.historyReads, isEmpty);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('原已封禁'));
+      await tester.pumpAndSettle();
+      expect(find.text('群组已封禁'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, '确定'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('direct')));
+      await tester.pumpAndSettle();
+      expect(find.text('本地消息 direct'), findsOneWidget);
+      expect(api.cacheReads, ['direct']);
+      expect(api.historyReads, ['direct']);
+    },
+  );
+
+  testWidgets('online ban immediately closes an open group with its history', (
+    tester,
+  ) async {
+    final api = _LiveRoomApi();
+    await openAuth(tester, source: api);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '手机号'),
+      '12345678901',
+    );
+    await tester.enterText(find.widgetWithText(TextFormField, '密码'), 'abcdef');
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(api.title));
+    await tester.pumpAndSettle();
+    expect(find.text('消息 100'), findsOneWidget);
+    api.listedBan = true;
+    api.changes.complete({
+      'next_cursor': 'ban',
+      'has_more': false,
+      'items': [
+        {
+          'event_id': 'one',
+          'event': 'group.updated',
+          'data': {'group_id': 'grp_demo', 'banned': true, 'visible': true},
+        },
+      ],
+    });
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(find.text('群组已封禁'), findsOneWidget);
+    expect(find.text('消息 100'), findsNothing);
+    await tester.tap(find.widgetWithText(TextButton, '确定'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('conv_grp')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'a banned discussion link never opens and leaves its channel readable',
+    (tester) async {
+      final api = _DiscussionBanApi();
+      await openAuth(tester, source: api);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(api.title));
+      await tester.pumpAndSettle();
+      api.offline = true;
+      for (final stale in [true, false]) {
+        api.stale = stale;
+        await tester.tap(find.text('评论').hitTestable().first);
+        await tester.pumpAndSettle();
+        expect(find.text('无法连接节点确认此会话的状态，请联网后重试。'), findsOneWidget);
+        expect(find.text('消息 100'), findsOneWidget);
+        expect(api.historyCursors, [null]);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+      }
+      api.offline = false;
+      for (final stale in [true, false]) {
+        api.stale = stale;
+        await tester.tap(find.text('评论').hitTestable().first);
+        await tester.pumpAndSettle();
+        expect(find.text('群组已封禁'), findsOneWidget);
+        expect(api.historyCursors, [null]);
+        await tester.tap(find.widgetWithText(TextButton, '确定'));
+        await tester.pumpAndSettle();
+        expect(find.text('消息 100'), findsOneWidget);
+      }
+    },
+  );
 
   testWidgets('paused channel owner reads history without a publish composer', (
     tester,

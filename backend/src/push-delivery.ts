@@ -68,6 +68,7 @@ export class PushDelivery implements OnApplicationBootstrap, OnModuleDestroy {
         WHERE n.app_id=$1 AND n.event_id=$2 AND n.device_id=$3 AND n.registration_version=$4 AND n.attempts=$5
           AND n.expires_at>now() AND n.status='PENDING' AND d.status='ACTIVE' AND s.revoked_at IS NULL AND s.expires_at>now()
           AND r.disabled_at IS NULL AND r.provider_environment=$6 AND NOT u.muted AND u.read_through_seq<m.seq
+          AND NOT EXISTS(SELECT 1 FROM im.groups g WHERE g.app_id=c.app_id AND g.id=c.group_id AND g.banned)
           AND m.sender_user_id<>d.user_id AND m.recalled_at IS NULL AND (c.kind<>'DIRECT' OR
           (EXISTS(SELECT 1 FROM im.friendships f WHERE f.app_id=c.app_id AND f.user_low_id=c.user_low_id AND f.user_high_id=c.user_high_id)
           AND NOT EXISTS(SELECT 1 FROM im.user_blocks b WHERE b.app_id=c.app_id AND

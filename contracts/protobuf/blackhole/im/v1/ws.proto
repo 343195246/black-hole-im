@@ -202,6 +202,8 @@ message GroupUpdated {
   optional CryptoState crypto_state = 4;
   Group group = 5;
   uint64 version = 6;
+  optional bool banned = 7;
+  optional bool publishing_paused = 8;
 }
 
 message Group {
@@ -213,6 +215,8 @@ message Group {
   uint32 member_count = 6;
   uint64 membership_version = 7;
   CryptoState crypto_state = 8;
+  optional bool banned = 9;
+  optional bool publishing_paused = 10;
 }
 
 message GroupInviteUpdated {
@@ -247,6 +251,8 @@ message Conversation {
     string peer_user_id = 9;
     string group_id = 10;
   }
+  optional bool banned = 11;
+  optional bool publishing_paused = 12;
 }
 
 message KeyUpdated {

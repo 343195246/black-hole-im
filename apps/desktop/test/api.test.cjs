@@ -5,6 +5,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { DesktopApi, endpoint } = require('../src/api.cjs');
+const { chatCache } = require('../src/chat-cache.cjs');
 const { desktopConfig } = require('../src/runtime-config.cjs');
 
 const active = {
@@ -222,6 +223,52 @@ test('development traces report HTTP metadata without credentials, queries or re
   ]);
   assert.ok(traces.every(({ elapsedMs }) => Number.isInteger(elapsedMs) && elapsedMs >= 0));
   assert.doesNotMatch(JSON.stringify(traces), /5551234567|private-|dev_private_id|secret-access|secret-refresh/);
+});
+
+test('a banned room stays in the offline list and loses its cached history and media', async t => {
+  const cache = chatCache(':memory:', {
+    encryptString: value => Buffer.from(value), decryptString: value => value.toString(),
+  });
+  t.after(() => cache.close());
+  const room = { group_id: 'grp_1', conversation_id: 'conv_1', type: 'GROUP', encryption_mode: 'CLOUD', banned: false };
+  const channel = { group_id: 'grp_2', conversation_id: 'conv_2', type: 'CHANNEL', encryption_mode: 'E2EE', crypto_protocol: 'MLS_1' };
+  const api = await start(t, (request, _body, data) => {
+    if (request.url === '/healthz') return data({ fixture_mode: true });
+    if (request.url === '/v1/auth/login') return data(active);
+    if (request.url === '/v1/groups/grp_1') return data('ROOM_BANNED', 403);
+    if (request.url === '/v1/conversations/conv_2/messages?limit=50') return data('ROOM_BANNED', 403);
+    assert.fail(request.url);
+  }, undefined, options => new DesktopApi({ ...options, cache }));
+  await api.login({ phone: '+15551234567', password: 'private-password' });
+  const save = t.mock.method(cache, 'saveConversations');
+  api.rememberConversations({ items: [room, channel] });
+  const owner = save.mock.calls[0].arguments[0];
+  const mediaKey = room.conversation_id + '|msg_1|photo';
+  cache.saveHistory(owner, room.conversation_id, { items: [ack] });
+  cache.saveMedia(owner, mediaKey, Buffer.of(1));
+  assert.equal(api.cachedHistory({ conversationId: room.conversation_id }).items.length, 1);
+  await assert.rejects(api.groupDetails(room.group_id), { code: 'ROOM_BANNED' });
+  await assert.rejects(api.history({ conversationId: channel.conversation_id }), { code: 'ROOM_BANNED' });
+  assert.deepEqual(api.cachedConversations().items.map(row => row.banned), [true, true]);
+  assert.equal(api.cachedHistory({ conversationId: room.conversation_id }), null);
+  assert.equal(cache.media(owner, mediaKey), null);
+
+  // Writes that began before the refusal cannot repopulate the offline history.
+  cache.saveHistory(owner, room.conversation_id, { items: [ack] });
+  cache.saveMedia(owner, mediaKey, Buffer.of(2));
+  cache.sync(owner, { conversations: [room, channel], events: [], cursor: 'after-ban' });
+  assert.equal(cache.history(owner, room.conversation_id), null);
+  assert.equal(cache.media(owner, mediaKey), null);
+  assert.ok(cache.checkpoint(owner).conversations.every(row => row.banned));
+  const event = { event: 'conversation.updated', data: { conversation_id: room.conversation_id, conversation: room, visible: true } };
+  cache.sync(owner, { conversations: [room, channel], events: [event], cursor: 'restored' });
+  cache.saveHistory(owner, room.conversation_id, { items: [ack] });
+  assert.equal(api.cachedHistory({ conversationId: room.conversation_id }).items.length, 1);
+  assert.deepEqual(api.cachedConversations().items.map(row => row.banned), [false, true]);
+  const banned = { ...room, banned: true };
+  cache.sync(owner, { conversations: [banned], events: [{ ...event, data: { ...event.data, conversation: banned } }], cursor: 'banned-again' });
+  assert.equal(api.cachedHistory({ conversationId: room.conversation_id }), null);
+  assert.equal(api.cachedConversations().items[0].banned, true);
 });
 
 test('desktop group operations use documented request fields and opaque page tokens', async t => {

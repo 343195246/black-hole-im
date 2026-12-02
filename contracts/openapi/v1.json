@@ -2991,24 +2991,17 @@
           "200":{"description":"群组及下一页游标","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["items","next_cursor"],"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/NodeGroup"}},"next_cursor":{"type":["string","null"]}}}}}}}},
           "400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"}
         }
-      },
-      "post": {
-        "operationId":"createNodeGroup","tags":["节点管理"],"summary":"为本节点账号创建 MLS 加密群组",
-        "security":[{"serviceConfigSession":[]}],
-        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["owner_id","name"],"additionalProperties":false,"properties":{"owner_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500}}}}}},
-        "responses":{"201":{"$ref":"#/components/responses/NodeGroupResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/v1/admin/node/groups/{id}": {
       "patch": {
-        "operationId":"updateNodeGroup","tags":["节点管理"],"summary":"修改本节点群组资料、加入审批或普通成员发言权限","description":"早期 E2EE 群组的 crypto_protocol 为 null，仅支持修改名称和简介。云群组和 MLS 群组支持全部设置。",
+        "operationId":"updateNodeGroup","tags":["节点管理"],"summary":"设置本节点群组或频道的暂停发布及封禁状态",
         "security":[{"serviceConfigSession":[]}],
         "parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
-          "name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500},"public_name":{"type":"string","description":"空字符串表示取消公开名"},"join_approval":{"type":"boolean"},"members_can_send":{"type":"boolean"}
+          "publishing_paused":{"type":"boolean"},"banned":{"type":"boolean"}
         }}}}},
-        "responses":{"200":{"$ref":"#/components/responses/NodeGroupResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"}}
+        "responses":{"200":{"$ref":"#/components/responses/NodeGroupResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/v1/admin/node/channels": {
@@ -3024,24 +3017,17 @@
           "200":{"description":"频道及下一页游标","content":{"application/json":{"schema":{"type":"object","required":["data"],"properties":{"data":{"type":"object","required":["items","next_cursor"],"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/NodeChannel"}},"next_cursor":{"type":["string","null"]}}}}}}}},
           "400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"}
         }
-      },
-      "post": {
-        "operationId":"createNodeChannel","tags":["节点管理"],"summary":"为本节点账号创建 MLS 加密频道",
-        "security":[{"serviceConfigSession":[]}],
-        "parameters":[{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["owner_id","name"],"additionalProperties":false,"properties":{"owner_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500}}}}}},
-        "responses":{"201":{"$ref":"#/components/responses/NodeChannelResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/v1/admin/node/channels/{id}": {
       "patch": {
-        "operationId":"updateNodeChannel","tags":["节点管理"],"summary":"修改本节点频道资料、加入审批或发布状态",
+        "operationId":"updateNodeChannel","tags":["节点管理"],"summary":"设置本节点群组或频道的暂停发布及封禁状态",
         "security":[{"serviceConfigSession":[]}],
         "parameters":[{"name":"id","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},{"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}],
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
-          "name":{"type":"string","minLength":1,"maxLength":80},"description":{"type":"string","maxLength":500},"public_name":{"type":"string","description":"空字符串表示取消公开名"},"join_approval":{"type":"boolean"},"publishing_paused":{"type":"boolean"}
+          "publishing_paused":{"type":"boolean"},"banned":{"type":"boolean"}
         }}}}},
-        "responses":{"200":{"$ref":"#/components/responses/NodeChannelResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"}}
+        "responses":{"200":{"$ref":"#/components/responses/NodeChannelResult"},"400":{"$ref":"#/components/responses/BadRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/v1/admin/node/calls": {
@@ -3344,7 +3330,7 @@
       },
       "Unauthorized": {"description":"身份认证失败","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "SessionForbidden": {"description":"账号已停用或该会话因停用而撤销时返回 ACCOUNT_DISABLED。设备已撤销时返回 DEVICE_REVOKED。","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
-      "Forbidden": {"description":"权限或参与关系无效","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+      "Forbidden": {"description":"权限或参与关系无效。成员访问已封禁群组或频道的详情、历史时返回 ROOM_BANNED。","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "NotFound": {"description":"资源不存在或不可见","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "Conflict": {"description":"业务状态冲突","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
       "Gone": {"description":"同步凭证到期","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
@@ -3357,20 +3343,14 @@
       "Unavailable": {"description":"服务暂不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
     },
     "schemas": {
-      "NodeGroup":{
-        "type":"object","required":["group_id","conversation_id","name","description","public_name","join_approval","members_can_send","encryption_mode","crypto_protocol","owner_id","owner_username","member_count"],
+      "NodeGroup":{"$ref":"#/components/schemas/NodeRoom"},
+      "NodeChannel":{"$ref":"#/components/schemas/NodeRoom"},
+      "NodeRoom":{
+        "type":"object","required":["group_id","conversation_id","name","description","public_name","publishing_paused","banned","encryption_mode","crypto_protocol","owner_id","owner_username","member_count"],
         "properties":{
           "group_id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"description":{"type":"string"},
-          "public_name":{"type":["string","null"]},"join_approval":{"type":"boolean"},"members_can_send":{"type":"boolean"},
+          "public_name":{"type":["string","null"]},"publishing_paused":{"type":"boolean"},"banned":{"type":"boolean"},
           "crypto_protocol":{"enum":["MLS_1",null]},"encryption_mode":{"enum":["CLOUD","E2EE"]},"owner_id":{"$ref":"#/components/schemas/Id"},"owner_username":{"type":"string"},"member_count":{"type":"integer","minimum":0}
-        }
-      },
-      "NodeChannel":{
-        "type":"object","required":["group_id","conversation_id","name","description","public_name","join_approval","publishing_paused","encryption_mode","owner_id","owner_username","member_count"],
-        "properties":{
-          "group_id":{"$ref":"#/components/schemas/Id"},"conversation_id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"description":{"type":"string"},
-          "public_name":{"type":["string","null"]},"join_approval":{"type":"boolean"},"publishing_paused":{"type":"boolean"},
-          "encryption_mode":{"enum":["CLOUD","E2EE"]},"owner_id":{"$ref":"#/components/schemas/Id"},"owner_username":{"type":"string"},"member_count":{"type":"integer","minimum":0}
         }
       },
       "NodeAccount":{"type":"object","required":["user_id","username","display_name","account_enabled","can_create_groups","can_create_channels","test_archived_at"],"properties":{"user_id":{"$ref":"#/components/schemas/Id"},"username":{"type":"string"},"display_name":{"type":"string"},"account_enabled":{"type":"boolean"},"can_create_groups":{"type":"boolean"},"can_create_channels":{"type":"boolean"},"test_archived_at":{"type":["string","null"],"format":"date-time","description":"测试账号归档时间。普通账号为 null。"}}},
@@ -3656,7 +3636,8 @@
           "full_history": {"type":"boolean"},
           "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "members_can_send": {"type":"boolean"},
-          "publishing_paused": {"type":"boolean","description":"节点管理员已暂停此频道的新帖发布"},
+          "publishing_paused": {"type":"boolean","description":"此群组或频道已暂停发布"},
+          "banned": {"type":"boolean","description":"此群组或频道已封禁，成员无法进入会话"},
           "slow_seconds": {"type":"integer","minimum":0,"maximum":3600},
           "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "join_approval": {"type":"boolean"},
@@ -3691,7 +3672,8 @@
           "type": {"type":"string","enum":["DIRECT","GROUP","CHANNEL"]},
           "encryption_mode": {"type":"string","enum":["CLOUD","E2EE"]},
           "can_send": {"type":"boolean"},
-          "publishing_paused": {"type":"boolean","description":"此频道已暂停发布时为 true"},
+          "publishing_paused": {"type":"boolean","description":"此群组或频道已暂停发布"},
+          "banned": {"type":"boolean","description":"此群组或频道已封禁，成员无法进入会话"},
           "role": {"anyOf":[{"$ref":"#/components/schemas/Role"},{"type":"null"}]},
           "discussion_group_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
           "pinned_message_id": {"anyOf":[{"$ref":"#/components/schemas/Id"},{"type":"null"}]},
@@ -4185,6 +4167,8 @@
                 "properties": {
                   "group_id": {"$ref":"#/components/schemas/Id"},
                   "membership_version": {"$ref":"#/components/schemas/Counter"},
+                  "banned": {"type":"boolean"},
+                  "publishing_paused": {"type":"boolean"},
                   "visible": {"type":"boolean"},
                   "crypto_state": {"$ref":"#/components/schemas/CryptoState"},
                   "group": {"$ref":"#/components/schemas/Group"},

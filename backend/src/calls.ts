@@ -76,6 +76,12 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
     if (!this.rooms || !(await this.callSettings(q)).enabled) throw unavailable();
   }
 
+  async endConversationCalls(q: Queryable, conversation: string) {
+    const { rows } = await q.query<Call>(
+      "SELECT * FROM im.calls WHERE app_id=$1 AND conversation_id=$2 AND state<>'ENDED'", [this.app, conversation]);
+    for (const call of rows) await this.finish(q, call, 'ADMIN_ENDED');
+  }
+
   onApplicationBootstrap() {
     if (!this.rooms) return;
     this.timer = setInterval(() => this.wake(), 700).unref();
@@ -165,13 +171,14 @@ export class Calls implements OnApplicationBootstrap, OnModuleDestroy {
       ON m.app_id=c.app_id AND m.call_id=c.id JOIN im.conversations v ON v.app_id=c.app_id AND v.id=c.conversation_id
       WHERE c.app_id=$1 AND m.user_id=$2 AND c.state='ENDED' AND c.ended_at>now()-interval '30 days'
       AND ($3='' OR (c.created_at,c.id) < (SELECT created_at,id FROM im.calls WHERE app_id=$1 AND id=$3))
+      AND NOT EXISTS (SELECT 1 FROM im.groups g WHERE g.app_id=c.app_id AND g.id=v.group_id AND g.banned)
       AND (c.kind='DIRECT' OR (m.joined_at IS NOT NULL AND EXISTS (SELECT 1 FROM im.group_members g
         WHERE g.app_id=c.app_id AND g.group_id=v.group_id AND g.user_id=$2 AND g.state='ACTIVE')))
       ORDER BY c.created_at DESC,c.id DESC LIMIT $4`, [this.app, p.user_id, before, limit + 1]);
     const items = [];
     for (const call of rows) {
       try { items.push(await this.summarize(this.db.pool, p, call)); }
-      catch (error) { if (!(error instanceof ApiError) || error.status !== 404) throw error; }
+      catch (error) { if (!(error instanceof ApiError) || (error.status !== 404 && error.code !== 'ROOM_BANNED')) throw error; }
     }
     return items;
   }

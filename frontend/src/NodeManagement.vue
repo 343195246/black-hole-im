@@ -2,7 +2,6 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { nodeAdminApi } from './api.js';
 import Icon from './Icon.vue';
-import RoomEditor from './RoomEditor.vue';
 
 const { page, demo, session, logout } = defineProps({ page: String, demo: Boolean, session: Object, logout: Function });
 const emit = defineEmits(['expired']);
@@ -12,6 +11,10 @@ const groupsPage = page === 'groups';
 const roomsPage = groupsPage || page === 'channels';
 const roomLabel = groupsPage ? '群组' : '频道';
 const listLabel = roomsPage ? roomLabel : '账号';
+const roomPolicies = [
+  { key: 'publishing_paused', label: '暂停发布', on: '已暂停', off: '未暂停' },
+  { key: 'banned', label: '封禁', on: '已封禁', off: '未封禁' },
+];
 const permissions = { account_enabled: '允许登录', can_create_groups: '创建群组', can_create_channels: '创建频道' };
 const query = ref('');
 const appliedQuery = ref('');
@@ -28,7 +31,6 @@ const error = ref('');
 const notice = ref('');
 const dialog = ref(null);
 const editing = ref(null);
-const editingRoom = ref(undefined);
 const draft = ref({});
 const changes = computed(() => Object.fromEntries(Object.keys(permissions)
   .filter(key => editing.value && draft.value[key] !== editing.value[key])
@@ -38,10 +40,7 @@ let api = nodeAdminApi;
 
 function reportError(cause) {
   if (cause.status === 401) { emit('expired'); return; }
-  if (cause.status === 403 && editingRoom.value === null) error.value = '创建被拒绝，请确认所选账号仍可登录并有创建' + roomLabel + '权限。';
-  else if (cause.status === 403) error.value = '当前会话无权执行此操作，请刷新页面后重试。';
-  else if (cause.code === 'PROTOCOL_UNSUPPORTED' && groupsPage) error.value = '此群组的加密协议不支持这项设置。';
-  else if (cause.status === 409 && roomsPage) error.value = '公开名称已被占用，请更换后重试。';
+  if (cause.status === 403) error.value = '当前会话无权执行此操作，请刷新页面后重试。';
   else if (cause.status === 404) error.value = '找不到这项记录或管理接口，请刷新并确认节点版本。';
   else if (cause.status === 501) error.value = '当前后端版本尚未提供此管理接口。请更新并重启目标节点。';
   else if (cause.status === 400) error.value = '提交的设置无效，请检查后重试。';
@@ -111,20 +110,12 @@ function saveUser() {
   });
 }
 
-function openRoom(row) {
-  error.value = notice.value = '';
-  editingRoom.value = row;
-}
-
-function saveRoom(body) {
+function toggleRoomPolicy(room, field) {
   void run('save', async () => {
-    const previous = editingRoom.value;
-    const room = previous ? await api[groupsPage ? 'updateGroup' : 'updateChannel'](previous.group_id, body, session.csrf_token)
-      : await api[groupsPage ? 'createGroup' : 'createChannel'](body, session.csrf_token);
-    editingRoom.value = undefined;
-    notice.value = previous ? '已保存' + roomLabel + '「' + room.name + '」的设置。' : '已创建' + roomLabel + '「' + room.name + '」。';
-    if (previous) rows.value = rows.value.map(row => row.group_id === room.group_id ? room : row);
-    await loadList(false, appliedQuery.value);
+    const changes = { [field.key]: !room[field.key] };
+    const updated = await api[groupsPage ? 'updateGroup' : 'updateChannel'](room.group_id, changes, session.csrf_token);
+    rows.value = rows.value.map(row => row.group_id === updated.group_id ? updated : row);
+    notice.value = '已' + (updated[field.key] ? '开启' : '关闭') + roomLabel + '「' + updated.name + '」的' + field.label + '。';
   });
 }
 
@@ -150,17 +141,16 @@ onUnmounted(() => controller.abort());
       <p v-if="demo">示例数据仅保存在当前页面</p>
       <p v-else>当前节点 <strong>{{ host }}</strong></p>
       <div class="node-actions">
-        <button v-if="roomsPage" class="button primary" type="button" :disabled="!!busy" @click="openRoom(null)">创建{{ roomLabel }}</button>
         <button class="button" type="button" :disabled="!!busy" @click="run('load', load)"><Icon name="refresh" />刷新</button>
         <button v-if="!demo" class="button" type="button" :disabled="!!busy" @click="run('logout', logout)">退出配置后台</button>
       </div>
     </div>
-    <p v-if="error && !editing && editingRoom === undefined" class="node-message error" role="alert">{{ error }}</p>
+    <p v-if="error && !editing" class="node-message error" role="alert">{{ error }}</p>
     <p v-if="notice" class="node-message" role="status">{{ notice }}</p>
 
     <section v-if="usersPage || roomsPage" class="panel node-panel" aria-labelledby="node-list-title">
       <div class="node-panel-head">
-        <div><h2 id="node-list-title">{{ roomsPage ? '节点' + roomLabel : '注册账号' }}</h2><p v-if="usersPage && !archived">管理此节点用户的登录和会话创建权限。</p></div>
+        <div><h2 id="node-list-title">{{ roomsPage ? '节点' + roomLabel : '注册账号' }}</h2><p v-if="usersPage && !archived">管理此节点用户的登录和会话创建权限。</p><p v-else-if="roomsPage">暂停发布后仍可阅读。封禁后，成员无法进入会话。</p></div>
         <label v-if="usersPage" class="account-scope">账号范围
           <select :value="accountScope" :disabled="!!busy" @change="switchAccountScope($event.target.value)">
             <option value="current">当前账号</option>
@@ -176,17 +166,20 @@ onUnmounted(() => controller.abort());
       <template v-else>
         <p v-if="!rows.length" class="node-placeholder" role="status">{{ appliedQuery ? '未找到匹配的' + listLabel + '。' : '此节点暂无' + (archived ? '已归档测试账号' : usersPage ? '注册账号' : roomLabel) + '。' }}</p>
         <table v-else-if="roomsPage" class="node-table room-table" :aria-label="'节点' + roomLabel + '列表'">
-          <thead><tr><th scope="col">{{ roomLabel }}</th><th scope="col">所有者</th><th scope="col">成员数</th><th scope="col">{{ groupsPage ? '成员发言' : '发布状态' }}</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+          <thead><tr><th scope="col">{{ roomLabel }}</th><th scope="col">所有者</th><th scope="col">成员数</th><th v-for="field in roomPolicies" :key="field.key" scope="col">{{ field.label }}</th></tr></thead>
           <tbody><tr v-for="room in rows" :key="room.group_id">
             <th scope="row" class="user-identity"><strong>{{ room.name }}</strong><span>{{ room.public_name ? '@' + room.public_name : '无公开名称' }} · {{ room.encryption_mode === 'E2EE' ? '端到端加密' : '云' + roomLabel }}</span></th>
             <td class="room-owner"><span class="mobile-label">所有者 </span>@{{ room.owner_username }}</td>
             <td class="room-count">{{ room.member_count }}<span class="mobile-label"> 位成员</span></td>
-            <td class="room-status" v-if="groupsPage">
-              <span v-if="room.encryption_mode === 'E2EE' && room.crypto_protocol !== 'MLS_1'">旧版群组</span>
-              <span v-else class="node-state" :data-active="room.members_can_send">{{ room.members_can_send ? '允许发言' : '普通成员禁言' }}</span>
+            <td v-for="field in roomPolicies" :key="field.key" class="room-policy">
+              <span class="mobile-label">{{ field.label }}</span>
+              <button type="button" role="switch" class="policy-switch" :aria-label="field.label + ' · ' + room.name"
+                :aria-checked="room[field.key] === true" :disabled="!!busy || typeof room[field.key] !== 'boolean'"
+                @click="toggleRoomPolicy(room, field)">
+                <span class="switch-track" aria-hidden="true"></span>
+                {{ typeof room[field.key] !== 'boolean' ? '未提供' : room[field.key] ? field.on : field.off }}
+              </button>
             </td>
-            <td class="room-status" v-else><span class="node-state" :data-active="!room.publishing_paused">{{ room.publishing_paused ? '已暂停发布' : '允许发布' }}</span></td>
-            <td class="user-action"><button class="text-button" type="button" :aria-label="'管理' + roomLabel + ' ' + room.name" :disabled="!!busy" @click="openRoom(room)">管理{{ roomLabel }}</button></td>
           </tr></tbody>
         </table>
         <table v-else class="node-table" :aria-label="archived ? '节点已归档测试账号' : '节点注册账号'">
@@ -236,8 +229,6 @@ onUnmounted(() => controller.abort());
       </form>
     </section>
 
-    <RoomEditor v-if="editingRoom !== undefined" :room="editingRoom" :is-group="groupsPage" :search-users="api.users" :saving="busy === 'save'" :error="error"
-      @save="saveRoom" @cancel="editingRoom = undefined; error = ''" @expired="emit('expired')" />
     <dialog ref="dialog" class="node-dialog" aria-labelledby="permission-title" @cancel="busy && $event.preventDefault()" @close="editorClosed">
       <form v-if="editing" @submit.prevent="saveUser">
         <h2 id="permission-title">编辑账号权限</h2>
@@ -283,6 +274,12 @@ onUnmounted(() => controller.abort());
 .user-action { text-align: end; }
 .room-owner { overflow-wrap: anywhere; }
 .room-count { font-variant-numeric: tabular-nums; }
+.policy-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 3px 0; border: 0; background: transparent; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
+.switch-track { width: 32px; height: 18px; border: 1px solid var(--control); border-radius: 12px; background: var(--raised); }
+.switch-track::before { content: ''; display: block; margin: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); }
+.policy-switch[aria-checked=true] .switch-track { background: var(--primary); border-color: var(--primary); }
+.policy-switch[aria-checked=true] .switch-track::before { transform: translateX(14px); background: white; }
+.policy-switch:disabled { cursor: default; }
 .user-action button { min-height: 36px; font-weight: 600; }
 .node-state { display: inline-flex; align-items: center; gap: 6px; padding: 2px 7px; border-radius: 4px; font-size: 12px; color: #7f4532; background: #fbefea; white-space: nowrap; }
 .node-state::before { content: ''; height: 6px; width: 6px; border-radius: 50%; background: currentColor; }
@@ -325,10 +322,11 @@ onUnmounted(() => controller.abort());
   .account-scope { margin-inline-start: 0; }
   .account-scope select { min-height: 44px; }
   .mobile-label { display: inline; }
-  .room-table .user-identity { grid-area: 1 / 1; }
-  .room-table .room-status { grid-area: 1 / 2; text-align: end; }
-  .room-table .room-owner { grid-area: 2 / 1; color: var(--muted); }
-  .room-table .room-count { grid-area: 3 / 1; color: var(--muted); }
-  .room-table .user-action { grid-area: 2 / 2 / span 2; }
+  .room-table tr { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 4px 14px; }
+  .room-table .user-identity { grid-column: 1 / -1; }
+  .room-table .room-owner, .room-table .room-count { color: var(--muted); }
+  .room-table .room-policy { padding-top: 4px; }
+  .room-policy .mobile-label { display: block; font-size: 12px; color: var(--muted); }
+  .policy-switch { min-height: 44px; }
 }
 </style>

@@ -87,6 +87,7 @@ class ImApiError implements Exception {
 
   String get message => switch (code) {
     'ACCOUNT_DISABLED' => '此账号已被管理员停用，请联系本节点管理员。',
+    'ROOM_BANNED' => '此会话已被本节点管理员封禁，暂时无法进入。',
     'DEVICE_REVOKED' => '此设备已撤销，请重新登录。',
     'DEVICE_NOT_VERIFIED' => '设备尚未获授权。',
     'AUTH_REQUIRED' || 'INVALID_CREDENTIALS' => '请检查账号与密码，或重新登录。',
@@ -320,6 +321,15 @@ class ImApi {
     _videoGeneration++;
     _videoChunks.clear();
     await _cacheAccess((cache) => cache.clearMedia(_cacheOwner(session)));
+  }
+
+  Future<void> rememberRoomBan(Session session, String conversation) async {
+    if (!hasCachedSession(session)) return;
+    _cacheEpoch++;
+    await _cacheAccess(
+      (cache) =>
+          cache.invalidate(_cacheOwner(session), conversation, banned: true),
+    );
   }
 
   Future<void> invalidateCachedHistory(Session session) async {
@@ -1406,7 +1416,9 @@ class ImApi {
       }
       return page;
     } on ImApiError catch (error) {
-      if (hasCachedSession(session) &&
+      if (error.code == 'ROOM_BANNED') {
+        await rememberRoomBan(session, conversation);
+      } else if (hasCachedSession(session) &&
           (error.status == 403 || error.status == 404)) {
         _cacheEpoch++;
         await _cacheAccess(

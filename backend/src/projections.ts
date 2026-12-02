@@ -1,4 +1,5 @@
 import { first, unavailable, type Principal, type Queryable } from './core.js';
+import { assertRoomOpen } from './room-access.js';
 import { openText } from './sealed-text.js';
 
 export type Ack = {
@@ -27,6 +28,7 @@ export type MessageView = Ack & {
 };
 
 type MessageRow = Ack & {
+  banned: boolean | null;
   sender_user_id: string; sender_device_id: string; protocol_version: number;
   encryption_mode: MessageView['encryption_mode']; cloud_content: Buffer | null;
   recalled_at: Date | null; ciphertext: Buffer | null; attachment_ids: string[]; delivered_at: Date | null;
@@ -35,7 +37,7 @@ type MessageRow = Ack & {
   sender_username: string; edited_at: Date | null; reply_message_id: string | null; topic_id: string | null; channel_id: string | null;
 };
 
-const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
+const messageSelect = `SELECT g.banned,m.id AS message_id,m.conversation_id,m.seq,m.client_message_id::text,m.committed_at,
   m.sender_user_id,m.sender_device_id,m.protocol_version,m.encryption_mode,m.cloud_content,m.recalled_at,en.ciphertext,ev.position AS mls_position,
   m.edited_at,m.reply_message_id,m.topic_id,CASE WHEN c.kind='CHANNEL' THEN g.name ELSE sender.username END AS sender_username,
   CASE WHEN c.kind='CHANNEL' THEN c.group_id END AS channel_id,
@@ -69,7 +71,7 @@ const messageSelect = `SELECT m.id AS message_id,m.conversation_id,m.seq,m.clien
   AND NOT EXISTS (SELECT 1 FROM im.message_view_deletions v WHERE v.app_id=m.app_id AND v.message_id=m.id AND v.user_id=$2)`;
 
 function messageView(row: MessageRow, p: Principal, includeCloudContent: boolean, cloudKey?: Buffer): MessageView {
-  const { ciphertext, cloud_content, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, edited_at, reply_message_id, topic_id, channel_id, mls_position, ...fields } = row;
+  const { banned, ciphertext, cloud_content, recalled_at, attachment_ids, delivered_at, read_by_peer, receipt_pending, edited_at, reply_message_id, topic_id, channel_id, mls_position, ...fields } = row;
   const message = { ...fields, is_own: row.sender_user_id === p.user_id,
     ...(mls_position && { mls_position }), ...(includeCloudContent && channel_id && !mls_position && { sender_user_id: channel_id, sender_device_id: channel_id }),
     ...(edited_at && { edited_at }), ...(reply_message_id && { reply_message_id }), ...(topic_id && { topic_id }) };
@@ -101,16 +103,18 @@ function messageView(row: MessageRow, p: Principal, includeCloudContent: boolean
   return { ...message, ...receipts, content_state: 'KEY_UNAVAILABLE' };
 }
 
-export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false, cloud?: { key?: Buffer }) {
+export async function loadMessage(q: Queryable, app: string, p: Principal, id: string, own = false, cloud?: { key?: Buffer; omitBanned?: boolean }) {
   const row = await first<MessageRow>(q, messageSelect + ' AND m.id=$4' + (own ? ' AND m.sender_user_id=$2' : ''),
     [app, p.user_id, p.device_id, id]);
-  return row && messageView(row, p, cloud !== undefined, cloud?.key);
+  if (!row || (row.banned && cloud?.omitBanned)) return undefined;
+  assertRoomOpen(row);
+  return messageView(row, p, cloud !== undefined, cloud?.key);
 }
 
 export async function messageHistory(q: Queryable, app: string, p: Principal, id: string, before: bigint | null, limit: number, cloudKey?: Buffer,
   topic: string | null = null, reply: string | null = null) {
   const { rows } = await q.query<MessageRow>(messageSelect +
-    ` AND m.conversation_id=$4 AND ($5::bigint IS NULL OR m.seq<$5) AND ($7::text IS NULL OR m.topic_id=$7)
+    ` AND NOT coalesce(g.banned,false) AND m.conversation_id=$4 AND ($5::bigint IS NULL OR m.seq<$5) AND ($7::text IS NULL OR m.topic_id=$7)
       AND ($8::text IS NULL OR m.reply_message_id=$8) ORDER BY m.seq DESC LIMIT $6`,
   [app, p.user_id, p.device_id, id, before, limit, topic, reply]);
   return rows.map(row => messageView(row, p, true, cloudKey));
@@ -118,11 +122,11 @@ export async function messageHistory(q: Queryable, app: string, p: Principal, id
 
 export async function conversationList(q: Queryable, app: string, user: string, after: string, limit: number, target: string | null = null) {
   const { rows } = await q.query(`
-    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,g.publishing_paused,
-    CASE WHEN EXISTS (SELECT 1 FROM im.messages pin WHERE pin.app_id=c.app_id AND pin.id=g.pinned_message_id AND pin.seq>=membership.from_seq)
+    SELECT c.id AS conversation_id,c.kind AS type,c.encryption_mode,c.crypto_protocol,c.group_id,g.name AS group_name,gm.role,g.discussion_group_id,g.publishing_paused,g.banned,
+    CASE WHEN NOT g.banned AND EXISTS (SELECT 1 FROM im.messages pin WHERE pin.app_id=c.app_id AND pin.id=g.pinned_message_id AND pin.seq>=membership.from_seq)
       THEN g.pinned_message_id END AS pinned_message_id,
-    (c.kind='DIRECT' OR (c.encryption_mode='CLOUD' OR c.crypto_protocol='MLS_1')
-      AND (c.kind<>'CHANNEL' OR NOT g.publishing_paused)
+    (c.kind='DIRECT' OR (c.encryption_mode='CLOUD' OR coalesce(c.crypto_protocol='MLS_1',false))
+      AND NOT g.banned AND NOT g.publishing_paused
       AND (gm.role IN ('OWNER','ADMIN') OR c.kind='GROUP' AND g.members_can_send)) AS can_send,
     CASE WHEN c.user_low_id=$2 THEN c.user_high_id ELSE c.user_low_id END AS peer_user_id,
     CASE WHEN c.kind='DIRECT' OR c.last_seq>=membership.from_seq THEN c.last_seq ELSE 0 END AS last_visible_seq,
@@ -138,9 +142,9 @@ export async function conversationList(q: Queryable, app: string, user: string, 
     WHERE c.app_id=$1 AND c.id>$3 AND ($5::text IS NULL OR c.id=$5) AND (c.kind='DIRECT' OR EXISTS (SELECT 1 FROM im.group_members member
       WHERE member.app_id=c.app_id AND member.group_id=c.group_id AND member.user_id=$2 AND member.state='ACTIVE'))
     ORDER BY c.id LIMIT $4`, [app, user, after, limit, target]);
-  return rows.map(({ peer_user_id, group_id, group_name, crypto_protocol, publishing_paused, ...row }) => ({
+  return rows.map(({ peer_user_id, group_id, group_name, crypto_protocol, banned, publishing_paused, ...row }) => ({
     ...row, ...(crypto_protocol && { crypto_protocol }), ...(row.type === 'DIRECT' ? { peer_user_id } : { group_id, group_name }),
-    ...(row.type === 'CHANNEL' && { publishing_paused }),
+    ...(row.type !== 'DIRECT' && { banned, publishing_paused }),
     unread_count: Number(row.unread_count),
   }));
 }

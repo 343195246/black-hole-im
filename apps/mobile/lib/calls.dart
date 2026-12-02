@@ -1083,10 +1083,7 @@ class _CallHistoryState extends State<_CallHistory> {
                       .substring(0, 16) ??
                   '',
             ),
-            onTap: () {
-              Navigator.pop(context);
-              widget.openConversation(call);
-            },
+            onTap: () => widget.openConversation(call),
           ),
         if (_next != null && !_loading)
           TextButton(onPressed: _load, child: const Text('加载更多')),

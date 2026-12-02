@@ -578,7 +578,14 @@ class DesktopApi {
   }
 
   rememberConversations(page) {
+    for (const item of page.items) if (item.banned) this.#forgetMedia(item.conversation_id);
     this.#cacheForSession((cache, owner) => cache.saveConversations(owner, page));
+  }
+
+  #banRoom(room) {
+    this.#cacheEpoch++;
+    const id = this.#cacheForSession((cache, owner) => cache.banRoom(owner, room));
+    if (room.conversationId || id) this.#forgetMedia(room.conversationId ?? id);
   }
 
   cachedHistory({ conversationId, topicId, replyTo }) {
@@ -766,8 +773,18 @@ class DesktopApi {
     return operation === 'message' ? this.#projectMessage(result) : result;
   }
 
-  groupDetails(groupId) {
-    return this.#request('/v1/groups/' + id(groupId), { auth: true });
+  async groupDetails(input) {
+    const groupId = id(typeof input === 'string' ? input : input?.groupId);
+    const conversationId = input?.conversationId && id(input.conversationId);
+    const generation = this.#sessionGeneration;
+    try {
+      const detail = await this.#request('/v1/groups/' + groupId, { auth: true });
+      if (generation === this.#sessionGeneration && detail.banned) this.#banRoom({ groupId, conversationId: detail.conversation_id });
+      return detail;
+    } catch (error) {
+      if (generation === this.#sessionGeneration && error.code === 'ROOM_BANNED') this.#banRoom({ groupId, conversationId });
+      throw error;
+    }
   }
 
   listGroups({ pageToken } = {}) {
@@ -870,7 +887,9 @@ class DesktopApi {
     const path = '/v1/conversations/' + conversation + '/messages?limit=50' + (before ? '&before_seq=' + before : '') +
       (topicId ? '&topic_id=' + id(topicId) : '') + (replyTo ? '&reply_to=' + id(replyTo) : '');
     const page = await this.#request(path, { auth: true }).catch(error => {
-      if (generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
+      if (generation === this.#sessionGeneration && error.code === 'ROOM_BANNED') {
+        this.#banRoom({ conversationId: conversation });
+      } else if (generation === this.#sessionGeneration && [403, 404].includes(error.status)) {
         this.#cacheEpoch++;
         this.#forgetMedia(conversation);
         this.#cacheForSession((cache, owner) => cache.invalidate(owner, conversation));
@@ -914,7 +933,7 @@ class DesktopApi {
       this.#videoChunks.clear();
     }
     for (const { event, data } of state.events) {
-      if (event === 'conversation.updated' && data.visible === false) this.#forgetMedia(data.conversation_id);
+      if (event === 'conversation.updated' && (data.visible === false || (data.conversation ?? data).banned)) this.#forgetMedia(data.conversation_id);
       else if (event === 'message.recall' || event === 'message.view_deleted') this.#forgetMedia(data.conversation_id, data.message_id);
     }
     if (this.#cache) {

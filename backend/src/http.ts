@@ -695,15 +695,7 @@ const nodeUserInput = fields({
   account_enabled: permissionFlag, can_create_groups: permissionFlag, can_create_channels: permissionFlag,
 });
 const nodeCallsInput = fields({ calls_allowed: strictBoolean });
-const roomText = (value: unknown) => {
-  if (typeof value !== 'string') throw invalid();
-  return value;
-};
-const optionalRoomText = (value: unknown) => value === undefined ? undefined : roomText(value);
-const createRoomInput = fields({ name: roomText, description: optionalRoomText, owner_id: roomText });
-const roomMetadata = { name: optionalRoomText, description: optionalRoomText, public_name: optionalRoomText, join_approval: permissionFlag };
-const updateChannelInput = fields({ ...roomMetadata, publishing_paused: permissionFlag });
-const updateGroupInput = fields({ ...roomMetadata, members_can_send: permissionFlag });
+const roomModerationInput = fields({ publishing_paused: permissionFlag, banned: permissionFlag });
 
 @Controller('v1/admin/node')
 class NodeAdminController {
@@ -742,15 +734,9 @@ class NodeAdminController {
     return this.listRooms('GROUP', req, query);
   }
 
-  @Post('groups')
-  createGroup(@Req() req: Request, @QueryParams() query: URLSearchParams,
-    @JsonBody(createRoomInput) body: ReturnType<typeof createRoomInput>) {
-    return this.rooms.create('GROUP', body, this.authorize(req, query));
-  }
-
   @Patch('groups/:id')
   updateGroup(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
-    @JsonBody(updateGroupInput) body: ReturnType<typeof updateGroupInput>) {
+    @JsonBody(roomModerationInput) body: ReturnType<typeof roomModerationInput>) {
     return this.rooms.patch('GROUP', id, body, this.authorize(req, query));
   }
 
@@ -759,15 +745,9 @@ class NodeAdminController {
     return this.listRooms('CHANNEL', req, query);
   }
 
-  @Post('channels')
-  createChannel(@Req() req: Request, @QueryParams() query: URLSearchParams,
-    @JsonBody(createRoomInput) body: ReturnType<typeof createRoomInput>) {
-    return this.rooms.create('CHANNEL', body, this.authorize(req, query));
-  }
-
   @Patch('channels/:id')
   updateChannel(@Req() req: Request, @QueryParams() query: URLSearchParams, @Param('id') id: string,
-    @JsonBody(updateChannelInput) body: ReturnType<typeof updateChannelInput>) {
+    @JsonBody(roomModerationInput) body: ReturnType<typeof roomModerationInput>) {
     return this.rooms.patch('CHANNEL', id, body, this.authorize(req, query));
   }
 

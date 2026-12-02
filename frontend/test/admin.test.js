@@ -52,11 +52,9 @@ test('node admin reads and writes use the local node and partial permission upda
   await nodeAdminApi.users('sample', 'u_previous', undefined, 'archived');
   await nodeAdminApi.updateUser('u_123', { can_create_groups: false }, 'node-csrf');
   await nodeAdminApi.groups('@club', 'grp_2');
-  await nodeAdminApi.createGroup({ name: '新群组', owner_id: 'u_123' }, 'node-csrf');
-  await nodeAdminApi.updateGroup('grp_2', { members_can_send: false }, 'node-csrf');
+  await nodeAdminApi.updateGroup('grp_2', { banned: true }, 'node-csrf');
   await nodeAdminApi.channels('@news', 'grp_1');
-  await nodeAdminApi.createChannel({ name: '新频道', owner_id: 'u_123' }, 'node-csrf');
-  await nodeAdminApi.updateChannel('grp_1', { public_name: '', publishing_paused: true }, 'node-csrf');
+  await nodeAdminApi.updateChannel('grp_1', { publishing_paused: true }, 'node-csrf');
   await nodeAdminApi.calls();
   await nodeAdminApi.updateCalls(false, 'node-csrf');
   assert.deepEqual(calls, [
@@ -64,11 +62,9 @@ test('node admin reads and writes use the local node and partial permission upda
     ['/v1/admin/node/users?limit=25&search=sample&after=u_previous&scope=archived', 'GET', undefined, undefined],
     ['/v1/admin/node/users/u_123', 'PATCH', 'node-csrf', { can_create_groups: false }],
     ['/v1/admin/node/groups?limit=25&search=%40club&after=grp_2', 'GET', undefined, undefined],
-    ['/v1/admin/node/groups', 'POST', 'node-csrf', { name: '新群组', owner_id: 'u_123' }],
-    ['/v1/admin/node/groups/grp_2', 'PATCH', 'node-csrf', { members_can_send: false }],
+    ['/v1/admin/node/groups/grp_2', 'PATCH', 'node-csrf', { banned: true }],
     ['/v1/admin/node/channels?limit=25&search=%40news&after=grp_1', 'GET', undefined, undefined],
-    ['/v1/admin/node/channels', 'POST', 'node-csrf', { name: '新频道', owner_id: 'u_123' }],
-    ['/v1/admin/node/channels/grp_1', 'PATCH', 'node-csrf', { public_name: '', publishing_paused: true }],
+    ['/v1/admin/node/channels/grp_1', 'PATCH', 'node-csrf', { publishing_paused: true }],
     ['/v1/admin/node/calls', 'GET', undefined, undefined],
     ['/v1/admin/node/calls', 'PUT', 'node-csrf', { calls_allowed: false }],
   ]);
@@ -81,33 +77,21 @@ test('ordinary disabled accounts remain in current demo results and archived vie
   assert.deepEqual(archived.items, []);
 });
 
-test('demo group management uses group creation permissions and scopes its writes to groups', async () => {
-  await assert.rejects(demoNodeAdmin.createGroup({ name: '不可创建', owner_id: 'u_morning' }), { status: 403 });
-  const group = await demoNodeAdmin.createGroup({ name: '讨论组', owner_id: 'u_bamboo' });
-  assert.equal(group.crypto_protocol, 'MLS_1');
-  assert.equal(group.members_can_send, true);
-  await assert.rejects(demoNodeAdmin.updateGroup('grp_announcements', { members_can_send: false }), { status: 404 });
-  await assert.rejects(demoNodeAdmin.updateGroup(group.group_id, { public_name: 'announcements' }), { status: 409 });
-  await demoNodeAdmin.updateGroup(group.group_id, { members_can_send: false, join_approval: true, public_name: 'club' });
-  const page = await demoNodeAdmin.groups('@club');
-  assert.equal(page.items[0].group_id, group.group_id);
-  assert.equal(page.items[0].members_can_send, false);
-  assert.equal(page.items[0].join_approval, true);
-  assert.deepEqual((await demoNodeAdmin.channels('@club')).items, []);
-});
-
-test('demo channels validate eligible owners and retain edits applied to one channel', async () => {
-  await assert.rejects(demoNodeAdmin.createChannel({ name: 'new', owner_id: 'u_bamboo' }), { status: 403 });
-  const created = await demoNodeAdmin.createChannel({ name: 'new', owner_id: 'u_aurora' });
-  assert.equal(created.encryption_mode, 'E2EE');
-  assert.equal(created.member_count, 1);
-  await assert.rejects(demoNodeAdmin.updateChannel(created.group_id, { public_name: 'announcements' }), { status: 409 });
-  await demoNodeAdmin.updateChannel(created.group_id, { name: '新刊', public_name: 'new_issue', join_approval: true, publishing_paused: true });
-  const found = await demoNodeAdmin.channels('@new_issue');
-  assert.equal(found.items[0].name, '新刊');
-  assert.equal(found.items[0].publishing_paused, true);
-  const reopened = await demoNodeAdmin.updateChannel(created.group_id, { public_name: '', publishing_paused: false });
-  assert.equal(reopened.public_name, null);
-  assert.equal(reopened.join_approval, true);
-  assert.equal((await demoNodeAdmin.channels('@new_issue')).items.length, 0);
-});
+for (const [list, update, id, wrongId] of [
+  ['groups', 'updateGroup', 'grp_garden', 'grp_announcements'],
+  ['channels', 'updateChannel', 'grp_announcements', 'grp_garden'],
+]) {
+  test('demo ' + list + ' support two independent moderation settings', async () => {
+    const save = (changes) => demoNodeAdmin[update](id, changes);
+    assert.equal((await save({ publishing_paused: true })).banned, false);
+    assert.equal((await save({ banned: true })).publishing_paused, true);
+    await assert.rejects(save({ name: '改名' }), { status: 400 });
+    await assert.rejects(save({ banned: 'false' }), { status: 400 });
+    await assert.rejects(demoNodeAdmin[update](wrongId, { banned: true }), { status: 404 });
+    await save({ banned: false });
+    const [room] = (await demoNodeAdmin[list](id)).items;
+    assert.equal(room.banned, false);
+    assert.equal(room.publishing_paused, true);
+    await save({ publishing_paused: false });
+  });
+}

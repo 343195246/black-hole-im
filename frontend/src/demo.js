@@ -86,15 +86,14 @@ const nodeChannels = [
   ['grp_reading', '读书会通讯', null, 'bamboo', 12, false, 'E2EE'],
   ['grp_archive', '活动回顾', 'events', 'morning', 28, true, 'CLOUD'],
 ].map(([group_id, name, public_name, owner_username, member_count, publishing_paused, encryption_mode]) => ({
-  group_id, conversation_id: 'conv_' + group_id, name, description: '', public_name, join_approval: false,
+  group_id, conversation_id: 'conv_' + group_id, name, public_name, banned: false,
   publishing_paused, encryption_mode, owner_id: 'u_' + owner_username, owner_username, member_count,
 }));
 const nodeGroups = [
-  { group_id: 'grp_garden', conversation_id: 'conv_garden', name: '花园交流', description: '', public_name: 'garden',
-    join_approval: true, members_can_send: true, encryption_mode: 'E2EE', crypto_protocol: 'MLS_1',
+  { group_id: 'grp_garden', conversation_id: 'conv_garden', name: '花园交流', public_name: 'garden',
+    banned: false, publishing_paused: false, encryption_mode: 'E2EE', crypto_protocol: 'MLS_1',
     owner_id: 'u_bamboo', owner_username: 'bamboo', member_count: 8 },
 ];
-let nextRoomId = 1;
 
 function listRooms(rooms, search, after) {
   const query = search.trim().toLowerCase();
@@ -104,25 +103,14 @@ function listRooms(rooms, search, after) {
   return { items: matches.slice(0, 25).map(row => ({ ...row })), next_cursor: matches.length > 25 ? matches[24].group_id : null };
 }
 
-function createRoom(rooms, { name, description = '', owner_id }, permission, settings) {
-  const owner = nodeUsers.find(user => user.user_id === owner_id);
-  if (!owner) throw new ApiError(404);
-  if (!owner.account_enabled || !owner[permission]) throw new ApiError(403);
-  const id = 'demo' + nextRoomId++;
-  const room = { group_id: 'grp_' + id, conversation_id: 'conv_' + id, name, description, public_name: null,
-    join_approval: false, encryption_mode: 'E2EE', owner_id, owner_username: owner.username, member_count: 1, ...settings };
-  rooms.push(room);
-  return { ...room };
-}
-
 function updateRoom(rooms, id, changes) {
   const room = rooms.find(item => item.group_id === id);
   if (!room) throw new ApiError(404);
-  if (changes.public_name && [...nodeGroups, ...nodeChannels].some(item => item !== room && item.public_name === changes.public_name)) {
-    throw new ApiError(409);
+  if (!Object.keys(changes).length || Object.entries(changes).some(([key, value]) =>
+    !['publishing_paused', 'banned'].includes(key) || typeof value !== 'boolean')) {
+    throw new ApiError(400);
   }
   Object.assign(room, changes);
-  room.public_name ||= null;
   return { ...room };
 }
 
@@ -141,10 +129,8 @@ export const demoNodeAdmin = {
     return { ...user };
   },
   async groups(search, after) { return listRooms(nodeGroups, search, after); },
-  async createGroup(input) { return createRoom(nodeGroups, input, 'can_create_groups', { members_can_send: true, crypto_protocol: 'MLS_1' }); },
   async updateGroup(id, changes) { return updateRoom(nodeGroups, id, changes); },
   async channels(search, after) { return listRooms(nodeChannels, search, after); },
-  async createChannel(input) { return createRoom(nodeChannels, input, 'can_create_channels', { publishing_paused: false }); },
   async updateChannel(id, changes) { return updateRoom(nodeChannels, id, changes); },
   async calls() { return { calls_allowed: callsAllowed, media_configured: true, enabled: callsAllowed }; },
   async updateCalls(allowed) { callsAllowed = allowed; return this.calls(); },

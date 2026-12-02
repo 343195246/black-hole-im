@@ -81,6 +81,7 @@ const errors = {
   DEVICE_REVOKED: '当前设备已被撤销，请退出并重新登录。',
   DEVICE_NOT_VERIFIED: '请先验证设备。',
   NETWORK_UNAVAILABLE: '无法连接服务器，请检查服务器地址和网络。',
+  ROOM_BANNED: '此会话已被当前节点管理员封禁。',
   FIXTURE_SERVER_REQUIRED: '需要启用测试模式的本地服务器。',
   CRYPTO_NOT_CONFIGURED: '服务器与此客户端未协商到可用的加密协议。',
   REQUEST_INVALID: '请检查输入内容。',
@@ -783,6 +784,7 @@ function updateThreadSettings() {
 
 async function selectSection(section) {
   if (!Object.hasOwn(titles, section)) return;
+  pendingRoomEntry = undefined;
   const list = element('directory-list');
   const changed = section !== state.section;
   if (changed) {
@@ -876,6 +878,7 @@ async function refreshSection({ reuseSocial = false } = {}) {
       if (current !== state.view) return;
       if (contacts && revision === contactRevision) rememberContacts(contacts);
       state.conversationPage = result;
+      for (const item of result.items) applyConversationSettings(item);
       feedback('directory-feedback');
       renderConversations();
       return;
@@ -1001,6 +1004,7 @@ function renderConversations({ resetScroll = false } = {}) {
           const page = await call('list', { kind: 'conversations', pageToken: next });
           if (version !== state.view || source !== state.conversationPage) return;
           const restoreFocus = focusedMore && [more, document.body].includes(document.activeElement);
+          for (const item of page.items) applyConversationSettings(item);
           const merged = new Map([...items, ...page.items].map(item => [item.conversation_id, item]));
           state.conversationPage = { ...page, items: [...merged.values()] };
           renderConversations();
@@ -1038,10 +1042,12 @@ function updateSelectedConversation() {
 }
 
 function paintConversationRow(item, list) {
-  conversationSettings.set(item.conversation_id, { pinned: item.pinned, muted: item.muted });
   const label = conversationLabel(item);
-  const control = makeButton('', () => item.type === 'GROUP' && item.encryption_mode !== 'CLOUD' && item.crypto_protocol !== 'MLS_1'
-    ? openGroup(item.group_id, control) : openThread(item, label));
+  const control = makeButton('', () => {
+    if (roomIsBanned(item)) return showRoomBanned(item, true);
+    return item.type === 'GROUP' && item.encryption_mode !== 'CLOUD' && item.crypto_protocol !== 'MLS_1'
+      ? openGroup(item.group_id, control) : openThread(item, label);
+  });
   control.className = 'row conversation-row';
   control.dataset.conversationId = item.conversation_id;
   control.dataset.unread = String(item.unread_count > 0);
@@ -1051,6 +1057,8 @@ function paintConversationRow(item, list) {
     item.crypto_protocol === 'MLS_1' ? '加密聊天' : '秘密聊天（联调）') : item.type === 'CHANNEL' ? '频道' : '群聊';
   const details = node('p', 'meta conversation-meta');
   details.append(node('span', 'conversation-type', mode));
+  if (roomIsBanned(item)) details.append(node('span', 'conversation-state', '已封禁'));
+  else if (item.publishing_paused) details.append(node('span', 'conversation-state', '已暂停发布'));
   if (item.pinned) details.append(node('span', 'conversation-state', '已置顶'));
   if (item.muted) details.append(node('span', 'conversation-state', '免打扰'));
   identity.append(node('p', 'row-title', label), details);
@@ -1458,7 +1466,10 @@ async function loadGroupDirectoryPage(directory, kind, more = false) {
   try {
     const next = await readDirectoryPages(read, id, more ? new Map(page.items) : new Map(),
       more ? page.cursor : undefined, more ? 0 : page.items.size, current);
-    if (next && current()) Object.assign(page, next, { loaded: true });
+    if (next && current()) {
+      Object.assign(page, next, { loaded: true });
+      if (kind === 'rooms') for (const item of next.items.values()) applyConversationSettings(item);
+    }
   } catch (error) {
     if (current()) {
       page.error = operationError(error, '无法加载' + label + '，请重试。');
@@ -1526,6 +1537,7 @@ const groupSections = ['group-identity', 'group-chat-actions', 'group-invitation
   'group-topics-section', 'group-members-section', 'group-exit-actions'];
 let groupView;
 let roomThreadRevision = 0;
+let pendingRoomEntry;
 
 function operationError(error, fallback) {
   return error.message === 'NETWORK_UNAVAILABLE' ? '无法连接服务器，请检查网络后重试。'
@@ -1537,8 +1549,49 @@ function groupManager(group) {
 }
 
 function groupCanSend(group) {
-  if (group?.type === 'CHANNEL' && group.publishing_paused) return false;
+  if (group?.banned || group?.publishing_paused) return false;
   return groupManager(group) || group?.role === 'MEMBER' && group.type === 'GROUP' && group.members_can_send === true;
+}
+
+function roomIsBanned(room) {
+  return room.banned === true || conversationSettings.get(room.conversation_id)?.banned === true;
+}
+
+function showRoomAccessNotice(title, detail) {
+  element('room-access-title').textContent = title;
+  element('room-access-detail').textContent = detail;
+  const dialog = element('room-access-dialog');
+  if (!dialog.open && !element('account-disabled-dialog').open) dialog.showModal();
+}
+
+function roomAccessUnavailable() {
+  showRoomAccessNotice('暂时无法进入会话', '无法连接当前节点以确认会话状态，请联网后重试。');
+}
+
+function showRoomBanned(room, entering = false) {
+  const listed = state.conversationPage?.items.find(item => item.group_id === room.group_id)
+    ?? Array.from(groupDirectory?.rooms.items.values() ?? []).find(item => item.group_id === room.group_id);
+  const id = room.conversation_id ?? listed?.conversation_id;
+  if (id) conversationSettings.set(id, { ...conversationSettings.get(id), banned: true });
+  if (listed) listed.banned = true;
+  entering ||= pendingRoomEntry?.group_id === room.group_id || pendingRoomEntry?.parent?.group_id === room.group_id;
+  if (entering) pendingRoomEntry = undefined;
+  if (groupCurrent(groupView) && groupView.id === room.group_id) {
+    closeGroupPrompts();
+    groupDialog.close();
+  }
+  if (state.selected && (entering || state.selected.group_id === room.group_id || state.selected.parent?.group_id === room.group_id)) {
+    closeGroupPrompts();
+    if (element('trust-dialog').open) element('trust-dialog').close();
+    closeMediaViewer();
+    releaseVoiceMessage();
+    leaveRoomThread();
+    updateSelectedConversation();
+  }
+  if (state.section === 'conversations') renderConversations();
+  else if (state.section === 'groups' && groupDirectory) renderGroupDirectoryPage(groupDirectory, 'rooms');
+  const kind = (room.type ?? listed?.type) === 'CHANNEL' ? '频道' : '群组';
+  showRoomAccessNotice(kind + '已封禁', '此' + kind + '已被当前节点管理员封禁，暂时无法进入。');
 }
 
 function groupCurrent(view, revision = view?.revision) {
@@ -1559,6 +1612,7 @@ function resetGroupControls() {
 }
 
 function openGroup(groupId, opener = document.activeElement) {
+  pendingRoomEntry = undefined;
   closeMediaViewer();
   const view = {
     id: groupId, account: state.account, navigation: directoryNavigation, opener, revision: 0,
@@ -1585,6 +1639,7 @@ async function loadGroupDetails(view) {
   try {
     const detail = await call('groupDetails', view.id);
     if (!groupCurrent(view, revision)) return;
+    if (detail.banned) return showRoomBanned(detail);
     if (!Object.hasOwn(groupRoles, detail.role)) {
       element('group-state').textContent = '你的群成员资格已变更。';
       if (state.selected?.group_id === view.id) leaveRoomThread();
@@ -1651,6 +1706,11 @@ async function loadGroupDetails(view) {
     if (groupReady(view, revision)) groupDialog.scrollTop = view.scrollTop;
   } catch (error) {
     if (!groupCurrent(view, revision)) return;
+    if (error.message === 'ROOM_BANNED') return showRoomBanned(view.detail ?? { group_id: view.id });
+    if (error.message === 'NETWORK_UNAVAILABLE' && !view.detail) {
+      groupDialog.close();
+      return roomAccessUnavailable();
+    }
     const gone = error.message === 'RESOURCE_NOT_FOUND' && (view.detail || state.selected?.group_id === view.id);
     element('group-state').textContent = gone ? '你当前无法查看此群资料。' : '无法加载群资料。';
     feedback('group-feedback', operationError(error, '请重试。'), true);
@@ -1924,7 +1984,40 @@ function renderGroupMember(list, view, group, member) {
   entry.tabIndex = -1;
 }
 
+async function checkRoomEntry(conversation) {
+  const account = state.account;
+  const entry = pendingRoomEntry = { ...conversation };
+  const current = () => pendingRoomEntry === entry && state.account === account;
+  const parent = conversation.parent;
+  const rooms = parent?.group_id && parent.group_id !== conversation.group_id ? [parent, conversation] : [conversation];
+  try {
+    for (const room of rooms) {
+      if (roomIsBanned(room)) return showRoomBanned(room, true);
+      let detail;
+      try {
+        detail = await call('groupDetails', { groupId: room.group_id, conversationId: room.conversation_id });
+      } catch (error) {
+        if (!current()) return;
+        if (error.message === 'ROOM_BANNED') return showRoomBanned(room, true);
+        if (error.message === 'NETWORK_UNAVAILABLE') return roomAccessUnavailable();
+        throw error;
+      }
+      if (!current()) return;
+      if (detail.banned || roomIsBanned(room)) return showRoomBanned(room, true);
+      if (!Object.hasOwn(groupRoles, detail.role)) throw new Error('RESOURCE_NOT_FOUND');
+      if (room === conversation) return { ...conversation, ...detail, can_send: groupCanSend(detail) };
+    }
+  } finally {
+    if (pendingRoomEntry === entry) pendingRoomEntry = undefined;
+  }
+}
+
 async function openThread(conversation, label) {
+  pendingRoomEntry = undefined;
+  if (conversation.group_id) {
+    conversation = await checkRoomEntry(conversation);
+    if (!conversation) return;
+  }
   closeMediaViewer();
   const workspace = element('workspace');
   element('back').setAttribute('aria-label', '返回' + titles[state.section]);
@@ -1994,15 +2087,16 @@ function updateThreadRoom() {
   const encrypted = state.mode.mls && conversation?.crypto_protocol === 'MLS_1';
   element('verify-members').hidden = !encrypted;
   element('composer').hidden = !(encrypted || state.mode.fixtures || (state.mode.signedDevices && conversation?.encryption_mode === 'CLOUD')) || !conversation ||
-    (conversation.type !== 'DIRECT' && (!encrypted && conversation.encryption_mode !== 'CLOUD' || !conversation.can_send || conversation.roomPermissionsPending));
+    (conversation.type !== 'DIRECT' && (!encrypted && conversation.encryption_mode !== 'CLOUD' || !conversation.can_send ||
+      conversation.publishing_paused || conversation.banned || conversation.roomPermissionsPending));
   sendingAllowed = !element('composer').hidden;
   const blocked = element('composer-blocked');
   blocked.hidden = !conversation || sendingAllowed;
   if (!blocked.hidden) {
     blocked.textContent = conversation.roomPermissionsPending ? '正在核对会话权限…' :
+      conversation.publishing_paused ? (conversation.type === 'CHANNEL' ? '此频道已暂停发布。' : '此群组已暂停发布。') :
       !(state.mode.fixtures || state.mode.signedDevices) ? '此版本未启用消息发送。' :
       !state.mode.fixtures && !encrypted && conversation.encryption_mode === 'E2EE' ? '此设备尚未配置会话加密协议。' :
-      conversation.type === 'CHANNEL' && conversation.publishing_paused ? '此频道已暂停发布。' :
       conversation.type === 'CHANNEL' ? '你可以阅读此频道的消息。' : '当前无法在此会话发送消息。';
   }
   if (!sendingAllowed && !conversation?.roomPermissionsPending) clearVoiceComposer();
@@ -2146,6 +2240,7 @@ async function loadHistory(older, background) {
     }
   } catch (error) {
     if (generation !== state.historyView) return;
+    if (error.message === 'ROOM_BANNED' && state.selected.group_id) return showRoomBanned(state.selected);
     if (['RESOURCE_NOT_FOUND', 'FORBIDDEN'].includes(error.message)) {
       state.messages.clear();
       state.before = null;
@@ -2935,7 +3030,17 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
         }, 'thread-feedback'));
         if (state.selected.type === 'CHANNEL' && state.selected.discussion_group_id) footer.prepend(makeButton('评论', async () => {
           const parent = { ...state.selected, label: element('thread-title').textContent };
-          const room = await call('room', { operation: 'discussion', target: entry.message_id });
+          let room;
+          try {
+            room = await call('room', { operation: 'discussion', target: entry.message_id });
+          } catch (error) {
+            if (error.message !== 'ROOM_BANNED') throw error;
+            if (generation === state.historyView) {
+              await refreshRoomThread(parent.group_id);
+              if (generation === state.historyView) showRoomBanned({ type: 'GROUP', group_id: parent.discussion_group_id }, true);
+            }
+            return;
+          }
           if (state.historyView === generation) await openThread({ ...room, parent, reply_to: entry.message_id }, `${parent.label} · 评论`);
         }, 'thread-feedback'));
         const pinned = state.selected.pinned_message_id === entry.message_id;
@@ -2945,11 +3050,11 @@ function renderTimeline(scrollTop, followLatest = false, anchor = null) {
           await call('room', { operation: 'pin', target: thread.group_id, body: { message_id: pinned ? '' : entry.message_id } });
           if (state.selected === thread) await refreshRoomThread(thread.group_id);
         }, 'thread-feedback'));
-        if (manager && state.selected.type === 'CHANNEL' && !attachment) actions.append(makeButton('编辑帖子', async () => {
+        if (manager && sendingAllowed && state.selected.type === 'CHANNEL' && !attachment) actions.append(makeButton('编辑帖子', async () => {
           const thread = state.selected;
           const value = await roomInput('编辑帖子', content);
           if (value?.trim() && state.historyView === generation && state.selected === thread &&
-              !thread.roomPermissionsPending && groupManager(thread)) {
+              !thread.roomPermissionsPending && sendingAllowed && groupManager(thread)) {
             await call('room', { operation: 'edit', target: entry.message_id, body: { content: value.trim() } });
           }
         }, 'thread-feedback'));
@@ -3118,7 +3223,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
     } else if (item.event === 'group.updated' || item.event === 'group_invite.updated') {
       directoryChanged ||= ['conversations', 'groups'].includes(state.section);
-      if (item.event === 'group.updated') roomsChanged.set(data.group_id, data.visible !== false);
+      if (item.event === 'group.updated') roomsChanged.set(data.group_id, data);
     } else if (['contact.updated', 'friend_request.updated', 'block.updated'].includes(item.event)) {
       updateSocialRelationship(item.event, data);
       socialChanged = true;
@@ -3127,7 +3232,7 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
       directoryChanged ||= state.section === 'devices';
     }
   }
-  for (const [id, visible] of roomsChanged) handleGroupUpdate(id, visible);
+  for (const [id, data] of roomsChanged) handleGroupUpdate(id, data.visible !== false, data.banned);
   if (changed && state.selected) paintHistory(atBottom);
   if (read && state.selected && !state.selected.topic_id && !state.selected.reply_to && document.hasFocus() && atBottom &&
       (!state.latestRead || BigInt(read) > BigInt(state.latestRead))) {
@@ -3144,13 +3249,22 @@ window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
 function applyConversationSettings(data) {
   if (!data?.conversation_id) return;
   const settings = { ...conversationSettings.get(data.conversation_id) };
-  for (const key of ['pinned', 'muted']) {
+  for (const key of ['pinned', 'muted', 'banned', 'publishing_paused', 'can_send']) {
     if (typeof data[key] === 'boolean') settings[key] = data[key];
   }
   conversationSettings.set(data.conversation_id, settings);
+  const listed = state.conversationPage?.items.find(item => item.conversation_id === data.conversation_id);
+  const groupRow = groupDirectory?.rooms.items.get(data.conversation_id);
+  if (listed) Object.assign(listed, settings);
+  if (groupRow) Object.assign(groupRow, settings);
+  if (data.banned && data.group_id && [state.selected, state.selected?.parent, pendingRoomEntry, pendingRoomEntry?.parent,
+    groupCurrent(groupView) && { group_id: groupView.id }].some(room => room?.group_id === data.group_id)) {
+    return showRoomBanned(data);
+  }
   if (state.selected?.conversation_id === data.conversation_id) {
     Object.assign(state.selected, settings);
     updateThreadSettings();
+    updateThreadRoom();
   }
 }
 
@@ -3172,9 +3286,15 @@ function closeGroupPrompts() {
   for (const id of ['room-input', 'confirm-dialog']) if (element(id).open) element(id).close();
 }
 
-function handleGroupUpdate(groupId, visible) {
+function handleGroupUpdate(groupId, visible, banned = false) {
   if (mentionCache?.group === groupId) mentionCache = undefined;
   const view = groupView;
+  if (banned) {
+    const room = [state.selected, state.selected?.parent, pendingRoomEntry, pendingRoomEntry?.parent,
+      groupCurrent(view) && (view.detail ?? { group_id: view.id })].find(item => item?.group_id === groupId);
+    if (room) showRoomBanned(room);
+    return;
+  }
   if (groupCurrent(view) && view.id === groupId) {
     if (visible) void loadGroupDetails(view);
     else {
@@ -3206,9 +3326,10 @@ async function refreshRoomThread(groupId, revalidate = false) {
   let detail;
   try {
     selected.roomPermissionsLoading = true;
-    detail = await call('groupDetails', groupId);
+    detail = await call('groupDetails', { groupId, conversationId: selected.conversation_id });
   } catch (error) {
     if (!current()) return;
+    if (error.message === 'ROOM_BANNED') return showRoomBanned(selected);
     if (error.message === 'RESOURCE_NOT_FOUND') leaveRoomThread();
     else if (selected.roomPermissionsPending) {
       element('composer-blocked').textContent = '无法核对会话权限，请打开会话资料后重试。';
@@ -3219,6 +3340,7 @@ async function refreshRoomThread(groupId, revalidate = false) {
     if (current()) selected.roomPermissionsLoading = false;
   }
   if (!current()) return;
+  if (detail.banned) return showRoomBanned(detail);
   if (!Object.hasOwn(groupRoles, detail.role)) {
     leaveRoomThread();
     return;
@@ -3854,12 +3976,10 @@ click('thread-parent', 'thread-feedback', async () => {
   const account = state.account;
   const current = () => state.account === account && state.selected === thread && thread.parent === parent;
   try {
-    const detail = await call('groupDetails', parent.group_id);
-    if (!current()) return;
-    if (!Object.hasOwn(groupRoles, detail.role)) throw new Error('RESOURCE_NOT_FOUND');
-    await openThread({ ...parent, ...detail, can_send: groupCanSend(detail) }, parent.label);
+    await openThread(parent, parent.label);
   } catch (error) {
     if (!current()) return;
+    if (error.message === 'ROOM_BANNED') return showRoomBanned(parent, true);
     if (error.message !== 'RESOURCE_NOT_FOUND') throw error;
     thread.parent = undefined;
     updateThreadRoom();
@@ -4064,6 +4184,7 @@ for (const field of ['pinned', 'muted']) {
   });
 }
 click('back', 'thread-feedback', async () => {
+  pendingRoomEntry = undefined;
   closeMediaViewer();
   clearVoiceComposer();
   releaseVoiceMessage();

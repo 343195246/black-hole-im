@@ -58,8 +58,8 @@
 | --- | --- |
 | [私有实例与账号](../../tests/integration/self-hosted.test.mjs) | 公开、持钥连接和邀请码，REST、WebSocket、已批准设备和媒体入口 |
 | [节点管理](../../tests/integration/node-admin.test.mjs) | 两个后端共用测试库时分别管理账号和通话，验证管理员会话、同源及 CSRF 校验、账号停用、单项建房权限和关闭本节点的通话 |
-| [节点频道管理](../../tests/integration/node-admin.test.mjs) | 管理员代建加密频道、公开名与加入审批、搜索分页、暂停及恢复发布，同名频道在两个节点互不影响 |
-| [节点群组管理与账号归档](../../tests/integration/node-admin.test.mjs) | 普通群组管理、成员发言权限与跨节点隔离。当前账号与归档清单分别可查，归档账号无法登录，普通停用账号仍可管理 |
+| [节点群组与频道管理](../../tests/integration/node-admin.test.mjs) | 两种会话均可单独暂停发布或封禁，组合状态可独立恢复，操作仅作用于当前节点。客户端点击已封禁会话应弹出提示并禁止进入，暂停发布仍可阅读历史。 |
+| [账号归档](../../tests/integration/node-admin.test.mjs) | 当前账号与归档清单分别可查，归档账号无法登录，普通停用账号仍可管理。 |
 | 账号停用提示 | 登录停用账号时可以看到原因。账号在桌面端、移动端在线期间被停用时，客户端弹出提示，用户确认后返回同一节点登录页。恢复账号后可重新登录，其他节点的会话可继续使用 |
 | [通话关停与媒体清理](../../tests/integration/call-policy-media.test.mjs) | 已发媒体令牌停止准入，媒体控制面删除失败后跨服务重启重试，其他节点房间保留 |
 | [MLS 跨设备回归](../../tests/integration/mls.test.mjs) | 三类会话与 OpenAPI 响应、单条消息损坏、成员提交验证、分批领取和重启恢复 |
