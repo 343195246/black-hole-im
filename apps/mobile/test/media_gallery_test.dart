@@ -7,6 +7,7 @@ import 'package:black_hole_im/api/fixture_attachment.dart';
 import 'package:black_hole_im/api/fixture_video_source.dart';
 import 'package:black_hole_im/api/im_api.dart';
 import 'package:black_hole_im/attachment_message.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart' show VideoProgressIndicator;
@@ -25,19 +26,30 @@ class _Source implements FixtureVideoSource {
 }
 
 class _GalleryApi extends ImApi {
-  _GalleryApi()
+  _GalleryApi({this.retryFailures = 1})
     : super(baseUri: Uri.parse('https://example.invalid'), allowFixture: false);
   final calls = <String>[];
-  bool failOnce = true;
+  final evicted = <String>[];
+  int retryFailures;
   final delayed = Completer<Uint8List>();
   final delayedVideo = Completer<FixtureVideoSource>();
-  final video = _Source();
+  final sources = <_Source>[];
+  _Source get video => sources.last;
+  @override
+  Future<void> removeCachedAttachment(
+    Session session,
+    FixtureAttachment item,
+  ) async {
+    evicted.add(item.id);
+  }
+
   @override
   Future<FixtureVideoSource> openFixtureVideo(
     Session session,
     FixtureAttachment item,
   ) async {
     calls.add(item.id);
+    sources.add(_Source());
     if (item.id == 'late-clip') return delayedVideo.future;
     return video;
   }
@@ -52,39 +64,51 @@ class _GalleryApi extends ImApi {
   }) async {
     calls.add(item.id);
     if (item.id == 'delayed') return delayed.future;
-    if (item.id == 'retry' && failOnce) {
-      failOnce = false;
+    if (item.id == 'retry' && retryFailures > 0) {
+      retryFailures--;
       throw const ImApiError('ATTACHMENT_NOT_READY');
+    }
+    if (item.id == 'corrupt' && !evicted.contains(item.id)) {
+      return Uint8List.fromList([0, 1, 2, 3]);
     }
     return _image;
   }
 }
 
 class _Player extends VideoPlayerPlatform {
+  _Player({this.failFirstPlay = false});
+  bool failFirstPlay;
   bool released = false;
   bool playing = false;
   Duration position = Duration.zero;
-  final events = StreamController<VideoEvent>();
+  int playersCreated = 0;
   @override
   Future<void> init() async {}
   @override
-  Future<int> createWithOptions(VideoCreationOptions options) async => 1;
+  Future<int> createWithOptions(VideoCreationOptions options) async =>
+      ++playersCreated;
   @override
   Stream<VideoEvent> videoEventsFor(int playerId) {
-    events.add(
+    return Stream.value(
       VideoEvent(
         eventType: VideoEventType.initialized,
         duration: const Duration(seconds: 20),
         size: const Size(200, 100),
       ),
     );
-    return events.stream;
   }
 
   @override
   Future<void> dispose(int playerId) async => released = true;
   @override
-  Future<void> play(int playerId) async => playing = true;
+  Future<void> play(int playerId) async {
+    if (failFirstPlay) {
+      failFirstPlay = false;
+      throw PlatformException(code: 'PLAYBACK_FAILED');
+    }
+    playing = true;
+  }
+
   @override
   Future<void> pause(int playerId) async => playing = false;
   @override
@@ -119,6 +143,7 @@ MediaGalleryItem _entry(
     [],
     [],
     chunkedVideo: video,
+    cacheKey: 'conversation|message|$id',
   ),
   allowDownload: download,
 );
@@ -162,6 +187,24 @@ Future<void> _swipe(WidgetTester tester, double dx) async {
   await tester.pump();
 }
 
+Future<void> _pumpUntil(WidgetTester tester, bool Function() ready) async {
+  // The image codec and the video player's event-stream disposal run outside
+  // the widget test's virtual clock.
+  for (var frame = 0; frame < 40 && !ready(); frame++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+}
+
+void _expectFailure(String file) {
+  expect(find.text(file).hitTestable(), findsOneWidget);
+  expect(find.text('2 / 3').hitTestable(), findsOneWidget);
+  expect(find.text('加载失败').hitTestable(), findsOneWidget);
+  expect(find.text('重试').hitTestable(), findsOneWidget);
+}
+
 void main() {
   testWidgets(
     'a stalled video opens no player after swiping to the next image',
@@ -184,21 +227,34 @@ void main() {
   );
 
   testWidgets(
-    'failed or pending image can retry or page on, and a late response cannot replace the current page',
+    'failed retries stay on the same image until a successful retry restores paging and zoom',
     (tester) async {
-      final api = _GalleryApi();
+      final api = _GalleryApi(retryFailures: 2);
       addTearDown(api.close);
       await _open(tester, api, [
         _entry('first'),
         _entry('retry', download: false),
         _entry('delayed'),
       ], 1);
-      expect(find.text('2 / 3'), findsOneWidget);
-      expect(find.text('重新加载'), findsOneWidget);
+      await _swipe(tester, 180);
+      _expectFailure('retry.png');
       expect(find.byTooltip('保存媒体'), findsNothing);
       expect(api.calls, ['retry']);
-      await tester.tap(find.text('重新加载'));
+      final retry = find.text('重试').hitTestable();
+      await tester.drag(retry, const Offset(160, 0));
       await tester.pumpAndSettle();
+      _expectFailure('retry.png');
+      expect(api.calls, ['retry']);
+      final tap = await tester.startGesture(tester.getCenter(retry));
+      await tap.moveBy(const Offset(4, 2));
+      await tap.up();
+      await tester.pumpAndSettle();
+      _expectFailure('retry.png');
+      expect(api.calls, ['retry', 'retry']);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(api.calls, ['retry', 'retry', 'retry']);
+      expect(api.evicted, isEmpty);
       final image = find.byType(InteractiveViewer);
       expect(image, findsOneWidget);
       final transform = tester
@@ -230,6 +286,73 @@ void main() {
       await tester.drag(find.byType(InteractiveViewer), const Offset(0, 130));
       await tester.pumpAndSettle();
       expect(find.text('打开'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'an undecodable original can retry without leaving its album position',
+    (tester) async {
+      final api = _GalleryApi();
+      addTearDown(api.close);
+      await _open(tester, api, [
+        _entry('first'),
+        _entry('corrupt'),
+        _entry('after'),
+      ], 1);
+      final retry = find.text('重试').hitTestable();
+      await _pumpUntil(tester, () => retry.evaluate().isNotEmpty);
+      _expectFailure('corrupt.png');
+      await _swipe(tester, 190);
+      _expectFailure('corrupt.png');
+      await tester.tap(retry);
+      final decoded = find.byWidgetPredicate(
+        (w) => w is RawImage && w.image != null,
+      );
+      await _pumpUntil(tester, () => decoded.evaluate().isNotEmpty);
+      expect(decoded, findsOneWidget);
+      expect(find.text('加载失败'), findsNothing);
+      expect(find.text('corrupt.png').hitTestable(), findsOneWidget);
+      expect(api.calls, ['corrupt', 'corrupt']);
+      expect(api.evicted, ['corrupt']);
+      await _swipe(tester, 190);
+      expect(find.text('first.png').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a video play failure retries the selected clip with a fresh player and restores paging',
+    (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final player = _Player(failFirstPlay: true);
+      VideoPlayerPlatform.instance = player;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final api = _GalleryApi();
+      addTearDown(api.close);
+      await _open(tester, api, [
+        _entry('first'),
+        _entry('clip', video: true),
+        _entry('after'),
+      ], 1);
+      final retry = find.text('重试').hitTestable();
+      await _pumpUntil(tester, () => retry.evaluate().isNotEmpty);
+      _expectFailure('clip.mp4');
+      await _swipe(tester, 190);
+      _expectFailure('clip.mp4');
+      await tester.tap(retry);
+      await _pumpUntil(tester, () => player.playing);
+      expect(player.playing, isTrue);
+      expect(player.playersCreated, 2);
+      expect(api.calls, ['clip', 'clip']);
+      expect(api.evicted, isEmpty);
+      expect(api.sources.first.closed, isTrue);
+      expect(find.text('加载失败'), findsNothing);
+      expect(find.text('clip.mp4').hitTestable(), findsOneWidget);
+      await _swipe(tester, 190);
+      expect(find.text('first.png').hitTestable(), findsOneWidget);
+      await _pumpUntil(tester, () => api.video.closed);
+      expect(api.video.closed, isTrue);
       expect(tester.takeException(), isNull);
     },
   );

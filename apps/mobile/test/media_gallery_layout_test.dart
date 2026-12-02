@@ -98,6 +98,7 @@ Future<GlobalKey> _open(
   _LayoutApi api, {
   Uint8List? poster,
   Size viewport = const Size(390, 800),
+  List<String> ids = const ['first', 'second'],
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = viewport;
@@ -116,7 +117,7 @@ Future<GlobalKey> _open(
               onPressed: () => showMediaGallery(
                 context,
                 items: [
-                  for (final id in ['first', 'second'])
+                  for (final id in ids)
                     (
                       attachment: FixtureAttachment(
                         id,
@@ -276,11 +277,15 @@ void main() {
   );
 
   testWidgets(
-    'a missing cover stays navigable after a failed original request',
+    'a failed incoming photo stays selected on a back swipe and can advance to the next photo',
     (tester) async {
       final api = _LayoutApi();
       addTearDown(api.close);
-      final key = await _open(tester, api);
+      final key = await _open(
+        tester,
+        api,
+        ids: const ['first', 'second', 'third'],
+      );
       await tester.dragFrom(const Offset(330, 400), const Offset(-220, 0));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 220));
@@ -289,12 +294,31 @@ void main() {
       expect((await _frame(tester, key)).previous, isFalse);
       api.delayed.completeError(const ImApiError('ATTACHMENT_NOT_READY'));
       await tester.pumpAndSettle();
-      expect(find.text('重新加载'), findsOneWidget);
-      await tester.dragFrom(const Offset(80, 400), const Offset(220, 0));
+      final backSwipe = await tester.startGesture(const Offset(80, 400));
+      await backSwipe.moveBy(const Offset(220, 0));
+      await tester.pump();
+      expect(
+        (await _frame(tester, key)).previous,
+        isFalse,
+        reason: 'dragging on a failure must not expose the previous image',
+      );
+      await backSwipe.up();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 220));
       await tester.pump();
-      expect(find.text('first.png'), findsOneWidget);
+      expect(find.text('second.png').hitTestable(), findsOneWidget);
+      expect(find.text('2 / 3').hitTestable(), findsOneWidget);
+      expect(find.text('加载失败').hitTestable(), findsOneWidget);
+      expect(find.text('重试').hitTestable(), findsOneWidget);
+      expect(api.loads, ['first', 'second']);
+      expect((await _frame(tester, key)).previous, isFalse);
+      await tester.dragFrom(const Offset(330, 400), const Offset(-220, 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.pump();
+      expect(find.text('third.png').hitTestable(), findsOneWidget);
+      expect(find.text('3 / 3').hitTestable(), findsOneWidget);
+      expect(api.loads, ['first', 'second', 'third']);
       expect(tester.takeException(), isNull);
     },
   );

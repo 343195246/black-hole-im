@@ -38,7 +38,7 @@ class _PreviewApi extends ImApi {
 void main() {
   const session = Session('token', 'dev', DeviceStatus.active);
   final png = base64Decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXsQAAAAASUVORK5CYII=',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
   );
   testWidgets(
     'nine mixed previews fit in three rows and protected images open without a save action',

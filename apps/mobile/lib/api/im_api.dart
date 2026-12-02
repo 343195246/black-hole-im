@@ -1793,6 +1793,16 @@ class ImApi {
     await _attachmentTicket(session, attachment);
   }
 
+  Future<void> removeCachedAttachment(
+    Session session,
+    FixtureAttachment attachment,
+  ) async {
+    final key = attachment.cacheKey;
+    if (key == null || !hasCachedSession(session)) return;
+    _cacheEpoch++;
+    await _cacheAccess((cache) => cache.removeMedia(_cacheOwner(session), key));
+  }
+
   Future<JsonObject> _attachmentTicket(
     Session session,
     FixtureAttachment attachment, {
@@ -1802,15 +1812,8 @@ class ImApi {
       if (!signedDevices) await requireFixtureServer();
       return await _mediaTicket(session, attachment.id, export: export);
     } on ImApiError catch (error) {
-      final key = attachment.cacheKey;
-      if (!export &&
-          key != null &&
-          hasCachedSession(session) &&
-          (error.status == 403 || error.status == 404)) {
-        _cacheEpoch++;
-        await _cacheAccess(
-          (cache) => cache.removeMedia(_cacheOwner(session), key),
-        );
+      if (!export && (error.status == 403 || error.status == 404)) {
+        await removeCachedAttachment(session, attachment);
       }
       rethrow;
     }

@@ -597,32 +597,34 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     await _load(save: false);
   }
 
-  Future<void> _retryGalleryPreview() async {
-    if (_busy) return;
-    final video = _video;
-    final directory = _videoDirectory;
-    final source = _videoSource;
-    setState(() {
-      _image = null;
-      _video = null;
-      _videoDirectory = null;
-      _videoSource = null;
-    });
-    await _disposeVideo(video, directory, source);
-    if (mounted) await _load(save: false);
-  }
-
   Future<void> _load({
     required bool save,
+    bool retry = false,
     ValueChanged<String>? onFailure,
   }) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _percent = null;
-      _failure = null;
+      if (!save || widget._gallery == null) _failure = null;
     });
     try {
+      if (retry) {
+        final unreadableImage = _image != null;
+        final video = _video;
+        final directory = _videoDirectory;
+        final source = _videoSource;
+        _image = null;
+        _thumbnail = null;
+        _video = null;
+        _videoDirectory = null;
+        _videoSource = null;
+        if (unreadableImage) {
+          await widget.api.removeCachedAttachment(widget.session, _item);
+        }
+        await _disposeVideo(video, directory, source);
+        if (!mounted || !_viewing) return;
+      }
       if (!save && _item.isVideo) {
         if (_cancelVideoLoad?.isCompleted == true) await _preparingVideo;
         if (mounted) await _prepareVideo(userInitiated: true);
@@ -700,13 +702,22 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       if (!mounted) return;
       final route = MaterialPageRoute<void>(
         fullscreenDialog: true,
-        builder: (_) => _MediaViewer(
-          name: _item.name,
-          image: _image,
-          video: video,
-          save: widget.allowDownload
-              ? (onFailure) => _load(save: true, onFailure: onFailure)
-              : null,
+        builder: (_) => StatefulBuilder(
+          builder: (routeContext, refresh) => _MediaViewer(
+            name: _item.name,
+            image: _image,
+            video: _video,
+            loadFailure: _failure,
+            retry: () async {
+              final request = _load(save: false, retry: true);
+              refresh(() {});
+              await request;
+              if (routeContext.mounted) refresh(() {});
+            },
+            save: widget.allowDownload
+                ? (onFailure) => _load(save: true, onFailure: onFailure)
+                : null,
+          ),
         ),
       );
       await Navigator.of(context).push<void>(route);
@@ -918,7 +929,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         gallery: gallery,
         progress: _percent,
         loadFailure: _failure,
-        retry: _retryGalleryPreview,
+        retry: () => _load(save: false, retry: true),
       );
     }
     final colors = Theme.of(context).colorScheme;
@@ -1071,7 +1082,7 @@ class _MediaViewer extends StatefulWidget {
     this.gallery,
     this.progress,
     this.loadFailure,
-    this.retry,
+    required this.retry,
   });
 
   final String name;
@@ -1084,7 +1095,7 @@ class _MediaViewer extends StatefulWidget {
   final _MediaGalleryState? gallery;
   final int? progress;
   final String? loadFailure;
-  final VoidCallback? retry;
+  final Future<void> Function() retry;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -1097,6 +1108,14 @@ class _MediaViewerState extends State<_MediaViewer> {
   bool _paging = false;
   bool _saving = false;
   String? _failure;
+  String? _renderFailure;
+  bool _retrying = false;
+
+  bool get _allowPrevious =>
+      widget.loadFailure == null &&
+      _renderFailure == null &&
+      widget.video?.value.hasError != true &&
+      !_retrying;
 
   @override
   void initState() {
@@ -1107,6 +1126,9 @@ class _MediaViewerState extends State<_MediaViewer> {
   @override
   void didUpdateWidget(_MediaViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.image != widget.image || oldWidget.video != widget.video) {
+      _renderFailure = null;
+    }
     if (widget.video != oldWidget.video && widget.video != null) {
       unawaited(_play(widget.video!));
     }
@@ -1118,7 +1140,7 @@ class _MediaViewerState extends State<_MediaViewer> {
       if (mounted && widget.video == video) await video.play();
     } on Exception {
       if (mounted && widget.video == video) {
-        setState(() => _failure = '无法播放视频，请重试。');
+        setState(() => _renderFailure = '视频未能开始播放。');
       }
     }
   }
@@ -1146,6 +1168,20 @@ class _MediaViewerState extends State<_MediaViewer> {
     }
   }
 
+  Future<void> _retry() async {
+    if (_retrying || _saving) return;
+    setState(() {
+      _retrying = true;
+      _renderFailure = null;
+    });
+    _transform.value = _transform.value.clone()..setIdentity();
+    try {
+      await widget.retry();
+    } finally {
+      if (mounted) setState(() => _retrying = false);
+    }
+  }
+
   void _pointerDown(PointerDownEvent event) {
     _pointers.add(event.pointer);
     if (_pointers.length > 1 && _paging) {
@@ -1162,10 +1198,11 @@ class _MediaViewerState extends State<_MediaViewer> {
     final start = _dragStart;
     if (start == null || widget.gallery == null) return;
     final drag = event.position - start;
-    if (!_paging && drag.dx.abs() > 12 && drag.dx.abs() > 1.3 * drag.dy.abs()) {
+    final dx = _allowPrevious ? drag.dx : math.min(0.0, drag.dx);
+    if (!_paging && dx.abs() > 12 && dx.abs() > 1.3 * drag.dy.abs()) {
       _paging = true;
     }
-    if (_paging) widget.gallery!.drag(drag.dx);
+    if (_paging) widget.gallery!.drag(dx);
   }
 
   void _pointerUp(PointerUpEvent event) {
@@ -1177,10 +1214,9 @@ class _MediaViewerState extends State<_MediaViewer> {
     if (_paging) {
       _paging = false;
       final threshold = math.min(64.0, MediaQuery.sizeOf(context).width * .14);
+      final dx = _allowPrevious ? drag.dx : math.min(0.0, drag.dx);
       unawaited(
-        widget.gallery?.settle(
-          drag.dx.abs() < threshold ? 0 : (drag.dx < 0 ? 1 : -1),
-        ),
+        widget.gallery?.settle(dx.abs() < threshold ? 0 : (dx < 0 ? 1 : -1)),
       );
     } else if (drag.dy > 80 && drag.dy > 1.5 * drag.dx.abs()) {
       Navigator.of(context).maybePop();
@@ -1202,19 +1238,50 @@ class _MediaViewerState extends State<_MediaViewer> {
   );
 
   Widget _loadError(String message) => Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(message, style: const TextStyle(color: Colors.white)),
-        if (widget.retry != null)
-          TextButton(
-            onPressed: widget.retry,
-            style: TextButton.styleFrom(foregroundColor: Colors.white),
-            child: const Text('重新加载'),
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              '加载失败',
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(color: Colors.white),
+            ),
           ),
-      ],
+          const SizedBox(height: 6),
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white70),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: _retrying || _saving ? null : _retry,
+            icon: const Icon(Icons.refresh),
+            label: const Text('重试'),
+          ),
+        ],
+      ),
     ),
   );
+
+  Widget _rendererError(Object source, String message) {
+    // Codec and player errors can arrive during build. Promote the failure
+    // out of the zoom/player surface and ignore notifications from old media.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          (identical(widget.image, source) ||
+              identical(widget.video, source)) &&
+          _renderFailure != message) {
+        _transform.value = _transform.value.clone()..setIdentity();
+        setState(() => _renderFailure = message);
+      }
+    });
+    return ColoredBox(color: Colors.black, child: _loadError(message));
+  }
 
   String _playbackTime(Duration time) {
     final minutes = time.inMinutes.remainder(60).toString().padLeft(2, '0');
@@ -1245,10 +1312,10 @@ class _MediaViewerState extends State<_MediaViewer> {
   }
 
   Widget _mediaContent() {
-    if (widget.video case final video?) return _player(video);
-    if (widget.loadFailure case final error?) {
+    if ((widget.loadFailure ?? _renderFailure) case final error?) {
       return _gestureSurface(_loadError(error));
     }
+    if (widget.video case final video?) return _player(video);
     final image = widget.image;
     final poster = widget.poster;
     return _gestureSurface(
@@ -1291,10 +1358,7 @@ class _MediaViewerState extends State<_MediaViewer> {
                   // Transparent originals must replace the cover as well.
                   return ColoredBox(color: Colors.black, child: child);
                 },
-                errorBuilder: (_, _, _) => ColoredBox(
-                  color: Colors.black,
-                  child: _loadError('无法预览该图片。'),
-                ),
+                errorBuilder: (_, _, _) => _rendererError(image, '无法解码这张图片。'),
               ),
           ],
         ),
@@ -1327,7 +1391,9 @@ class _MediaViewerState extends State<_MediaViewer> {
               onIncrease: index + 1 < gallery.count
                   ? () => gallery.settle(1)
                   : null,
-              onDecrease: index > 0 ? () => gallery.settle(-1) : null,
+              onDecrease: index > 0 && _allowPrevious
+                  ? () => gallery.settle(-1)
+                  : null,
               child: ExcludeSemantics(
                 child: Center(
                   child: Padding(
@@ -1379,7 +1445,7 @@ class _MediaViewerState extends State<_MediaViewer> {
     valueListenable: video,
     builder: (context, value, child) {
       if (value.hasError) {
-        return _gestureSurface(_loadError('无法播放此视频。'));
+        return _gestureSurface(_rendererError(video, '无法播放这段视频。'));
       }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

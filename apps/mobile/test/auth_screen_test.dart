@@ -547,7 +547,7 @@ class _GalleryHistoryApi extends _CloudGroupCallApi {
         row(1, ['first.jpg']),
         row(2, ['hidden.jpg'], recalled: true),
         row(3, ['notes.txt']),
-        row(4, ['clip.mp4', 'last.jpg']),
+        row(4, ['last.jpg', 'clip.mp4']),
       ],
     };
   }
@@ -1895,16 +1895,12 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('联调群'));
       await tester.pumpAndSettle();
-      await tester.tap(find.bySemanticsLabel('查看图片 2/2，last.jpg'));
+      await tester.tap(find.bySemanticsLabel('查看图片 1/2，last.jpg'));
       await tester.pumpAndSettle();
       final pages = find.byType(PageView).last;
-      expect(find.text('3 / 3'), findsOneWidget);
+      expect(find.text('2 / 3'), findsOneWidget);
       expect(find.text('last.jpg'), findsOneWidget);
       expect(find.byTooltip('保存媒体'), findsNothing);
-      await tester.drag(pages, const Offset(240, 0));
-      await tester.pumpAndSettle();
-      expect(find.text('2 / 3'), findsOneWidget);
-      expect(find.text('clip.mp4'), findsOneWidget);
       await tester.drag(pages, const Offset(240, 0));
       await tester.pumpAndSettle();
       expect(find.text('1 / 3'), findsOneWidget);
@@ -1913,6 +1909,15 @@ void main() {
       await tester.drag(pages, const Offset(-240, 0));
       await tester.pumpAndSettle();
       expect(find.text('2 / 3'), findsOneWidget);
+      await tester.drag(pages, const Offset(-240, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('3 / 3'), findsOneWidget);
+      expect(find.text('clip.mp4'), findsOneWidget);
+      expect(find.text('加载失败'), findsOneWidget);
+      await tester.drag(pages, const Offset(240, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('3 / 3'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
       await tester.tap(find.byTooltip('关闭媒体查看器'));
       await tester.pumpAndSettle();
       expect(find.text('相册'), findsOneWidget);
