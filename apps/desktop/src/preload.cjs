@@ -13,7 +13,7 @@ const methods = [
   'pickAttachment', 'discardPickedAttachment', 'sendAttachment', 'forwardMedia', 'previewAttachment', 'thumbnailAttachment',
   'profile', 'updateProfile', 'copyUsername', 'sendVoice',
   'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
-  'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
+  'loadInlineVideo', 'cancelInlineVideo', 'cancelMediaLoad', 'openVideo', 'closeVideo', 'saveAttachment',
   'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
   'startRealtime', 'calls', 'callPreview', 'callSurface',
   'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',

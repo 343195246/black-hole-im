@@ -10,6 +10,7 @@ import 'package:black_hole_im/api/im_api.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 const firstId = '12345678-1234-1234-1234-123456789abc';
 const secondId = '22345678-1234-1234-1234-123456789abc';
@@ -197,6 +198,63 @@ void main() {
       expect(mls.containsKey('cloud_content'), isFalse);
     },
   );
+  test(
+    'a denied thumbnail ticket also revokes its encrypted offline copy',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final directory = await Directory.systemTemp.createTemp(
+        'blackhole-thumb-cache-',
+      );
+      final http = _DiscoveryHttp();
+      final api = ImApi(
+        baseUri: Uri.parse('https://example.test'),
+        allowFixture: false,
+        signedDevices: true,
+        instanceId: firstId,
+        client: _Client(http),
+        enableOfflineCache: true,
+        localState: () async => directory,
+      );
+      addTearDown(() async {
+        api.close();
+        await databaseFactory.deleteDatabase(
+          '${directory.path}/cloud-cache.sqlite',
+        );
+        await directory.delete(recursive: true);
+      });
+      const session = Session('token', 'device', DeviceStatus.active);
+      await api.rememberSession(session);
+      final plain = Uint8List.fromList([1, 2, 3, 4]);
+      final sealed = await sealFixtureAttachment(plain, 'photo.jpg');
+      final item = FixtureAttachment.fromMetadata({
+        ...sealed.metadata,
+        'id': 'photo',
+      }, cloudMessage: 'group|message')!;
+      http.blob = sealed.bytes;
+      http.handle = (url, body) => {
+        'download_url': 'https://example.test/v1/media/blob/download/test',
+      };
+      expect(await api.downloadFixtureAttachment(session, item), plain);
+      HttpClientResponse? offline(Uri url) =>
+          throw const SocketException('offline');
+      http.intercept = offline;
+      expect(await api.downloadFixtureAttachment(session, item), plain);
+      http.intercept = (url) =>
+          _Response('{"error":{"code":"FORBIDDEN"}}', 403);
+      await expectLater(
+        api.authorizeAttachmentPreview(session, item),
+        throwsA(isA<ImApiError>().having((e) => e.status, 'status', 403)),
+      );
+      http.intercept = offline;
+      await expectLater(
+        api.downloadFixtureAttachment(session, item),
+        throwsA(isA<ImApiError>().having((e) => e.code, 'code', 'NETWORK')),
+      );
+    },
+  );
+
   test('private media requests use the bound origin and reject foreign download links before connecting', () async {
     final http = _DiscoveryHttp();
     final key = 'K' * 43;

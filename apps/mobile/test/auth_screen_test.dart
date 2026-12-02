@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:black_hole_im/api/im_api.dart';
@@ -503,6 +504,66 @@ class _SharePolicyApi extends _CloudGroupCallApi {
       'source_ids': sourceIds,
     };
     return {'message_id': 'clone-message'};
+  }
+}
+
+class _GalleryHistoryApi extends _CloudGroupCallApi {
+  @override
+  Future<JsonObject> history(
+    Session session,
+    String conversation, {
+    String? before,
+    String? topicId,
+    String? replyTo,
+  }) async {
+    JsonObject row(int seq, List<String> names, {bool recalled = false}) {
+      final items = names
+          .map(
+            (name) => {
+              'id': name,
+              'name': name,
+              'size': 99,
+              'key': base64Encode(Uint8List(32)),
+              'nonce': base64Encode(Uint8List(12)),
+            },
+          )
+          .toList();
+      return {
+        'message_id': 'message-$seq',
+        'seq': '$seq',
+        'sender_user_id': 'peer',
+        'content_state': recalled ? 'RECALLED' : 'AVAILABLE',
+        'encryption_mode': 'CLOUD',
+        'attachment_ids': names,
+        'media_allow_download': seq == 1,
+        'cloud_content': items.length == 1
+            ? attachmentMarker + jsonEncode(items.single)
+            : albumMarker + jsonEncode({'caption': '相册', 'items': items}),
+      };
+    }
+
+    return {
+      'items': [
+        row(1, ['first.jpg']),
+        row(2, ['hidden.jpg'], recalled: true),
+        row(3, ['notes.txt']),
+        row(4, ['clip.mp4', 'last.jpg']),
+      ],
+    };
+  }
+
+  @override
+  Future<Uint8List> downloadFixtureAttachment(
+    Session session,
+    FixtureAttachment attachment, {
+    AttachmentProgress? onProgress,
+    HttpClient? transport,
+    bool export = false,
+  }) async {
+    if (!attachment.isImage) throw const ImApiError('ATTACHMENT_NOT_READY');
+    return base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAHCAIAAACgB3uHAAAAEUlEQVR4nGPYohsMRwxU5QAACBkhsdJO93sAAAAASUVORK5CYII=',
+    );
   }
 }
 
@@ -1815,6 +1876,48 @@ void main() {
         'mode': 'CLOUD',
         'source_ids': ['video'],
       });
+    },
+  );
+
+  testWidgets(
+    'gallery opens on the tapped cell and swipes across eligible messages with their own permissions',
+    (tester) async {
+      await openAuth(tester, source: _GalleryHistoryApi());
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '手机号'),
+        '12345678901',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '密码'),
+        'abcdef',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('联调群'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('查看图片 2/2，last.jpg'));
+      await tester.pumpAndSettle();
+      final pages = find.byType(PageView).last;
+      expect(find.text('3 / 3'), findsOneWidget);
+      expect(find.text('last.jpg'), findsOneWidget);
+      expect(find.byTooltip('保存媒体'), findsNothing);
+      await tester.drag(pages, const Offset(240, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(find.text('clip.mp4'), findsOneWidget);
+      await tester.drag(pages, const Offset(240, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 3'), findsOneWidget);
+      expect(find.text('first.jpg'), findsOneWidget);
+      expect(find.byTooltip('保存媒体'), findsOneWidget);
+      await tester.drag(pages, const Offset(-240, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭媒体查看器'));
+      await tester.pumpAndSettle();
+      expect(find.text('相册'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
     },
   );
 

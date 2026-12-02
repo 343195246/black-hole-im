@@ -45,7 +45,9 @@ test('existing video attachments are playable by extension and only raster image
   const file = describe('report.svg', 'image/png', 20);
   assert.equal(file.type, null);
   assert.equal(canPreview(file.type, file.size), false);
-  assert.equal(canPreview('image/png', 8_000_001), false);
+  assert.equal(canPreview('image/png', 8_000_001), true);
+  assert.equal(canPreview('image/png', 100_000_000), true);
+  assert.equal(canPreview('image/png', 100_000_001), false);
   assert.equal(canLoadInline('image/png', 512_000), true);
   assert.equal(canLoadInline('image/png', 512_001), false);
 });

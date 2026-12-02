@@ -12,48 +12,15 @@ import 'package:video_player/video_player.dart';
 import 'api/fixture_attachment.dart';
 import 'api/fixture_video_source.dart';
 import 'api/im_api.dart';
+import 'timeline_media.dart';
+export 'timeline_media.dart' show InlineVideoPlayback;
+
+part 'media_gallery.dart';
 
 String formatAttachmentSize(int bytes) {
   if (bytes < 1000) return '$bytes B';
   if (bytes < 1000000) return '${(bytes / 1000).toStringAsFixed(1)} KB';
   return '${(bytes / 1000000).toStringAsFixed(1)} MB';
-}
-
-class InlineVideoPlayback extends ChangeNotifier {
-  bool _foreground = true;
-  Object? _viewer;
-  bool _disposed = false;
-
-  bool get enabled => _foreground && _viewer == null;
-
-  void setForeground(bool foreground) {
-    if (_disposed || _foreground == foreground) return;
-    _foreground = foreground;
-    notifyListeners();
-  }
-
-  bool openViewer(Object tile) {
-    if (_viewer != null || _disposed) return false;
-    _viewer = tile;
-    notifyListeners();
-    return true;
-  }
-
-  void closeViewer(Object tile) {
-    if (_disposed || _viewer != tile) return;
-    _viewer = null;
-    notifyListeners();
-  }
-
-  void viewportChanged() {
-    if (!_disposed) notifyListeners();
-  }
-
-  @override
-  void dispose() {
-    _disposed = true;
-    super.dispose();
-  }
 }
 
 class AttachmentMessage extends StatefulWidget {
@@ -65,7 +32,20 @@ class AttachmentMessage extends StatefulWidget {
     this.inlinePlayback,
     this.compactLabel,
     this.allowDownload = true,
-  });
+    this.onOpenGallery,
+  }) : _gallery = null;
+
+  const AttachmentMessage._galleryPage({
+    required super.key,
+    required this.attachment,
+    required this.api,
+    required this.session,
+    required this.allowDownload,
+    required _MediaGalleryState gallery,
+  }) : _gallery = gallery,
+       inlinePlayback = null,
+       compactLabel = null,
+       onOpenGallery = null;
 
   final FixtureAttachment attachment;
   final ImApi api;
@@ -73,6 +53,8 @@ class AttachmentMessage extends StatefulWidget {
   final InlineVideoPlayback? inlinePlayback;
   final String? compactLabel;
   final bool allowDownload;
+  final Future<void> Function()? onOpenGallery;
+  final _MediaGalleryState? _gallery;
 
   @override
   State<AttachmentMessage> createState() => _AttachmentMessageState();
@@ -84,8 +66,11 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   int? _percent;
   String? _failure;
   Uint8List? _image;
-  Uint8List? _compactPoster;
-  static Future<void> _thumbnailQueue = Future<void>.value();
+  ui.Image? _sharpCover;
+  int _sharpPixels = 0;
+  Timer? _dwell;
+  int _generation = 0;
+  InlineVideoPlayback? _timeline;
   double? _coverAspect;
   Future<Uint8List>? _thumbnail;
   VideoPlayerController? _video;
@@ -93,24 +78,21 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   FixtureVideoSource? _videoSource;
   final _coverKey = GlobalKey();
   final _videoTile = Object();
-  ScrollPosition? _scrollPosition;
   Future<void>? _preparingVideo;
   Completer<void>? _cancelVideoLoad;
   HttpClient? _videoDownload;
-  bool _visibilityScheduled = false;
-  bool _visible = false;
+  bool _videoSlot = false;
   bool _viewing = false;
+  bool _initializingDecoder = false;
+  HttpClient? _galleryImageDownload;
   bool _inlineFailed = false;
   bool _playingInline = false;
 
   FixtureAttachment get _item => widget.attachment;
   bool get _media => _item.isImage || _item.isVideo;
-  bool get _autoplay =>
-      widget.compactLabel == null &&
-      _item.isVideo &&
-      widget.inlinePlayback != null;
+  bool get _autoplay => _item.isVideo && widget.inlinePlayback != null;
   bool get _shouldPlayInline =>
-      _visible && !_inlineFailed && widget.inlinePlayback?.enabled == true;
+      _videoSlot && !_inlineFailed && widget.inlinePlayback?.enabled == true;
 
   // Muted Android players still contend for audio focus unless mixing is enabled.
   VideoPlayerOptions? get _videoOptions =>
@@ -140,16 +122,14 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   void initState() {
     super.initState();
-    if (_autoplay) widget.inlinePlayback!.addListener(_inlinePlaybackChanged);
-    final poster = _item.poster;
-    if (widget.compactLabel != null) {
-      if (_item.isImage &&
-          poster == null &&
-          _item.size <= maxAttachmentPreview) {
-        _thumbnailQueue = _thumbnailQueue.then((_) => _loadGridThumbnail());
-      }
+    if (widget._gallery case final gallery?) {
+      gallery._activePage = this;
+      _viewing = true;
+      unawaited(_loadGalleryPage());
       return;
     }
+    if (widget.inlinePlayback != null && _media) return;
+    final poster = _item.poster;
     if (poster != null) unawaited(_measureImage(poster));
     if (_item.isImage && _item.size <= _thumbnailLimit) {
       final thumbnail = widget.api.downloadFixtureAttachment(
@@ -167,56 +147,6 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           },
         ),
       );
-    }
-  }
-
-  Future<void> _loadGridThumbnail() async {
-    if (!mounted) return;
-    try {
-      final bytes = await widget.api.downloadFixtureAttachment(
-        widget.session,
-        _item,
-      );
-      if (!mounted) return;
-      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-      try {
-        final descriptor = await ui.ImageDescriptor.encoded(buffer);
-        try {
-          final ratio = math.min(
-            1.0,
-            180 / math.max(descriptor.width, descriptor.height),
-          );
-          final codec = await descriptor.instantiateCodec(
-            targetWidth: math.max(1, (ratio * descriptor.width).round()),
-            targetHeight: math.max(1, (ratio * descriptor.height).round()),
-          );
-          try {
-            final frame = await codec.getNextFrame();
-            try {
-              final png = await frame.image.toByteData(
-                format: ui.ImageByteFormat.png,
-              );
-              if (mounted && png != null)
-                setState(
-                  () => _compactPoster = png.buffer.asUint8List(
-                    png.offsetInBytes,
-                    png.lengthInBytes,
-                  ),
-                );
-            } finally {
-              frame.image.dispose();
-            }
-          } finally {
-            codec.dispose();
-          }
-        } finally {
-          descriptor.dispose();
-        }
-      } finally {
-        buffer.dispose();
-      }
-    } on Exception {
-      // A tap on the tile retries the full preview.
     }
   }
 
@@ -248,39 +178,96 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_autoplay) return;
-    final position = Scrollable.maybeOf(context)?.position;
-    if (position != _scrollPosition) {
-      _scrollPosition?.removeListener(_scheduleVisibility);
-      _scrollPosition = position;
-      position?.addListener(_scheduleVisibility);
-    }
-    _scheduleVisibility();
+    final timeline = widget.inlinePlayback;
+    if (!_media || timeline == null || widget._gallery != null) return;
+    if (_timeline != timeline) _timeline?.forget(_videoTile);
+    _timeline = timeline;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final screen = MediaQuery.sizeOf(context);
+    timeline.track(
+      _videoTile,
+      Scrollable.maybeOf(context)?.position,
+      canPlay: () => _item.isVideo && !_inlineFailed,
+      measure: () => _measureTile(dpr, screen),
+      update: _visibilityChanged,
+    );
   }
 
-  void _scheduleVisibility() {
-    if (_visibilityScheduled) return;
-    _visibilityScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _visibilityScheduled = false;
-      if (!mounted) return;
-      final box = _coverKey.currentContext?.findRenderObject();
-      if (box is! RenderBox || !box.hasSize || box.size.isEmpty) return;
-      final viewport = RenderAbstractViewport.maybeOf(box);
-      if (viewport == null) return;
-      final visible =
-          (box.localToGlobal(Offset.zero, ancestor: viewport) & box.size)
-              .overlaps(viewport.paintBounds);
-      if (_visible == visible) return;
-      _visible = visible;
-      if (!visible) _inlineFailed = false;
+  TileVisibility _measureTile(double dpr, Size screen) {
+    final box = _coverKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize || box.size.isEmpty)
+      return hiddenMediaTile;
+    final viewport = RenderAbstractViewport.maybeOf(box);
+    final bounds = viewport?.paintBounds ?? (Offset.zero & screen);
+    final rect = box.localToGlobal(Offset.zero, ancestor: viewport) & box.size;
+    final intersection = rect.intersect(bounds);
+    if (intersection.isEmpty) return hiddenMediaTile;
+    final pixels = ((box.size.longestSide * dpr / 32).ceil() * 32).clamp(
+      32,
+      1280,
+    );
+    return (
+      fraction:
+          intersection.width * intersection.height / (rect.width * rect.height),
+      distance: (rect.center - bounds.center).distanceSquared,
+      pixels: pixels,
+    );
+  }
+
+  void _visibilityChanged(int pixels, bool play, bool mayLoad) {
+    if (!mounted) return;
+    _dwell?.cancel();
+    final generation = ++_generation;
+    final timeline = _timeline!;
+    timeline.thumbnails.cancel(_videoTile);
+    if (pixels == 0 || !play) {
+      _videoSlot = false;
       _syncInlineVideo();
-    });
-  }
+      if (pixels == 0) {
+        _inlineFailed = false;
+        final old = _sharpCover;
+        if (old != null) {
+          setState(() => _sharpCover = null);
+          old.dispose();
+        }
+        return;
+      }
+    }
+    if (!mayLoad ||
+        (_item.isImage && _sharpCover != null && _sharpPixels == pixels))
+      return;
+    void start() {
+      if (!mounted || generation != _generation) return;
+      if (_item.isVideo) {
+        _videoSlot = play;
+        _syncInlineVideo();
+      } else if (_item.isImage) {
+        unawaited(
+          timeline.thumbnails
+              .load(_videoTile, widget.api, widget.session, _item, pixels)
+              .then((image) {
+                if (!mounted || generation != _generation) {
+                  image?.dispose();
+                  return;
+                }
+                final old = _sharpCover;
+                if (image == null && old == null) return;
+                setState(() {
+                  _sharpCover = image;
+                  _sharpPixels = pixels;
+                  if (image != null) _coverAspect = image.width / image.height;
+                });
+                old?.dispose();
+              }),
+        );
+      }
+    }
 
-  void _inlinePlaybackChanged() {
-    _scheduleVisibility();
-    _syncInlineVideo();
+    if (widget.compactLabel != null || _item.isImage) {
+      _dwell = Timer(const Duration(milliseconds: 140), start);
+    } else {
+      start();
+    }
   }
 
   void _syncInlineVideo() {
@@ -288,14 +275,16 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     final active = _shouldPlayInline;
     final video = _video;
     if (!active) _interruptVideoLoad();
-    if (!active && _item.chunkedVideo && _videoSource != null) {
+    if (!active && video != null) {
       final source = _videoSource;
+      final directory = _videoDirectory;
       setState(() {
         _playingInline = false;
         _video = null;
         _videoSource = null;
+        _videoDirectory = null;
       });
-      unawaited(_disposeVideo(video, null, source));
+      _releasePlayer(video, directory, source);
       return;
     }
     if (video != null) {
@@ -314,6 +303,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     } on Exception {
       if (mounted && !_viewing && _shouldPlayInline) {
         setState(() => _inlineFailed = true);
+        _timeline?.viewportChanged();
       }
     }
   }
@@ -330,6 +320,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
       if (!mounted || _video != video || _viewing) return;
       _inlineFailed = true;
       _syncInlineVideo();
+      _timeline?.viewportChanged();
     }
   }
 
@@ -341,7 +332,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   void _interruptVideoLoad() {
     final pending = _cancelVideoLoad;
-    if (pending != null && !pending.isCompleted) pending.complete();
+    if (pending != null && !pending.isCompleted) {
+      pending.complete();
+      if (_preparingVideo case final task?) _timeline?.retire(task);
+    }
     _videoDownload?.close(force: true);
   }
 
@@ -367,14 +361,53 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     }
   }
 
+  void _releasePlayer(
+    VideoPlayerController? video,
+    Directory? directory,
+    FixtureVideoSource? source,
+  ) {
+    if (video == null && directory == null && source == null) return;
+    final release = _disposeVideo(video, directory, source);
+    if (_timeline case final timeline?) {
+      timeline.retire(release);
+    } else {
+      unawaited(release);
+    }
+  }
+
   @override
   void dispose() {
-    _scrollPosition?.removeListener(_scheduleVisibility);
+    _galleryImageDownload?.close(force: true);
+    _dwell?.cancel();
+    _timeline?.thumbnails.cancel(_videoTile);
+    _timeline?.forget(_videoTile);
+    _sharpCover?.dispose();
     _interruptVideoLoad();
-    if (_autoplay)
-      widget.inlinePlayback!.removeListener(_inlinePlaybackChanged);
-    unawaited(_disposeVideo(_video, _videoDirectory, _videoSource));
+    if (widget._gallery != null) {
+      _retireGalleryPage();
+    } else {
+      _releasePlayer(_video, _videoDirectory, _videoSource);
+    }
     super.dispose();
+  }
+
+  void _retireGalleryPage() {
+    if (!_viewing) return;
+    _viewing = false;
+    final gallery = widget._gallery!;
+    if (identical(gallery._activePage, this)) gallery._activePage = null;
+    _galleryImageDownload?.close(force: true);
+    _interruptVideoLoad();
+    if (_video != null || _initializingDecoder) {
+      gallery._releasingVideo = Future.wait([
+        _disposeVideo(_video, _videoDirectory, _videoSource),
+        if (_preparingVideo case final pending?) pending,
+      ]).then<void>((_) {}, onError: (Object _) {});
+    }
+    _video = null;
+    _videoDirectory = null;
+    _videoSource = null;
+    _image = null;
   }
 
   Future<void> _prepareVideo({bool userInitiated = false}) {
@@ -387,6 +420,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
           if (!cancel.isCompleted) Error.throwWithStackTrace(error, stack);
         })
         .whenComplete(() {
+          _initializingDecoder = false;
           _cancelVideoLoad = null;
           if (!mounted) return;
           setState(() => _preparingVideo = null);
@@ -404,6 +438,10 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   }
 
   Future<void> _loadVideo(bool userInitiated, Completer<void> cancel) async {
+    if (_timeline?.releasingPlayers case final releasing?) {
+      await releasing;
+      if (cancel.isCompleted || !_shouldLoadVideo) return;
+    }
     if (_item.chunkedVideo) {
       await _loadStreamedVideo(cancel);
       return;
@@ -444,6 +482,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
         '${directory.path}${Platform.pathSeparator}video.$extension',
       );
       await file.writeAsBytes(bytes);
+      if (cancel.isCompleted || !_shouldLoadVideo) return;
+      _initializingDecoder = true;
       controller = VideoPlayerController.file(
         file,
         videoPlayerOptions: _videoOptions,
@@ -473,6 +513,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     var adopted = false;
     try {
       if (cancel.isCompleted || !_shouldLoadVideo) return;
+      _initializingDecoder = true;
       controller = VideoPlayerController.networkUrl(
         source.url,
         videoPlayerOptions: _videoOptions,
@@ -491,7 +532,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
             _video = null;
             _videoSource = null;
           });
-          unawaited(_disposeVideo(player, null, source));
+          _releasePlayer(player, null, source);
+          _timeline?.viewportChanged();
         }
       });
       setState(() {
@@ -508,6 +550,33 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   void _showFailure(String message) {
     if (mounted) setState(() => _failure = message);
+  }
+
+  Future<void> _loadGalleryPage() async {
+    // The previous page unmounts at the end of this frame. Let its native
+    // player release the decoder before initializing another one.
+    if (_item.isVideo) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      await widget._gallery?._releasingVideo;
+      if (!mounted) return;
+    }
+    await _load(save: false);
+  }
+
+  Future<void> _retryGalleryPreview() async {
+    if (_busy) return;
+    final video = _video;
+    final directory = _videoDirectory;
+    final source = _videoSource;
+    setState(() {
+      _image = null;
+      _video = null;
+      _videoDirectory = null;
+      _videoSource = null;
+    });
+    await _disposeVideo(video, directory, source);
+    if (mounted) await _load(save: false);
   }
 
   Future<void> _load({
@@ -539,14 +608,19 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                       widget.session,
                       _item,
                       onProgress: _reportProgress,
+                      transport: widget._gallery != null
+                          ? (_galleryImageDownload = HttpClient())
+                          : null,
                     ));
-      if (!mounted) return;
+      if (!mounted || widget._gallery != null && !_viewing) return;
       if (save) {
         final selected = await FilePicker.saveFile(
           fileName: _item.name,
           bytes: bytes,
         );
         if (selected != null) _notice('${_kind}已保存。');
+      } else if (widget._gallery != null) {
+        setState(() => _image = bytes);
       } else {
         _showImage(bytes);
       }
@@ -555,6 +629,8 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
     } on Exception {
       (onFailure ?? _showFailure)(save ? '无法保存此文件，可重新下载。' : '无法预览，可重试或下载后查看。');
     } finally {
+      _galleryImageDownload?.close(force: true);
+      _galleryImageDownload = null;
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -562,6 +638,17 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   Future<void> _openMedia() async {
     if (_viewing || _busy) return;
     final playback = widget.inlinePlayback;
+    if (widget.onOpenGallery case final openGallery?) {
+      if (playback != null && !playback.openViewer(_videoTile)) return;
+      try {
+        if (playback?.releasingPlayers case final pending?) await pending;
+        if (!mounted) return;
+        await openGallery();
+      } finally {
+        playback?.closeViewer(_videoTile);
+      }
+      return;
+    }
     setState(() {
       _viewing = true;
       _failure = null;
@@ -656,7 +743,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
   }
 
   Widget _cover(double ratio) {
-    if (_autoplay) _scheduleVisibility();
+    _timeline?.viewportChanged();
     final colors = Theme.of(context).colorScheme;
     final label = _item.isVideo ? '播放视频' : '查看图片';
     final canOpen = !_busy && _item.canPreview;
@@ -674,7 +761,13 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
               fit: StackFit.expand,
               children: [
                 ColoredBox(color: colors.surfaceContainerHighest),
-                if (image != null)
+                if (_sharpCover != null)
+                  RawImage(
+                    image: _sharpCover,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                  )
+                else if (image != null)
                   Image.memory(
                     image,
                     fit: BoxFit.contain,
@@ -693,7 +786,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                   ),
                 if (video == null &&
                     _preparingVideo == null &&
-                    (image == null || _item.isVideo))
+                    (image == null && _sharpCover == null || _item.isVideo))
                   Center(
                     child: CircleAvatar(
                       radius: 24,
@@ -778,17 +871,47 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget._gallery case final gallery?) {
+      return _MediaViewer(
+        name: _item.name,
+        image: _image,
+        video: _video,
+        save: widget.allowDownload && !_busy
+            ? (onFailure) => _load(save: true, onFailure: onFailure)
+            : null,
+        gallery: gallery,
+        progress: _percent,
+        loadFailure: _failure,
+        retry: _retryGalleryPreview,
+      );
+    }
     final colors = Theme.of(context).colorScheme;
     if (widget.compactLabel case final position?) {
-      final poster = _item.poster ?? _compactPoster;
+      final poster = _item.poster;
+      _timeline?.viewportChanged();
       return Material(
+        key: _coverKey,
         color: colors.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(8),
         clipBehavior: Clip.antiAlias,
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (poster != null)
+            if (_video != null && !_viewing)
+              FittedBox(
+                fit: BoxFit.cover,
+                child: SizedBox.fromSize(
+                  size: _video!.value.size,
+                  child: VideoPlayer(_video!),
+                ),
+              )
+            else if (_sharpCover != null)
+              RawImage(
+                image: _sharpCover,
+                fit: BoxFit.cover,
+                filterQuality: FilterQuality.medium,
+              )
+            else if (poster != null)
               Image(
                 image: ResizeImage(
                   MemoryImage(poster),
@@ -801,7 +924,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                 errorBuilder: (_, _, _) =>
                     const Icon(Icons.broken_image_outlined),
               ),
-            if (_item.isVideo)
+            if (_item.isVideo && _video == null)
               const Center(
                 child: CircleAvatar(
                   radius: 17,
@@ -809,7 +932,7 @@ class _AttachmentMessageState extends State<AttachmentMessage> {
                   child: Icon(Icons.play_arrow, color: Colors.white),
                 ),
               )
-            else if (poster == null)
+            else if (!_item.isVideo && _sharpCover == null && poster == null)
               const Center(child: Icon(Icons.image_outlined)),
             if (_busy) const Center(child: CircularProgressIndicator()),
             if (_failure != null) const Center(child: Icon(Icons.refresh)),
@@ -911,12 +1034,20 @@ class _MediaViewer extends StatefulWidget {
     required this.image,
     required this.video,
     required this.save,
+    this.gallery,
+    this.progress,
+    this.loadFailure,
+    this.retry,
   });
 
   final String name;
   final Uint8List? image;
   final VideoPlayerController? video;
   final Future<void> Function(ValueChanged<String> onFailure)? save;
+  final _MediaGalleryState? gallery;
+  final int? progress;
+  final String? loadFailure;
+  final VoidCallback? retry;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -926,18 +1057,40 @@ class _MediaViewerState extends State<_MediaViewer> {
   final _transform = TransformationController();
   final _pointers = <int>{};
   Offset? _dragStart;
+  bool _paging = false;
   bool _saving = false;
   String? _failure;
 
   @override
   void initState() {
     super.initState();
-    if (widget.video case final video?) unawaited(video.play());
+    if (widget.video case final video?) unawaited(_play(video));
+  }
+
+  @override
+  void didUpdateWidget(_MediaViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.video != oldWidget.video && widget.video != null) {
+      unawaited(_play(widget.video!));
+    }
+  }
+
+  Future<void> _play(VideoPlayerController video) async {
+    try {
+      await video.setVolume(1);
+      if (mounted && widget.video == video) await video.play();
+    } on Exception {
+      if (mounted && widget.video == video) {
+        setState(() => _failure = '无法播放视频，请重试。');
+      }
+    }
   }
 
   @override
   void dispose() {
-    if (widget.video case final video?) unawaited(video.pause());
+    if (widget.gallery == null && widget.video != null) {
+      unawaited(widget.video!.pause());
+    }
     _transform.dispose();
     super.dispose();
   }
@@ -958,10 +1111,24 @@ class _MediaViewerState extends State<_MediaViewer> {
 
   void _pointerDown(PointerDownEvent event) {
     _pointers.add(event.pointer);
+    if (_pointers.length > 1 && _paging) {
+      _paging = false;
+      unawaited(widget.gallery?.settle(0));
+    }
     _dragStart =
         _pointers.length == 1 && _transform.value.getMaxScaleOnAxis() <= 1.01
         ? event.position
         : null;
+  }
+
+  void _pointerMove(PointerMoveEvent event) {
+    final start = _dragStart;
+    if (start == null || widget.gallery == null) return;
+    final drag = event.position - start;
+    if (!_paging && drag.dx.abs() > 12 && drag.dx.abs() > 1.3 * drag.dy.abs()) {
+      _paging = true;
+    }
+    if (_paging) widget.gallery!.drag(drag.dx);
   }
 
   void _pointerUp(PointerUpEvent event) {
@@ -970,10 +1137,47 @@ class _MediaViewerState extends State<_MediaViewer> {
     _dragStart = null;
     if (start == null || _transform.value.getMaxScaleOnAxis() > 1.01) return;
     final drag = event.position - start;
-    if (drag.dy > 80 && drag.dy > 1.5 * drag.dx.abs()) {
+    if (_paging) {
+      _paging = false;
+      final threshold = math.min(64.0, MediaQuery.sizeOf(context).width * .14);
+      unawaited(
+        widget.gallery?.settle(
+          drag.dx.abs() < threshold ? 0 : (drag.dx < 0 ? 1 : -1),
+        ),
+      );
+    } else if (drag.dy > 80 && drag.dy > 1.5 * drag.dx.abs()) {
       Navigator.of(context).maybePop();
     }
   }
+
+  Widget _gestureSurface(Widget child) => Listener(
+    behavior: HitTestBehavior.opaque,
+    onPointerDown: _pointerDown,
+    onPointerMove: _pointerMove,
+    onPointerUp: _pointerUp,
+    onPointerCancel: (event) {
+      _pointers.remove(event.pointer);
+      _dragStart = null;
+      if (_paging) unawaited(widget.gallery?.settle(0));
+      _paging = false;
+    },
+    child: child,
+  );
+
+  Widget _loadError(String message) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(message, style: const TextStyle(color: Colors.white)),
+        if (widget.retry != null)
+          TextButton(
+            onPressed: widget.retry,
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            child: const Text('重新加载'),
+          ),
+      ],
+    ),
+  );
 
   String _playbackTime(Duration time) {
     final minutes = time.inMinutes.remainder(60).toString().padLeft(2, '0');
@@ -992,9 +1196,47 @@ class _MediaViewerState extends State<_MediaViewer> {
     }
   }
 
+  Widget _mediaContent() {
+    if (widget.video case final video?) return _player(video);
+    if (widget.loadFailure case final error?) {
+      return _gestureSurface(_loadError(error));
+    }
+    final image = widget.image;
+    if (image == null) {
+      return _gestureSurface(
+        Center(
+          child: CircularProgressIndicator(
+            value: widget.progress == null ? null : widget.progress! / 100,
+            color: Colors.white,
+            semanticsLabel: '正在加载媒体',
+          ),
+        ),
+      );
+    }
+    return _gestureSurface(
+      InteractiveViewer(
+        transformationController: _transform,
+        minScale: 1,
+        maxScale: 4,
+        child: SizedBox.expand(
+          child: Image(
+            image: ResizeImage(
+              MemoryImage(image),
+              width: 2400,
+              height: 2400,
+              policy: ResizeImagePolicy.fit,
+            ),
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => _loadError('无法预览该图片。'),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final image = widget.image;
+    final gallery = widget.gallery;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -1007,6 +1249,25 @@ class _MediaViewerState extends State<_MediaViewer> {
         ),
         title: Text(widget.name, overflow: TextOverflow.ellipsis),
         actions: [
+          if (gallery != null && gallery.count > 1)
+            Semantics(
+              label: '媒体位置',
+              value: '${gallery._index + 1} / ${gallery.count}',
+              increasedValue: '${gallery._index + 2} / ${gallery.count}',
+              decreasedValue: '${gallery._index} / ${gallery.count}',
+              onIncrease: gallery._index + 1 < gallery.count
+                  ? () => gallery.settle(1)
+                  : null,
+              onDecrease: gallery._index > 0 ? () => gallery.settle(-1) : null,
+              child: ExcludeSemantics(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Text('${gallery._index + 1} / ${gallery.count}'),
+                  ),
+                ),
+              ),
+            ),
           if (widget.save != null)
             IconButton(
               tooltip: '保存媒体',
@@ -1036,43 +1297,7 @@ class _MediaViewerState extends State<_MediaViewer> {
                   ),
                 ),
               ),
-            Expanded(
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                onPointerDown: _pointerDown,
-                onPointerUp: _pointerUp,
-                onPointerCancel: (event) {
-                  _pointers.remove(event.pointer);
-                  _dragStart = null;
-                },
-                child: Center(
-                  child: image == null
-                      ? _player(widget.video!)
-                      : InteractiveViewer(
-                          transformationController: _transform,
-                          minScale: 1,
-                          maxScale: 4,
-                          child: SizedBox.expand(
-                            child: Image(
-                              image: ResizeImage(
-                                MemoryImage(image),
-                                width: 2400,
-                                height: 2400,
-                                policy: ResizeImagePolicy.fit,
-                              ),
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, _, _) => const Center(
-                                child: Text(
-                                  '无法预览该图片，可下载后查看。',
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                ),
-              ),
-            ),
+            Expanded(child: _mediaContent()),
           ],
         ),
       ),
@@ -1085,25 +1310,23 @@ class _MediaViewerState extends State<_MediaViewer> {
     valueListenable: video,
     builder: (context, value, child) {
       if (value.hasError) {
-        return const Text(
-          '无法播放此格式，可下载后查看。',
-          style: TextStyle(color: Colors.white),
-        );
+        return _gestureSurface(_loadError('无法播放此视频。'));
       }
       return Column(
-        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Flexible(
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: value.aspectRatio,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    child!,
-                    if (value.isBuffering) const _VideoBuffer(),
-                  ],
+          Expanded(
+            child: _gestureSurface(
+              Center(
+                child: AspectRatio(
+                  aspectRatio: value.aspectRatio,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      child!,
+                      if (value.isBuffering) const _VideoBuffer(),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1113,6 +1336,19 @@ class _MediaViewerState extends State<_MediaViewer> {
             label: '视频播放进度',
             value:
                 '${_playbackTime(value.position)} / ${_playbackTime(value.duration)}',
+            increasedValue: _playbackTime(
+              Duration(
+                milliseconds: math.min(
+                  value.duration.inMilliseconds,
+                  value.position.inMilliseconds + 5000,
+                ),
+              ),
+            ),
+            decreasedValue: _playbackTime(
+              Duration(
+                milliseconds: math.max(0, value.position.inMilliseconds - 5000),
+              ),
+            ),
             onIncrease: value.position < value.duration
                 ? () => _seekBy(video, const Duration(seconds: 5))
                 : null,

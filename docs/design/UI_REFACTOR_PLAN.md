@@ -6,6 +6,10 @@
 
 示例消息包含八张图片、一段视频和一段共用说明。两端按同一选择顺序展示，点击格子进入对应媒体。群组或频道所有者可以单独关闭保存到设备，以及转发至个人、群组、频道中的任意一项。[Windows 相册](../../output/playwright/media-albums/desktop-album.png) · [移动相册](../../output/playwright/media-albums/mobile-album.png) · [桌面端权限设置](../../output/playwright/media-albums/desktop-media-policy.png)
 
+移动端按格子的实际尺寸和屏幕像素密度解码清晰缩略图。在同一会话内，九宫格优先播放可见的视频，同时最多播放两段。全屏查看时可以滑到相邻消息的图片或视频，每一页沿用来源消息的下载权限。Windows 查看器在图片放大、视频获得焦点和媒体加载失败时都可以继续翻页。[手机全屏预览](../../output/playwright/media-viewer/mobile.png) · [Windows 全屏预览](../../output/playwright/media-viewer/desktop.png)
+
+在 Windows 开发机的 Dart VM 上，连续解密三份 2 MiB 图片载荷，使用 4 毫秒周期的定时器测量主 isolate 的最长回调间隔。预热后三轮分别从 687、738、830 毫秒降至 17、17、16 毫秒。该测量覆盖解密期间的事件响应。Android、iOS 的滚动和视频渲染帧耗时需要在真机上采集。
+
 ## 事件视界皮肤与品牌开屏
 
 | 查看内容 | 预览 |

@@ -8,7 +8,6 @@ const maxAttachmentSize = 100_000_000;
 const maxVoiceDuration = 120000;
 const maxVoiceSize = 4_000_000;
 const waveformBars = 32;
-const previewLimit = 8_000_000;
 const thumbnailLimit = 512_000;
 const posterLimit = 1800;
 const videoChunkSize = 512 * 1024;
@@ -28,8 +27,8 @@ function mediaType(name) {
 }
 
 function canPreview(type, size) {
-  return Boolean(type?.startsWith('video/') || (type === 'audio/wav' && size <= maxVoiceSize) ||
-    (type?.startsWith('image/') && size <= previewLimit));
+  return Boolean((type === 'audio/wav' && size <= maxVoiceSize) ||
+    (/^(image|video)\//.test(type ?? '') && size <= maxAttachmentSize));
 }
 
 function canLoadInline(type, size) {

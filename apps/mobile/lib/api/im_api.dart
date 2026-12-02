@@ -1786,6 +1786,36 @@ class ImApi {
     return sendFixture(session, draft);
   }
 
+  Future<void> authorizeAttachmentPreview(
+    Session session,
+    FixtureAttachment attachment,
+  ) async {
+    await _attachmentTicket(session, attachment);
+  }
+
+  Future<JsonObject> _attachmentTicket(
+    Session session,
+    FixtureAttachment attachment, {
+    bool export = false,
+  }) async {
+    try {
+      if (!signedDevices) await requireFixtureServer();
+      return await _mediaTicket(session, attachment.id, export: export);
+    } on ImApiError catch (error) {
+      final key = attachment.cacheKey;
+      if (!export &&
+          key != null &&
+          hasCachedSession(session) &&
+          (error.status == 403 || error.status == 404)) {
+        _cacheEpoch++;
+        await _cacheAccess(
+          (cache) => cache.removeMedia(_cacheOwner(session), key),
+        );
+      }
+      rethrow;
+    }
+  }
+
   Future<JsonObject> _mediaTicket(
     Session session,
     String id, {
@@ -1832,20 +1862,11 @@ class ImApi {
 
     JsonObject data;
     try {
-      if (!signedDevices) await requireFixtureServer();
-      data = await _mediaTicket(session, attachment.id, export: export);
+      data = await _attachmentTicket(session, attachment, export: export);
     } on ImApiError catch (error) {
       if (!export && error.code == 'NETWORK') {
         final local = await localCopy();
         if (local != null) return local;
-      } else if (!export &&
-          cacheKey != null &&
-          current() &&
-          (error.status == 403 || error.status == 404)) {
-        _cacheEpoch++;
-        await _cacheAccess(
-          (cache) => cache.removeMedia(_cacheOwner(session), cacheKey),
-        );
       }
       rethrow;
     }

@@ -27,7 +27,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
   let pickedAttachment;
   let serverCandidate;
   let defaultCandidate;
-  const inlineTransfers = new Map();
+  const mediaTransfers = new Map();
   const activeVideos = new Map();
 
   function closeVideo(path) {
@@ -35,9 +35,9 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     activeVideos.delete(path);
   }
 
-  function releaseVideos() {
-    for (const controller of inlineTransfers.values()) controller.abort();
-    inlineTransfers.clear();
+  function releaseMedia() {
+    for (const controller of mediaTransfers.values()) controller.abort();
+    mediaTransfers.clear();
     for (const path of activeVideos.keys()) closeVideo(path);
   }
 
@@ -151,9 +151,9 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.on('will-attach-webview', event => event.preventDefault());
     window.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
-      if (isMainFrame && !isSameDocument) releaseVideos();
+      if (isMainFrame && !isSameDocument) releaseMedia();
     });
-    window.webContents.on('render-process-gone', releaseVideos);
+    window.webContents.on('render-process-gone', releaseMedia);
     if (devTools) {
       window.webContents.on('before-input-event', (event, input) => {
         if (input.key !== 'F12' || input.type !== 'keyDown' || input.isAutoRepeat) return;
@@ -164,7 +164,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     window.on('closed', () => {
       closeCallWindow();
       pickedAttachment = window = undefined;
-      releaseVideos();
+      releaseMedia();
     });
     window.on('page-title-updated', event => event.preventDefault());
     window.webContents.ipc.handle('blackhole:command', handleCommand);
@@ -248,7 +248,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     realtime.stop();
     notificationSettings.clear();
     pickedAttachment = undefined;
-    releaseVideos();
+    releaseMedia();
   }
   const realtime = new Realtime(api, update => {
     if (update.error === 'ACCOUNT_DISABLED') {
@@ -294,7 +294,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
     'pickAttachment', 'discardPickedAttachment', 'sendAttachment', 'forwardMedia', 'previewAttachment', 'thumbnailAttachment',
     'profile', 'updateProfile', 'copyUsername', 'sendVoice',
     'restoreSession', 'cachedConversations', 'cachedHistory', 'clearMediaCache',
-    'loadInlineVideo', 'cancelInlineVideo', 'openVideo', 'closeVideo', 'saveAttachment',
+    'loadInlineVideo', 'cancelInlineVideo', 'cancelMediaLoad', 'openVideo', 'closeVideo', 'saveAttachment',
     'removeContact', 'blockContact', 'unblockContact', 'conversationSettings', 'recallMessage', 'deleteMessageView',
     'startRealtime', 'calls', 'callPreview', 'callSurface',
     'createGroup', 'groupDetails', 'listGroups', 'groupMembers', 'groupInvites', 'inviteGroupMember', 'room',
@@ -383,10 +383,10 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         updateCallWindow(current.call?.id === args?.id ? current.call : null, args?.choices, args?.show === true);
         return { ok: true };
       }
-      const progress = (direction, id = args) => detail => {
+      const progress = (direction, id = args, requestId) => detail => {
         if (event.sender.isDestroyed()) return;
         try {
-          event.sender.send('blackhole:attachment-progress', { ...detail, direction, id });
+          event.sender.send('blackhole:attachment-progress', { ...detail, direction, id, requestId });
         } catch {
           // Closing the window should not interrupt an in-flight transfer.
         }
@@ -455,7 +455,7 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         return { ok: true, data: await api.sendAttachment(conversationId, '语音.wav', progress('upload', conversationId),
           undefined, encryptionMode, replyTo, topicId, scope, { bytes: voice, duration }) };
       }
-      if (command === 'previewAttachment') {
+      if (command === 'previewAttachment' && typeof args === 'string') {
         return { ok: true, data: await api.previewAttachment(args, progress('preview')) };
       }
       if (command === 'thumbnailAttachment') {
@@ -469,19 +469,21 @@ function createServerWindow(profile, { directory, openServer, cache, firstWindow
         }
         return { ok: true, data: preview };
       }
-      if (command === 'loadInlineVideo') {
+      if (command === 'loadInlineVideo' || command === 'previewAttachment') {
         const { id, requestId } = args ?? {};
-        if (!Number.isSafeInteger(requestId) || inlineTransfers.has(requestId)) throw new DesktopError('REQUEST_INVALID');
+        if (!Number.isSafeInteger(requestId) || mediaTransfers.has(requestId)) throw new DesktopError('REQUEST_INVALID');
         const controller = new AbortController();
-        inlineTransfers.set(requestId, controller);
+        mediaTransfers.set(requestId, controller);
         try {
-          return { ok: true, data: await api.previewAttachment(id, undefined, true, controller.signal) };
+          const inline = command === 'loadInlineVideo';
+          const emit = inline ? undefined : progress('preview', id, requestId);
+          return { ok: true, data: await api.previewAttachment(id, emit, inline, controller.signal) };
         } finally {
-          if (inlineTransfers.get(requestId) === controller) inlineTransfers.delete(requestId);
+          if (mediaTransfers.get(requestId) === controller) mediaTransfers.delete(requestId);
         }
       }
-      if (command === 'cancelInlineVideo') {
-        inlineTransfers.get(args)?.abort();
+      if (command === 'cancelInlineVideo' || command === 'cancelMediaLoad') {
+        mediaTransfers.get(args)?.abort();
         return { ok: true };
       }
       if (command === 'openVideo') {

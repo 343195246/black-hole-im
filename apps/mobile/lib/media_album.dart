@@ -260,12 +260,14 @@ class AlbumMessage extends StatelessWidget {
     required this.session,
     required this.allowDownload,
     required this.playback,
+    this.openMedia,
   });
   final MediaAlbum album;
   final ImApi api;
   final Session session;
   final bool allowDownload;
   final InlineVideoPlayback playback;
+  final Future<void> Function(FixtureAttachment)? openMedia;
 
   @override
   Widget build(BuildContext context) {
@@ -299,6 +301,21 @@ class AlbumMessage extends StatelessWidget {
                         inlinePlayback: playback,
                         compactLabel: '${index + 1}/${album.items.length}',
                         allowDownload: allowDownload,
+                        onOpenGallery: () =>
+                            openMedia?.call(item) ??
+                            showMediaGallery(
+                              context,
+                              items: [
+                                for (final entry in album.items)
+                                  (
+                                    attachment: entry,
+                                    allowDownload: allowDownload,
+                                  ),
+                              ],
+                              initialIndex: index,
+                              api: api,
+                              session: session,
+                            ),
                       ),
                     ),
                 ],

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -55,7 +56,6 @@ class MediaAlbum {
 }
 
 const maxAttachmentSize = 100000000;
-const maxAttachmentPreview = 8000000;
 const maxVoiceSize = 4000000;
 const maxVoiceDurationMs = 120000;
 const voiceWaveformBars = 32;
@@ -74,6 +74,20 @@ const _mediaTypes = {
   'mov': 'video/quicktime',
 };
 final _cipher = AesGcm.with256bits();
+
+// The VM AES-GCM implementation computes synchronously. Keep large files and
+// streaming video chunks off the isolate that handles scrolling and gestures.
+Future<T> _processMediaBytes<T>(
+  Uint8List bytes,
+  Future<T> Function(Uint8List) process,
+) {
+  if (bytes.length < 128 * 1024) return process(bytes);
+  final transfer = TransferableTypedData.fromList([bytes]);
+  return Isolate.run(
+    () => process(transfer.materialize().asUint8List()),
+    debugName: 'media-crypto',
+  );
+}
 
 bool validVoiceDuration(Object? duration, int size) =>
     duration is int &&
@@ -166,7 +180,7 @@ class FixtureAttachment {
 
   bool get isVideo => type?.startsWith('video/') ?? false;
   bool get isImage => type?.startsWith('image/') ?? false;
-  bool get canPreview => isVideo || (isImage && size <= maxAttachmentPreview);
+  bool get canPreview => isVideo || isImage;
   int get ciphertextSize =>
       size +
       attachmentTagSize *
@@ -245,7 +259,9 @@ class FixtureAttachment {
     }
   }
 
-  Future<Uint8List> open(Uint8List bytes) async {
+  Future<Uint8List> open(Uint8List bytes) => _processMediaBytes(bytes, _open);
+
+  Future<Uint8List> _open(Uint8List bytes) async {
     if (bytes.length != ciphertextSize)
       throw const FormatException('Invalid attachment size');
     if (!chunkedVideo) return _decrypt(bytes, nonce);
@@ -254,9 +270,9 @@ class FixtureAttachment {
     for (var start = 0; start < bytes.length; start += stride) {
       final end = (start + stride).clamp(0, bytes.length);
       plain.add(
-        await openVideoChunk(
+        await _decrypt(
           Uint8List.sublistView(bytes, start, end),
-          start ~/ stride,
+          _chunkNonce(nonce, start ~/ stride),
         ),
       );
     }
@@ -264,7 +280,10 @@ class FixtureAttachment {
   }
 
   Future<Uint8List> openVideoChunk(Uint8List bytes, int index) =>
-      _decrypt(bytes, _chunkNonce(nonce, index));
+      _processMediaBytes(
+        bytes,
+        (part) => _decrypt(part, _chunkNonce(nonce, index)),
+      );
 
   Future<Uint8List> _decrypt(Uint8List bytes, List<int> iv) async {
     final length = bytes.length - attachmentTagSize;
@@ -310,7 +329,17 @@ sealFixtureAttachment(
   String filename, {
   Uint8List? poster,
   int? voiceDurationMs,
-}) async {
+}) => _processMediaBytes(
+  plain,
+  (bytes) => _seal(bytes, filename, poster, voiceDurationMs),
+);
+
+Future<({Uint8List bytes, Map<String, Object?> metadata})> _seal(
+  Uint8List plain,
+  String filename,
+  Uint8List? poster,
+  int? voiceDurationMs,
+) async {
   final key = await _cipher.newSecretKey();
   final name = _safeName(filename);
   if (voiceDurationMs != null &&

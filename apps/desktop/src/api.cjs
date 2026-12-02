@@ -596,6 +596,10 @@ class DesktopApi {
     return { ...page, items: page.items.map(({ cached_attachment, cached_attachments, ...row }) => {
       if (cached_attachment) this.#attachments.set(cached_attachment.id, cached_attachment);
       for (const entry of cached_attachments ?? []) this.#attachments.set(entry.id, entry);
+      const item = row.fixture_attachment;
+      if (item && !item.preview && canPreview(item.type, item.size)) {
+        return { ...row, fixture_attachment: { ...item, preview: true } };
+      }
       return row;
     }) };
   }
@@ -995,7 +999,7 @@ class DesktopApi {
       this.#attachments.set(attachment.id, attachment);
       return {
         id: attachment.id, name: attachment.name, size: attachment.size,
-        type: attachment.type, preview: attachment.albumImage || canPreview(attachment.type, attachment.size),
+        type: attachment.type, preview: canPreview(attachment.type, attachment.size),
         inline: attachment.albumImage || canLoadInline(attachment.type, attachment.size),
         streaming: attachment.video_chunks === 1,
         ...(attachment.voice_duration_ms ? { voiceDuration: attachment.voice_duration_ms } : {}),
@@ -1179,9 +1183,10 @@ class DesktopApi {
   }
 
   async #attachmentBytes(attachmentId, preview, onProgress, inline = false, signal) {
+    signal?.throwIfAborted();
     const entry = this.#attachments.get(id(attachmentId));
-    if (!entry || (!entry.albumImage && ((inline && !canLoadInline(entry.type, entry.size)) ||
-        (preview && !canPreview(entry.type, entry.size))))) throw new DesktopError('RESOURCE_NOT_FOUND');
+    if (!entry || (inline && !entry.albumImage && !canLoadInline(entry.type, entry.size)) ||
+        (preview && !canPreview(entry.type, entry.size))) throw new DesktopError('RESOURCE_NOT_FOUND');
     const expected = ciphertextSize(entry);
     const epoch = this.#cacheEpoch;
     const generation = this.#sessionGeneration;
@@ -1197,6 +1202,7 @@ class DesktopApi {
     let location;
     try {
       await this.#deviceEndpoint();
+      signal?.throwIfAborted();
       location = await this.#mediaLocation(entry.id, preview);
     } catch (error) {
       if (preview && error.code === 'NETWORK_UNAVAILABLE') {
@@ -1208,6 +1214,7 @@ class DesktopApi {
       }
       throw error;
     }
+    signal?.throwIfAborted();
     const local = cached();
     if (local) return local;
     const timeout = AbortSignal.timeout(120000);

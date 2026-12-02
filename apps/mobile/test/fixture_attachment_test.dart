@@ -96,6 +96,41 @@ void main() {
     },
   );
 
+  test(
+    'large images and video chunks authenticate on a media worker',
+    () async {
+      final plain = Uint8List(videoChunkSize + 19)..last = 42;
+      for (final name in ['image.jpg', 'clip.mp4']) {
+        final sealed = await sealFixtureAttachment(plain, name);
+        final item = FixtureAttachment.fromMetadata({
+          'id': 'test',
+          ...sealed.metadata,
+        })!;
+        expect(await item.open(sealed.bytes), plain);
+        if (item.chunkedVideo) {
+          final chunk = Uint8List.sublistView(
+            sealed.bytes,
+            0,
+            videoChunkSize + attachmentTagSize,
+          );
+          expect(
+            await item.openVideoChunk(chunk, 0),
+            Uint8List.sublistView(plain, 0, videoChunkSize),
+          );
+          await expectLater(
+            item.openVideoChunk(chunk, 1),
+            throwsA(isA<SecretBoxAuthenticationError>()),
+          );
+        }
+        sealed.bytes[0] ^= 1;
+        await expectLater(
+          item.open(sealed.bytes),
+          throwsA(isA<SecretBoxAuthenticationError>()),
+        );
+      }
+    },
+  );
+
   test('new images carry a preview type and can be decrypted', () async {
     final contents = Uint8List.fromList([1, 2, 3]);
     final sealed = await sealFixtureAttachment(contents, 'example.png');

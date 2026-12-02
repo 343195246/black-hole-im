@@ -2275,6 +2275,7 @@ function formatBytes(size) {
 
 function releaseViewer() {
   viewerVersion++;
+  if (viewer?.requestId) void call('cancelMediaLoad', viewer.requestId).catch(() => {});
   const surface = element('viewer-media');
   const video = surface.querySelector('video');
   video?.pause();
@@ -2338,21 +2339,29 @@ async function forwardMessage(row) {
 function gallery() {
   return timelineRows.flatMap(row => row.content_state === 'RECALLED' ? [] :
     (row.fixture_album ?? (row.fixture_attachment ? [row.fixture_attachment] : []))
-      .filter(item => item.preview).map(item => ({ ...item, messageId: row.message_id })));
+      .filter(item => item.preview && /^(image|video)\//.test(item.type)).map(item => ({ ...item, messageId: row.message_id })));
 }
 
-function galleryOffset(delta) {
+function moveViewer(delta) {
   const entries = gallery();
-  const index = entries.findIndex(entry => entry.id === viewer?.id);
-  return index < 0 ? undefined : entries[index + delta];
+  const index = entries.findIndex(item => item.id === viewer?.id && item.messageId === viewer.messageId);
+  if (index >= 0 && entries[index + delta]) void openMedia(entries[index + delta]);
 }
 
-function updateViewerNavigation() {
-  const focused = document.activeElement;
-  element('previous-media').disabled = !galleryOffset(-1);
-  element('next-media').disabled = !galleryOffset(1);
-  element('save-viewer-media').hidden = !downloadAllowed(state.messages.get(viewer?.messageId));
-  if (focused?.disabled) element('close-attachment-preview').focus();
+function updateViewerNavigation(focused = document.activeElement) {
+  const entries = gallery();
+  const index = entries.findIndex(item => item.id === viewer?.id && item.messageId === viewer.messageId);
+  if (index < 0) return closeMediaViewer();
+  const previous = element('previous-media');
+  const next = element('next-media');
+  previous.disabled = index === 0;
+  next.disabled = index === entries.length - 1;
+  element('viewer-position').textContent = (index + 1) + ' / ' + entries.length;
+  element('save-viewer-media').hidden = !downloadAllowed(state.messages.get(viewer.messageId));
+  if (focused?.disabled || focused?.hidden || !element('attachment-preview').contains(document.activeElement)) {
+    const target = !next.disabled ? next : !previous.disabled ? previous : element('close-attachment-preview');
+    target.focus({ preventScroll: true });
+  }
 }
 
 function releaseVideoUrl(url) {
@@ -2376,14 +2385,15 @@ function observeVideoBuffer(video, indicator) {
   }
 }
 
-async function openMedia(attachment) {
+async function openMedia(attachment, opener = viewer?.opener) {
+  const focused = document.activeElement;
   releaseViewer();
   const version = viewerVersion;
-  viewer = { id: attachment.id, messageId: attachment.messageId };
+  viewer = { id: attachment.id, messageId: attachment.messageId, opener };
   const dialog = element('attachment-preview');
   const surface = element('viewer-media');
   element('attachment-preview-title').textContent = attachment.name;
-  const poster = posterUrl(attachment.poster || recentVideoPosters.get(attachment.id));
+  const poster = posterUrl(attachment.thumbnail || attachment.poster || recentVideoPosters.get(attachment.id));
   if (poster) {
     const image = node('img');
     image.src = poster;
@@ -2396,14 +2406,31 @@ async function openMedia(attachment) {
   if (buffer) surface.append(buffer);
   if (!dialog.open) dialog.showModal();
   updateInlinePlayback();
-  updateViewerNavigation();
+  updateViewerNavigation(focused);
+  if (!viewer) return;
+  function showFailure() {
+    if (version !== viewerVersion || !dialog.open) return;
+    const error = node('div', 'viewer-error');
+    const retry = node('button', '', '重新加载');
+    retry.type = 'button';
+    retry.onclick = () => void openMedia(attachment);
+    error.append(node('p', '', '此媒体加载失败。'), retry);
+    const playerHadFocus = surface.contains(document.activeElement);
+    surface.replaceChildren(error);
+    if (playerHadFocus) retry.focus();
+  }
   try {
     let blob;
-    const url = attachment.streaming ? await call('openVideo', attachment.id) : await call('previewAttachment', attachment.id)
-      .then(preview => {
-        blob = new Blob([preview.bytes], { type: preview.type });
-        return URL.createObjectURL(blob);
-      });
+    let url;
+    if (attachment.streaming) url = await call('openVideo', attachment.id);
+    else {
+      const requestId = ++nextMediaRequestId;
+      viewer.requestId = requestId;
+      const preview = await call('previewAttachment', { id: attachment.id, requestId });
+      if (version !== viewerVersion || !dialog.open) return;
+      blob = new Blob([preview.bytes], { type: preview.type });
+      url = URL.createObjectURL(blob);
+    }
     if (version !== viewerVersion || !dialog.open) {
       releaseVideoUrl(url);
       return;
@@ -2411,9 +2438,7 @@ async function openMedia(attachment) {
     const video = Boolean(buffer);
     const player = node(video ? 'video' : 'img');
     viewer.url = url;
-    player.addEventListener('error', () => {
-      if (version === viewerVersion) surface.textContent = '无法打开此媒体，可下载后查看。';
-    }, { once: true });
+    player.addEventListener('error', showFailure, { once: true });
     if (video) {
       player.controls = true;
       player.playsInline = true;
@@ -2434,9 +2459,12 @@ async function openMedia(attachment) {
     player.src = url;
     if (video) void player.play().catch(() => {});
   } catch {
-    if (version === viewerVersion) surface.textContent = '媒体加载失败，请关闭后重试。';
+    showFailure();
   } finally {
-    if (version === viewerVersion) element('viewer-progress').hidden = true;
+    if (version === viewerVersion) {
+      delete viewer.requestId;
+      element('viewer-progress').hidden = true;
+    }
   }
 }
 
@@ -2469,7 +2497,7 @@ const inlinePositions = new Map();
 const recentVideoPosters = new Map();
 const pendingThumbnails = new Set();
 let thumbnailRequests = 0;
-let nextInlineRequestId = 0;
+let nextMediaRequestId = 0;
 
 function posterUrl(poster) {
   return poster ? 'data:image/jpeg;base64,' + poster : '';
@@ -2630,7 +2658,7 @@ function updateInlinePlayback() {
   if (!enabled) return;
   for (const cover of visibleVideos) {
     if (!cover.isConnected || cover.dataset.videoFailed || inlineVideos.has(cover)) continue;
-    const player = { cover, id: ++nextInlineRequestId };
+    const player = { cover, id: ++nextMediaRequestId };
     inlineVideos.set(cover, player);
     void loadInlineVideo(player);
   }
@@ -2796,7 +2824,7 @@ window.blackhole?.onAttachmentProgress?.(event => {
   if (event.direction === 'upload') {
     if (event.id === state.selected?.conversation_id) showTransfer(element('attachment-upload-progress'), event);
   } else if (event.direction === 'preview') {
-    if (event.id === viewer?.id && element('attachment-preview').open) showTransfer(element('viewer-progress'), event);
+    if (event.requestId && event.requestId === viewer?.requestId && element('attachment-preview').open) showTransfer(element('viewer-progress'), event);
   } else {
     const download = attachmentDownloads.get(event.id);
     if (!download) return;
@@ -2840,7 +2868,7 @@ function addAttachment(item, attachment, row) {
   if (media) {
     const cover = node('button', 'media-cover');
     cover.type = 'button';
-    cover.addEventListener('click', () => void openMedia({ ...attachment, messageId: row.message_id }));
+    cover.addEventListener('click', () => void openMedia({ ...attachment, messageId: row.message_id }, cover));
     cover.disabled = !attachment.preview;
     const title = (video ? '播放视频' : '查看图片') + '：' + attachment.name;
     cover.setAttribute('aria-label', title);
@@ -3202,10 +3230,7 @@ function paintHistory(followLatest) {
   rebuildDateSeparators();
   rebuildOffsets();
   renderTimeline(followLatest ? rowOffsets.at(-1) + 16 : anchorScrollTop(anchor), followLatest, anchor);
-  if (viewer) {
-    if (gallery().some(attachment => attachment.id === viewer.id)) updateViewerNavigation();
-    else closeMediaViewer();
-  }
+  if (viewer) updateViewerNavigation();
 }
 
 window.blackhole?.onRealtime?.(({ snapshot, reset, events, error, ready }) => {
@@ -5058,24 +5083,26 @@ element('close-attachment-preview').addEventListener('click', () => element('att
 element('zoom-viewer-image').addEventListener('click', toggleViewerZoom);
 element('attachment-preview').addEventListener('close', event => {
   if (!event.currentTarget.open) {
+    const opener = viewer?.opener;
     releaseViewer();
     updateInlinePlayback();
+    if (opener && document.activeElement === document.body && !document.querySelector('dialog[open]')) {
+      const replacement = timeline.querySelector('.media-cover[data-thumbnail="' + CSS.escape(opener.dataset.thumbnail) + '"]');
+      (replacement ?? element('thread-details')).focus({ preventScroll: true });
+    }
   }
 });
 for (const [id, delta] of [['previous-media', -1], ['next-media', 1]]) {
-  element(id).addEventListener('click', () => {
-    const attachment = galleryOffset(delta);
-    if (attachment) void openMedia(attachment);
-  });
+  element(id).addEventListener('click', () => moveViewer(delta));
 }
 element('attachment-preview').addEventListener('keydown', event => {
-  if (event.target.tagName === 'VIDEO') return;
+  if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const delta = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
-  const attachment = delta && galleryOffset(delta);
-  if (!attachment) return;
+  if (!delta) return;
   event.preventDefault();
-  void openMedia(attachment);
-});
+  event.stopPropagation();
+  moveViewer(delta);
+}, true);
 click('save-viewer-media', 'viewer-feedback', async () => {
   if (!viewer) return;
   const current = viewer;

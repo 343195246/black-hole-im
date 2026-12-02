@@ -25,6 +25,7 @@ import 'attachment_message.dart';
 import 'user_profile.dart';
 import 'voice_message.dart';
 import 'media_album.dart';
+import 'message_media_cache.dart';
 
 part 'group_management.dart';
 part 'report_dialog.dart';
@@ -2925,8 +2926,10 @@ class _ConversationState extends State<_Conversation>
   final _historyScroll = ScrollController();
   final _ownMessages = <String, String>{};
   final _inlinePlayback = InlineVideoPlayback();
+  VoidCallback? _checkOpenGallery;
   final _voicePlayback = ValueNotifier<Object?>(null);
   final _messageIndex = <String, JsonObject>{};
+  final _mediaCache = MessageMediaCache();
   final _messageChanges = <String, JsonObject?>{};
   bool _changingMessage = false;
   final _forwardRequests = <(String, String), String>{};
@@ -3361,6 +3364,13 @@ class _ConversationState extends State<_Conversation>
     unawaited(widget.onBanned({...?_room, 'conversation_id': widget.id}, true));
   }
 
+  void _forgetMessageMedia(String id, JsonObject? row) {
+    _mediaCache.forget(id);
+    if (row?['attachment_ids'] case final List ids) {
+      _inlinePlayback.thumbnails.forgetAttachments(ids.whereType<String>());
+    }
+  }
+
   void _onRealtimeUpdate(RealtimeUpdate update) {
     if (_banned) return;
     if (update.data['conversation'] case final JsonObject row
@@ -3372,6 +3382,7 @@ class _ConversationState extends State<_Conversation>
       } else {
         _roomRefreshGeneration++;
         setState(() => _room = {...?_room, ...row});
+        _checkOpenGallery?.call();
       }
       return;
     }
@@ -3455,9 +3466,11 @@ class _ConversationState extends State<_Conversation>
             _messageChanges.containsKey(id) && _messageChanges[id] == null)
           return;
         final message = _messageIndex[id];
+        _forgetMessageMedia(id, message);
         final recalled =
             <String, dynamic>{...?message, ...data, 'content_state': 'RECALLED'}
               ..remove('attachment_ids')
+              ..remove('cloud_content')
               ..remove('envelope');
         setState(() {
           _cleartext.remove(id);
@@ -3472,6 +3485,7 @@ class _ConversationState extends State<_Conversation>
       case 'message.view_deleted':
         final id = data['message_id'];
         if (id is! String) return;
+        _forgetMessageMedia(id, _messageIndex[id]);
         setState(() {
           _cleartext.remove(id);
           _messageChanges[id] = null;
@@ -3507,6 +3521,7 @@ class _ConversationState extends State<_Conversation>
         final updated = {...?_room, ...room};
         _room = {...updated, 'can_send': _canSendInRoom(updated)};
       });
+      _checkOpenGallery?.call();
     } on ImApiError catch (error) {
       if (generation == _roomRefreshGeneration && _handleBan(error)) return;
       if (mounted &&
@@ -3579,11 +3594,16 @@ class _ConversationState extends State<_Conversation>
       BigInt.tryParse('${row['seq']}') ?? BigInt.zero;
 
   void _rebuildMessageList() {
+    if (_messageIndex.isEmpty) {
+      _mediaCache.clear();
+      _inlinePlayback.thumbnails.clear();
+    }
     _messages = _messageIndex.values.toList()
       ..sort((a, b) => _sequence(b).compareTo(_sequence(a)));
     _messagePositions = {
       for (final (index, row) in _messages.indexed) row['message_id']!: index,
     };
+    _checkOpenGallery?.call();
   }
 
   Future<bool> _send({FileType? pick, VoiceDraft? voice}) async {
@@ -3774,6 +3794,7 @@ class _ConversationState extends State<_Conversation>
         await widget.api.recallMessage(widget.session, id);
         updated = {...row, 'content_state': 'RECALLED'}
           ..remove('attachment_ids')
+          ..remove('cloud_content')
           ..remove('envelope');
       } else {
         await widget.api.deleteMessageView(widget.session, id);
@@ -3785,7 +3806,9 @@ class _ConversationState extends State<_Conversation>
         recall: recall,
       );
       if (!mounted) return;
+      _forgetMessageMedia(id, row);
       setState(() {
+        _cleartext.remove(id);
         _ownMessages.remove(id);
         _messageChanges[id] = updated;
         if (updated == null) {
@@ -3918,12 +3941,10 @@ class _ConversationState extends State<_Conversation>
   Future<void> _showMessageActions(JsonObject row) async {
     final available = row['content_state'] != 'RECALLED';
     final content = _message(row);
-    final legacy = FixtureAttachment.fromPayload(
-      content,
-      row['attachment_ids'],
-    );
+    final parsed = _mediaContent(row, content);
+    final legacy = parsed.attachment;
     final items =
-        MediaAlbum.parse(content, row['attachment_ids'])?.items ??
+        parsed.album?.items ??
         [if (legacy != null && (legacy.isImage || legacy.isVideo)) legacy];
     final media = available && items.isNotEmpty;
     final timestamp = _messageTimestamp(row);
@@ -4170,6 +4191,77 @@ class _ConversationState extends State<_Conversation>
     );
   }
 
+  Future<void> _openGallery(
+    JsonObject selectedRow,
+    FixtureAttachment selected,
+  ) async {
+    final items = <MediaGalleryItem>[];
+    final sources = <String, ({List ids, bool download})>{};
+    final work = Stopwatch()..start();
+    var initialIndex = -1;
+    // History is stored newest first. Swiping left advances in reading order.
+    for (final row in _messages.reversed) {
+      final ids = row['attachment_ids'];
+      if (ids is! List || ids.isEmpty || row['content_state'] == 'RECALLED')
+        continue;
+      // Decoding many older album descriptors can otherwise occupy a full frame.
+      if (work.elapsedMicroseconds >= 5000) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted || _banned || !_viewed) return;
+        work.reset();
+      }
+      final media = _mediaContent(row, _message(row));
+      final attachments =
+          media.album?.items ?? [if (media.attachment case final item?) item];
+      final allow = _canDownload(row);
+      final id = row['message_id'] as String;
+      for (final attachment in attachments) {
+        if (!attachment.canPreview) continue;
+        if (id == selectedRow['message_id'] && attachment.id == selected.id) {
+          initialIndex = items.length;
+        }
+        sources[id] ??= (ids: ids, download: allow);
+        items.add((attachment: attachment, allowDownload: allow));
+      }
+    }
+    bool sourcesAvailable() {
+      for (final source in sources.entries) {
+        final row = _messageIndex[source.key];
+        final ids = row?['attachment_ids'];
+        if (row == null ||
+            row['content_state'] == 'RECALLED' ||
+            row['content_state'] == 'KEY_UNAVAILABLE' ||
+            ids is! List ||
+            !listEquals(ids, source.value.ids) ||
+            _canDownload(row) != source.value.download) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (initialIndex < 0 || _banned || !sourcesAvailable()) return;
+    _voicePlayback.value = null;
+    try {
+      await showMediaGallery(
+        context,
+        items: items,
+        initialIndex: initialIndex,
+        api: widget.api,
+        session: widget.session,
+        onOpened: (route) {
+          _checkOpenGallery = () {
+            if (route.isActive && !sourcesAvailable()) {
+              route.navigator?.removeRoute(route);
+            }
+          };
+        },
+      );
+    } finally {
+      _checkOpenGallery = null;
+    }
+  }
+
   Widget _messageTile(JsonObject row, DateTime? timestamp) {
     final content = _message(row);
     final own = !_channel && _isOwnMessage(row);
@@ -4193,24 +4285,11 @@ class _ConversationState extends State<_Conversation>
         receipt = '已送达';
       }
     }
-    final attachment = _composerReady
-        ? FixtureAttachment.fromPayload(
-            content,
-            row['attachment_ids'],
-            cloudMessage: row['encryption_mode'] == 'CLOUD'
-                ? "${widget.id}|${row['message_id']}"
-                : null,
-          )
-        : null;
-    final album = _composerReady
-        ? MediaAlbum.parse(
-            content,
-            row['attachment_ids'],
-            cloudMessage: row['encryption_mode'] == 'CLOUD'
-                ? "${widget.id}|${row['message_id']}"
-                : null,
-          )
-        : null;
+    final parsed = _composerReady
+        ? _mediaContent(row, content)
+        : emptyMessageMedia;
+    final attachment = parsed.attachment;
+    final album = parsed.album;
     final time = timestamp == null
         ? null
         : MaterialLocalizations.of(context).formatTimeOfDay(
@@ -4287,6 +4366,7 @@ class _ConversationState extends State<_Conversation>
                             session: widget.session,
                             allowDownload: _canDownload(row),
                             playback: _inlinePlayback,
+                            openMedia: (item) => _openGallery(row, item),
                           )
                         else if (attachment?.voiceDurationMs
                             case final duration?)
@@ -4308,6 +4388,7 @@ class _ConversationState extends State<_Conversation>
                             api: widget.api,
                             session: widget.session,
                             inlinePlayback: _inlinePlayback,
+                            onOpenGallery: () => _openGallery(row, attachment),
                           )
                         else
                           Text(
@@ -4503,10 +4584,19 @@ class _ConversationState extends State<_Conversation>
     );
   }
 
+  MessageMedia _mediaContent(JsonObject row, String text) => _mediaCache.read(
+    row['message_id'],
+    text,
+    row['attachment_ids'],
+    cloudMessage: row['encryption_mode'] == 'CLOUD'
+        ? "${widget.id}|${row['message_id']}"
+        : null,
+  );
+
   String _summary(JsonObject row) {
     final text = _message(row);
     if (!isAttachmentPayload(text)) return text;
-    final album = MediaAlbum.parse(text, row['attachment_ids']);
+    final album = _mediaContent(row, text).album;
     if (album == null) return '附件消息';
     return album.caption.isEmpty ? '${album.items.length} 个媒体' : album.caption;
   }
