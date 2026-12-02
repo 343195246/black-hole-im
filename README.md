@@ -84,6 +84,8 @@ npm --prefix backend run instance -- issue 1 24
 
 ## 启动客户端
 
+第一次连接自托管实例、邀请好友或创建频道时，可按[聊天客户端操作手册](docs/client-guide.md)操作。
+
 管理后台可通过 `npm --prefix frontend ci` 和 `npm --prefix frontend run dev` 启动。默认地址是 `http://127.0.0.1:5173`。[管理后台运行说明](frontend/README.md)
 
 各端的联调范围、依赖和测试方法见 [Electron 桌面端](apps/desktop/README.md) 与 [Flutter 移动端](apps/mobile/README.md)。

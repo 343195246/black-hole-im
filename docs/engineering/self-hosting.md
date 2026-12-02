@@ -20,13 +20,15 @@ docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml
 docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml exec api node scripts/instance.mjs issue 1 24
 ```
 
-将末尾命令换为 `revoke <id>` 可撤销邀请，换为 `mode PUBLIC` 或 `mode INVITE` 可切换准入。切换立即生效。环境变量 `IM_INITIAL_ACCESS_MODE` 只控制首次创建实例时的模式。
+将末尾命令换为 `revoke <id>` 可撤销邀请。使用 `mode PUBLIC` 开放注册，使用 `mode INVITE` 要求新用户凭邀请注册，切换立即生效。环境变量 `IM_INITIAL_ACCESS_MODE` 只设置实例首次创建时的注册策略。两种注册策略都可以搭配下节的连接密钥。
 
 ## 私有实例的连接密钥
 
 创建私有实例时，在配置生成命令末尾加 `--require-access-key`。生成器在终端显示一次访问密钥，将 SHA-256 摘要保存在 `IM_INSTANCE_ACCESS_KEY_SHA256`。请通过私密渠道把访问密钥交给使用者。客户端在首次连接时提示输入，并按 HTTPS 来源和实例身份保存。实例 UUID、用户口令和注册邀请码各自用于不同的检查。
 
 轮换时运行 `node backend/scripts/configure-self-hosted.mjs --new-access-key`，把新的摘要写入该实例环境文件，再运行 `docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml up -d --force-recreate api`。旧连接随服务重启断开，客户端随后需输入新密钥。清空摘要并重建 API 可恢复公开连接。管理后台、健康检查及媒体服务器回调使用各自的访问规则。
+
+将服务器 HTTPS 地址和[聊天客户端操作手册](../client-guide.md)发给使用者。私有实例还需私下交付访问密钥；仅邀请注册的实例需向新用户单独签发注册邀请码。
 
 ## 升级和恢复
 

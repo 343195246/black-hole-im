@@ -4,6 +4,8 @@ Android 和 iOS 客户端可连接独立部署的服务端。在「服务器」�
 
 ## 运行
 
+连接实例、批准新设备、发起单聊及管理群组和频道的步骤见[聊天客户端操作手册](../../docs/client-guide.md)。
+
 [Android 真机调试](android-device-debugging.md)介绍 Windows 下通过 Wi‑Fi 编译、安装和调试最新客户端的步骤。
 
 Windows 下从仓库根目录运行 `pwsh -File scripts/start-local-client.ps1 -Client Mobile`，启动器会读取根目录 `.env` 的移动端配置。

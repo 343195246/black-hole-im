@@ -1,6 +1,6 @@
 # Black Hole IM Electron
 
-Electron Windows 客户端的首轮联调实现。提供短信注册、密码登录、设备验证、好友申请、单聊文本、历史分页及已读。服务端与跨端测试的整体步骤见[工程文档](../../docs/engineering/development.md)。
+Electron Windows 客户端可连接多个自托管实例，支持短信注册、设备验证以及端到端加密的单聊、群组和频道。日常使用见[聊天客户端操作手册](../../docs/client-guide.md)，服务端与跨端测试见[工程文档](../../docs/engineering/development.md)。
 
 ## 连接独立服务器
 
