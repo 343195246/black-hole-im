@@ -103,3 +103,12 @@ docker compose --env-file .env.hosted -f infrastructure/self-hosted/compose.yaml
 使用独立数据库和系统服务时，构建 `backend`，通过 `node backend/dist/main.js --db-init --env-file <配置文件>` 迁移，再通过 `node --env-file=<配置文件> backend/dist/main.js --production` 启动。原生配置需要显式设置 `IM_DATABASE_URL`、`IM_MEDIA_ORIGIN=https://你的域名`、`IM_SERVICE_ADMIN_ORIGIN` 及上述密钥。保持默认回环监听，将 HTTPS 反向代理指向该监听地址。配置文件中的 `IM_DEV_FIXTURES=1`、固定短信码和固定恢复邮件码会阻止正式入口启动。
 
 已有联调数据库中的应用会标记为联调实例。为自托管服务创建独立数据库，可避免测试设备、测试验证码和真实账号混用。
+
+## 常见问题
+
+| 现象 | 检查项 |
+| --- | --- |
+| HTTPS 地址无法访问 | 确认公网 DNS 指向目标主机、TCP 80/443 可从公网访问且未被其他进程占用，再查看 Caddy 日志 |
+| 客户端能连接但无法注册 | 在目标节点确认 Twilio 已启用且通过投递测试，核对注册策略和邀请码剩余次数 |
+| 通话页面显示已配置但无法接通 | 检查 LiveKit 的 WSS 地址、入会代理和媒体端口，再确认本节点通话开关和会话类型 |
+| 重跑部署提示已有数据卷 | 先恢复与这些卷对应的原配置，或用 `--env-file` 指定它的位置 |

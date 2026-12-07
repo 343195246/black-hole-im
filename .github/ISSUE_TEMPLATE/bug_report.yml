@@ -1,0 +1,45 @@
+name: Bug report
+description: Report an ordinary problem with the server, clients, or admin console.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, follow the [security policy](https://github.com/343195246/black-hole-im/blob/main/SECURITY.md).
+        Use synthetic data and remove credentials and personal information from logs and screenshots.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      multiple: true
+      options:
+        - Server or self-hosting
+        - Android
+        - iOS
+        - Windows desktop
+        - Admin console
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version or commit and environment
+      description: Include the operating system and deployment or build mode.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted logs or screenshots

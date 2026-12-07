@@ -2,6 +2,8 @@
 
 版本 v0.4 · 研发评审稿
 
+[English project overview](../README.md) · [简体中文项目主页](../README.zh-CN.md)
+
 Black Hole IM 支持独立部署聊天服务器，部署者可以分别设置连接是否需要密钥、注册是否需要邀请码。Flutter Android/iOS 和 Electron Windows 客户端可切换服务器，在各自实例中使用单聊、群组和频道。新建会话默认使用端到端加密。
 
 | 文档 | 用途 |

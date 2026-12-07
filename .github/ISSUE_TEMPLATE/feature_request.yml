@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an improvement to Black Hole IM.
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      multiple: true
+      options:
+        - Server or self-hosting
+        - Android
+        - iOS
+        - Windows desktop
+        - Admin console
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Explain who would use this and what they need to accomplish.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include any relevant alternatives, compatibility needs or privacy implications.
+    validations:
+      required: true

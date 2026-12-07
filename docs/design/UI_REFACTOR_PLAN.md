@@ -10,6 +10,18 @@
 
 在 Windows 开发机的 Dart VM 上，连续解密三份 2 MiB 图片载荷，使用 4 毫秒周期的定时器测量主 isolate 的最长回调间隔。预热后三轮分别从 687、738、830 毫秒降至 17、17、16 毫秒。该测量覆盖解密期间的事件响应。Android、iOS 的滚动和视频渲染帧耗时需要在真机上采集。
 
+## README 截图来源
+
+| 画面 | 采集版本及环境 |
+| --- | --- |
+| [Windows 会话列表与聊天](../../output/playwright/event-horizon/desktop-horizon-dark.png) | `6d21296` 的 Electron 原生客户端，连接本地联调节点，使用合成会话和深色事件视界 |
+| [Flutter 聊天](../../output/playwright/event-horizon/mobile-horizon-light.png) | `6d21296` 的 Flutter 共享界面，使用合成会话和浅色事件视界。原始记录未注明移动设备型号或系统版本 |
+| [浏览器举报审核](../../output/playwright/ui-admin-08/review-1440.png) | `57e7251` 的 Vue 运营后台，Playwright 宽屏演示，使用合成审核数据 |
+
+README 展示提交时的真实界面，所示主题、聊天与审核入口仍在当前源码中。更多状态可查看 [Flutter 会话列表基线](../../output/playwright/ui-mobile-01/mobile-widget-inbox-light.png)、[Windows 群组管理](../../output/playwright/ui-desktop-06/group-owner-light.png)、[Windows 频道订阅](../../output/playwright/ui-desktop-06/channel-subscriber-narrow-dark.png)和[服务配置演示](../../output/playwright/ui-admin-08/services-1440.png)。
+
+发布前补拍 Android 和 iOS 原生会话列表及聊天、移动和桌面的选服与切换、当前版本的群组和频道，以及使用合成数据的节点账号管理。按对应平台的构建文档在隔离实例采集日夜主题，记录提交号、设备及系统版本。选服示例使用两个测试实例，截图前移除访问密钥、邀请码、真实个人信息及服务配置凭据。[Flutter 构建](../../apps/mobile/README.md) · [Electron 构建](../../apps/desktop/README.md) · [后台构建](../../frontend/README.md)
+
 ## 事件视界皮肤与品牌开屏
 
 | 查看内容 | 预览 |

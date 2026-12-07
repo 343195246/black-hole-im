@@ -35,7 +35,7 @@ node apps/desktop/scripts/smoke-mls.mjs
 
 ## 本地联调
 
-先按[项目 README](../../README.md)配置根目录的 `.env` 并启动 NestJS 联调服务。Windows 下从仓库根目录运行以下命令。
+先按[本机联调指南](../../docs/engineering/development.md#启动本机联调)配置根目录的 `.env` 并启动 NestJS 联调服务。Windows 下从仓库根目录运行以下命令。
 
 ```powershell
 npm --prefix apps/desktop ci

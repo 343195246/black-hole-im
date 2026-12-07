@@ -34,4 +34,4 @@ npm --prefix frontend run build
 
 - [管理后台接口](../docs/api/v1.md#运营后台)
 - [运营后台身份与审核权限](../docs/security/admin-access.md)
-- [项目启动与目录结构](../README.md)
+- [项目启动与目录结构](../docs/engineering/development.md)

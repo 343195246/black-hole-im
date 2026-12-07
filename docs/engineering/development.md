@@ -6,11 +6,12 @@
 
 | 目录 | 负责内容 |
 | --- | --- |
-| `backend` | NestJS API 与 WebSocket 业务模块，共用消息写入及授权入口。独立网关和 Worker 后续在后端目录内实现 |
+| `backend` | NestJS API、WebSocket 网关和进程内 Outbox Worker，共用消息写入及授权入口 |
 | `backend/migrations` | PostgreSQL 迁移，供本地数据库及 Docker 初始化 |
 | `frontend` | Web 管理后台，承载 OIDC 登录、举报审核与审计 |
 | `apps/mobile` | Flutter 项目，面向 Android 与 iOS |
 | `apps/desktop` | Electron 项目，包含主进程、预加载脚本和渲染进程 |
+| `packages/mls_client` | Flutter 与 Electron 本地工作进程共用的 Dart/OpenMLS 实现 |
 | `contracts` | OpenAPI、Protobuf 及跨端测试向量 |
 | `infrastructure/docker`、`tests/integration` | Compose、初始化及端到端联调 |
 
@@ -26,13 +27,66 @@
 | 短信与邮件 | 注册使用测试短信收件箱，恢复使用测试邮件收件箱。投递替身仅在隔离环境启用，验证码不进入业务 API 响应 |
 | 后台身份提供方 | 集成 OIDC 应用启用 MFA，配置回调与允许的签发方、受众。测试身份分别具备不同应用及权限 |
 | 推送 | 联调用可模拟超时、重复和永久失效的供应商替身。预发环境接入真实 APNs 与选定 Android 渠道并用真机验证 |
-| 配置 | 数据库连接串按 `-DatabaseUrl`、根目录 `.env`、进程环境变量的顺序读取。其余配置优先读取进程环境变量。数据库凭证和签名密钥仅用于服务端启动配置。应用空间用固定联调 ID |
+| 配置 | 联调数据库连接串依次取 `--database-url`、本地配置文件、进程环境变量。其余配置优先读取进程环境变量。数据库凭证和签名密钥仅用于服务端启动配置 |
 
 先按数据库迁移文档初始化空库，随后启动实现后的 API、网关和任务服务。联调时启动 Flutter 应用及 Electron 应用，用同一账号跨端验证同步，再用另一个账号验证双向收发。Android 模拟器、iOS 模拟器和真机分别配置可达的 API、WS 及对象存储地址。运营后台另准备一名审核人员。会话、消息、对象与密钥夹具须可重复生成并归属于测试应用空间。工程初始化任务需交付两端启动及打包命令、依赖锁定配置和健康检查。
 
 Flutter 真机通过 HTTPS/WSS 访问集成环境。Electron 可直接使用上表的本机回环地址。生成的 Dart 与 TypeScript 类型应分别用单聊和群聊测试向量验证编码及幂等指纹。
 
-本机启动命令与双账号冒烟测试见 [工程 README](../../README.md)。
+## 启动本机联调
+
+安装 Node.js 22.12 或更新的受支持 LTS 版本。在仓库根目录把 [`.env.example`](../../.env.example) 复制为 `.env`，并安装后端依赖。`.env` 已在 Git 忽略规则中。
+
+```sh
+npm --prefix backend ci
+```
+
+使用本机 PostgreSQL 时，将 `IM_DATABASE_URL` 指向本机开发库并执行迁移。目标库尚未创建时，账号需有建库权限。管理员已创建目标库时，账号需有权在其中创建 schema 和表。[数据库迁移](../database/migrations.md)
+
+```sh
+npm --prefix backend run db:init
+```
+
+也可用模板数据库配置启动开发 Compose。Compose 仅在初始化空卷时执行迁移。已有卷需要在更新代码后运行 `db:init`。更改 `COMPOSE_POSTGRES_*` 时，同步更新服务端数据库连接串。
+
+```sh
+docker compose --env-file .env -f infrastructure/docker/compose.yaml up -d --wait
+```
+
+```sh
+npm --prefix backend run dev
+```
+
+默认 API 地址是 `http://127.0.0.1:8080`，同端口的 `/v1/ws` 提供 WebSocket。需要会话在 API 重启后继续有效时，在本地配置固定的私有 `IM_SIGNING_KEY`。用 `--env-file` 可指定另一份本地配置，相对路径以执行命令时所在的目录解析。用 `--port` 可覆盖监听端口。
+
+使用 pnpm 时，从根目录运行 `pnpm --dir backend dev`，或进入 `backend/` 运行 `pnpm dev`。受信任的局域网联调可用 `pnpm dev --host` 监听所有 IPv4 网卡。回环地址已有同模式健康服务时，重复运行普通 `pnpm dev` 会报告服务已运行。`--host` 遇到端口已占用时，在原终端按 `Ctrl+C` 停止原服务，或用 `pnpm dev --host --port 8081` 启动另一个实例。变更配置后重启原服务才会生效。
+
+浏览器可打开 [Swagger UI](http://127.0.0.1:8080/docs) 或下载 [OpenAPI JSON](http://127.0.0.1:8080/openapi.json)。默认契约位于 [`contracts/openapi/v1.json`](../../contracts/openapi/v1.json)，可用 `IM_OPENAPI_FILE` 指定其他契约绝对路径。契约覆盖规划接口，联调版未实现的路由返回 `501`。
+
+### 启动客户端和管理后台
+
+管理后台用 `npm --prefix frontend ci` 和 `npm --prefix frontend run dev` 启动，默认地址为 `http://127.0.0.1:5173`。[后台运行与构建](../../frontend/README.md)
+
+Windows 下从仓库根目录运行以下命令。Electron 在主进程访问本机 API。Flutter Android 模拟器通过 `10.0.2.2` 访问主机，iOS 构建需要 macOS 与 Xcode。
+
+```powershell
+npm --prefix apps/desktop ci
+pwsh -File scripts/start-local-client.ps1 -Client Desktop
+pwsh -File scripts/start-local-client.ps1 -Client Mobile
+```
+
+启动脚本只向应用传入根目录 `.env` 中的客户端配置。各端优先使用各自的 API 地址，未指定时使用 `IM_ADDR` 的端口以及各平台的默认主机地址。使用合成账号和消息，夹具信封只验证联调传输。[桌面端](../../apps/desktop/README.md) · [移动端](../../apps/mobile/README.md) · [Android 真机调试](../../apps/mobile/android-device-debugging.md)
+
+### 本地注册准入
+
+普通联调实例默认公开注册，自托管模板默认凭邀请注册。下面的命令读取根目录 `.env` 或进程环境中的 `IM_DATABASE_URL` 和 `IM_APP_ID`。第一条可在首次启动 API 前设置为仅邀请注册，第二条签发一张 24 小时内可注册 1 个账号的邀请。
+
+```sh
+npm --prefix backend run instance -- mode INVITE
+npm --prefix backend run instance -- issue 1 24
+```
+
+将 `invite_code` 私下发给注册者，保留 `id` 用于 `npm --prefix backend run instance -- revoke <id>`。用 `npm --prefix backend run instance -- mode PUBLIC` 即时恢复公开注册。生产实例的访问密钥另行控制发现、登录、附件传输和 WebSocket 等连接入口。[自托管准入指南](self-hosting.md#配置短信和发放注册邀请)
 
 ## NestJS 后端
 
@@ -42,11 +96,18 @@ Flutter 真机通过 HTTPS/WSS 访问集成环境。Electron 可直接使用上�
 
 普通开发放开短信发送和输错次数限制，保留验证码内容、有效期与单次消费校验。Flutter 和 Electron 在普通开发模式下会尝试自动完成联调设备验证，失败时可手动重试。手动测试限流和跨设备审批时可使用 `pnpm dev:strict`。两个联调入口仅连接本机 PostgreSQL，API 默认绑定回环地址。添加 `--host` 可监听所有 IPv4 网卡，供受信任的局域网联调使用。在同一个数据库和应用空间切换模式时，已有设备授权会继续生效。自托管入口使用独立实例、随机验证码和签名设备证明。[自托管部署](self-hosting.md)
 
-应用数据库迁移后，从根目录运行 `npm --prefix tests/integration run smoke`。命令读取进程环境或根目录 `.env` 中的 `IM_DATABASE_URL`，在两个随机回环端口启动严格夹具。每次运行使用两个新的 `smoke-<UUID>` 应用空间，测试账号保存在它们各自的空间。测试完成后夹具进程退出。日常节点可同时运行。
+应用数据库迁移后，从根目录安装并运行集成测试。
+
+```sh
+npm --prefix tests/integration ci
+npm --prefix tests/integration run smoke
+```
+
+冒烟命令读取进程环境或根目录 `.env` 中的 `IM_DATABASE_URL`，在两个随机回环端口启动严格夹具。每次运行使用两个新的 `smoke-<UUID>` 应用空间。测试完成后夹具进程退出，合成账号和消息仍按应用 ID 保存在测试库。日常节点可同时运行。默认覆盖跨实例凭证、历史、发送、附件授权、同步游标及快照分页令牌。设置 `IM_TEST_ATTACHMENT_LIMIT=1` 可追加 100 MB 附件完整收发及超限拒绝测试。
 
 复用专门的测试服务时，设置 `IM_TEST_API` 和该服务的 `IM_TEST_APP_ID`。跨节点测试还可指定 `IM_TEST_SECOND_API` 和 `IM_TEST_SECOND_APP_ID`。两台服务需使用不同的测试应用 ID。冒烟测试会在注册前检查各目标的回环地址、夹具模式和应用 ID，拒绝 `local` 或日常节点的应用空间。
 
-本机联调可在启动器与冒烟测试进程中设置同一组六位数字 `IM_DEV_RECOVERY_MAIL_CODE`，验证首次绑定恢复邮箱、恢复码轮换、密码重置、旧会话失效和设备身份保留。夹具直接校验测试码，仅处理合成邮箱；实际邮件收件和失去全部设备后的身份恢复仍待接入。清空该变量可关闭邮件恢复夹具。
+本机联调可在启动器与冒烟测试进程中设置同一组六位数字 `IM_DEV_RECOVERY_MAIL_CODE`，验证首次绑定恢复邮箱、恢复码轮换、密码重置、旧会话失效和设备身份保留。夹具直接校验测试码，仅处理合成邮箱。清空该变量可关闭邮件恢复夹具。自托管实例可配置 SMTP 投递，账号身份恢复使用已绑定邮箱和离线恢复码，旧加密历史仍依赖旧密钥。[设备和恢复边界](../security/e2ee.md#设备身份与密钥生命周期)
 
 ### 本地通话联调
 
@@ -88,7 +149,7 @@ Electron 左侧导航和 Flutter 底栏都设有「会话」「联系人」「�
 
 本地服务支持推送令牌登记和停用，用 `IM_ANDROID_PUSH_PROVIDERS` 配置 Android 渠道允许列表，`IM_PUSH_ENVIRONMENT` 配置环境命名空间。冒烟测试覆盖重复登记、跨设备冲突、令牌撤销和隔离同步。自托管实例支持 APNs 和 FCM 消息任务，发布时仍需验证真机送达及 Windows 托盘驻留。
 
-用户举报接口支持提交和查询本人举报状态，主动附带的证据需明确同意并独立加密存储。运营审核已接入可配置的同源 OIDC 和逐应用授权。附件可使用启用的 MinIO 配置。上线前仍需在实际身份提供方和对象存储上验收。正式短信和端到端加密仍待接入。
+用户举报接口支持提交和查询本人举报状态，主动附带的证据需明确同意并独立加密存储。运营审核支持同源 OIDC 和逐应用授权。自托管实例支持 Twilio 短信和已配置的 MinIO 存储。支持 `MLS_1` 的实例默认用 OpenMLS 创建端到端加密单聊、群组和频道。实际服务商环境、真机、安装包及跨端安全仍按发布要求验收。[自托管指南](self-hosting.md) · [加密验证计划](../security/validation.md)
 
 | 顺序 | 任务 | 可以进入下一项的条件 |
 | --- | --- | --- |

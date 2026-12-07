@@ -1,122 +1,140 @@
+<p align="center"><img src="docs/assets/readme/banner.svg" width="1080" alt="Black Hole IM’s copper Event Horizon emblem on a graphite background"></p>
+
 # Black Hole IM
 
-Black Hole IM 是可独立部署的加密聊天系统。Flutter 移动端与 Electron Windows 客户端可以保存多个服务器地址，并分别管理各实例的账号和设备密钥。部署者可选择公开连接或凭实例密钥连接，并单独设置公开注册或邀请码注册。新建单聊、群组和频道默认使用 MLS 端到端加密。部署自己的服务器见[自托管指南](docs/engineering/self-hosting.md)，产品范围、协议与验收见[项目文档](docs/README.md)。
+**Your Server. Your Space. Your Conversations.**
 
-## 一键部署服务端
+Own your communication infrastructure.
 
-在服务器上启动 Docker 并安装 Compose 插件，将域名指向该主机，开放 TCP 80、443。在仓库根目录运行以下命令，按提示输入域名并选择是否需要连接密钥。Windows 安装 Git for Windows 后也可以双击 [deploy.cmd](deploy.cmd)。
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-b87951)](LICENSE)
+![Status: pre-release development](https://img.shields.io/badge/status-pre--release-454752)
+[![Flutter and Electron clients](https://img.shields.io/badge/clients-Flutter_%C2%B7_Electron-454752)](#platforms)
 
-```sh
+English · [简体中文](README.zh-CN.md)
+
+Black Hole IM is an open-source, self-hosted messenger for teams and communities that want to run their own communication infrastructure. Run a server under your domain, decide who can connect and register, and use the same app to access other independent servers. On compatible self-hosted instances, new direct chats, groups, and channels use end-to-end encryption (E2EE) by default.
+
+[Features](#features) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Platforms](#platforms) · [Self-hosting](#self-hosting) · [Security](#security-and-privacy) · [Development](#development) · [Roadmap](#roadmap)
+
+## Features
+
+- **Self-hosting.** Deploy with Docker Compose. Each instance has a persistent identity, an optional connection key and its own registration policy. Registration defaults to invite-only and uses Twilio for SMS verification.
+- **Multiple servers.** Save HTTPS servers and switch on mobile or open separate windows on Windows. Accounts, device identities, pending sends and caches are scoped to the instance. The current implementation has no federation, cross-server messaging or peer-to-peer (P2P) messaging.
+- **Messages.** Use direct chats, groups, channels and contacts. Send photos, videos and files, recall messages within server limits, and see delivery and read states.
+- **Sync and notifications.** Catch up after reconnecting and sync across authorized devices. Mobile push uses FCM on Android or APNs on iOS and requires provider and build configuration. Windows shows local notifications while the app is running. Real-device push acceptance and Windows tray support are pending.
+- **Encrypted chats.** Messaging Layer Security (MLS) via OpenMLS covers messages and attachments. Devices support fingerprint verification, approval and revocation. Cross-platform release acceptance and independent security audit are pending.
+- **Voice and video.** With a separate LiveKit media service, an instance can enable calls in cloud direct chats and groups. Background incoming calls and media E2EE remain roadmap work.
+- **Administration.** Control account permissions and suspension, pause posting or ban groups and channels, and configure providers and calls. Manage invitations and registration policy with the instance CLI. Report review uses the operations console with separately configured OpenID Connect (OIDC) and per-application permissions.
+
+## Screenshots
+
+The Windows client in the dark Event Horizon theme, captured with synthetic conversations on a local development node.
+
+![Windows conversation list and chat in the dark Event Horizon theme](output/playwright/event-horizon/desktop-horizon-dark.png)
+
+<details>
+<summary>Flutter chat and browser admin console</summary>
+
+<p><img src="output/playwright/event-horizon/mobile-horizon-light.png" width="270" alt="Flutter chat in the light Event Horizon theme, using development data"></p>
+
+<p><img src="output/playwright/ui-admin-08/review-1440.png" width="900" alt="Browser report-review console using demo data"></p>
+
+</details>
+
+[More themes and launch demos](docs/design/UI_REFACTOR_PLAN.md#事件视界皮肤与品牌开屏) · [Screenshot provenance](docs/design/UI_REFACTOR_PLAN.md#readme-截图来源)
+
+## Architecture
+
+Each deployment runs its own NestJS API and WebSocket gateway behind Caddy, with PostgreSQL and a persistent attachment volume. Flutter runs OpenMLS on the device. Electron runs the shared Dart/OpenMLS package in a local worker. REST exchanges requests and sync data over HTTPS, and binary Protobuf frames carry events over WebSocket (WSS).
+
+```mermaid
+flowchart TB
+  Mobile["Flutter · Android / iOS<br/>OpenMLS on device"]
+  Desktop["Electron · Windows<br/>Local Dart / OpenMLS worker"]
+  Admin["Browser · Vue 3 admin console"]
+  Mobile --> Link["HTTPS REST + WSS (Protobuf)<br/>Choose server by origin + instance UUID"]
+  Desktop --> Link
+  Admin -->|"HTTPS · same origin"| A1
+  Admin -->|"HTTPS · same origin"| B1
+  Link --> A1
+  Link --> B1
+  subgraph A["Instance A"]
+    A1["Caddy · TLS + admin assets"] --> A2["NestJS API + WebSocket gateway"]
+    A2 --> A3[("PostgreSQL A")]
+    A2 --> A4[("Attachment volume A")]
+  end
+  subgraph B["Instance B"]
+    B1["Caddy · TLS + admin assets"] --> B2["NestJS API + WebSocket gateway"]
+    B2 --> B3[("PostgreSQL B")]
+    B2 --> B4[("Attachment volume B")]
+  end
+```
+
+Each instance can configure versioned MinIO/S3-compatible storage, SMS, SMTP and push providers. When calls are enabled, clients use a separate LiveKit media service. The default Compose stack includes the API, one-shot database migrations, PostgreSQL and Caddy serving the Vue 3 admin console. [Deployment configuration](infrastructure/self-hosted/compose.yaml) · [System design](docs/architecture/system-design.md)
+
+## Platforms
+
+The project is in pre-release development. Use the build guides to try the clients from source. The [GitHub Releases page](https://github.com/343195246/black-hole-im/releases) currently has no published packages.
+
+| Platform | Client | Build and verification |
+| --- | --- | --- |
+| Android | Flutter | [Build and device setup](apps/mobile/README.md#android-发布与系统通知) |
+| iOS | Flutter | [Xcode, signing and simulator setup](apps/mobile/README.md#ios-构建与验收) |
+| Windows x64 | Electron | [Local package and signing instructions](apps/desktop/README.md#构建-windows-客户端) |
+| Browser | Vue 3 admin console | [Admin development and build guide](frontend/README.md) |
+
+## Self-hosting
+
+Start Docker with a Compose plugin that supports `up --wait` and `config --environment`. Point a public domain at the host and allow inbound TCP 80 and 443 so Caddy can serve HTTPS.
+
+```bash
+git clone https://github.com/343195246/black-hole-im.git
+cd black-hole-im
 bash deploy.sh
 ```
 
-首次请保存终端显示的管理员密码，随后打开脚本给出的管理后台地址配置注册短信。默认凭邀请注册。再次执行同一命令会复用已有配置和数据卷。[完整部署、签发邀请与备份步骤](docs/engineering/self-hosting.md)
+1. Enter the domain and choose whether connections require an instance access key. Save the generated `admin` password and any access key shown on first setup.
+2. Open the HTTPS admin URL printed by the script. Configure and enable Twilio SMS, then use the printed command to create an invite. Registration defaults to invite-only.
+3. In the client’s server selector, enter the HTTPS URL and check the server details. Use the access key to connect to a private instance and the separate invitation code when registering if required. Repeat for each server.
 
-部署者可在本节点后台的「用户管理」调整账号登录、建群与建频道权限，在「音视频通话」启停本节点的通话。[节点管理操作说明](docs/engineering/self-hosting.md#管理本节点的账号和通话)
+On Windows, use Docker Desktop with Linux containers and Git for Windows, then run [`deploy.cmd`](deploy.cmd) from the repository root. [Self-hosting, upgrades and backups](docs/engineering/self-hosting.md) · [Client guide](docs/client-guide.md)
 
-在「群组管理」和「频道管理」搜索本节点的会话。每个群组或频道均可单独暂停发布、封禁，并可随时恢复。[群组和频道操作说明](docs/engineering/self-hosting.md#管理本节点的群组)
+## Security and privacy
 
-## 项目结构
+- **MLS chats.** Participant devices encrypt text, attachment descriptions and files before upload. Device identity private keys are generated and protected on the device. Existing authorized devices approve new ones. Compare full fingerprints through a separate trusted channel when prompted. Revocation blocks future access, while previously downloaded content may remain on a device.
+- **Cloud chats.** The server processes content and encrypts stored message bodies with an operator-controlled key. The operator can decrypt cloud message bodies and attachment descriptions.
+- **Server and device trust.** The server can see routing metadata such as room identifiers, membership, roles, timestamps and ciphertext sizes. A malicious operator can deny or delay delivery or manipulate business membership and roles. An unlocked or compromised device can expose plaintext and keys. Evidence deliberately submitted in a report is available to authorized reviewers.
+- **Release evidence.** The repository includes native MLS integration tests and a cross-platform validation matrix. Release acceptance requires an independent audit record and evidence for Android and iOS devices, Windows packages, cross-client interoperability, private-key storage, revocation, recovery and attachment encryption. The repository contains no independent security audit record.
 
-| 目录 | 用途 |
+[Encryption and threat model](docs/security/e2ee.md) · [Verification matrix](docs/security/validation.md) · [Release criteria](docs/acceptance/release.md) · [Report a vulnerability](SECURITY.md)
+
+## Development
+
+| Directory | What it contains |
 | --- | --- |
-| `backend/` | NestJS / TypeScript 服务端，SQL 迁移位于 `backend/migrations/` |
-| `frontend/` | [管理后台前端](frontend/README.md) |
-| `apps/mobile/` | Flutter 移动端，包含 `android/` 和 `ios/` 两个平台工程 |
-| `apps/desktop/` | Electron Windows 桌面端 |
-| `contracts/` | 各端共用的 OpenAPI、Protobuf 和测试向量 |
+| [`backend/`](backend/) | NestJS and TypeScript API, gateway, services and SQL migrations |
+| [`apps/mobile/`](apps/mobile/) · [`apps/desktop/`](apps/desktop/) | Flutter Android/iOS and Electron Windows clients |
+| [`frontend/`](frontend/) · [`packages/mls_client/`](packages/mls_client/) | Vue admin console and shared Dart/OpenMLS client |
+| [`contracts/`](contracts/) · [`tests/integration/`](tests/integration/) | OpenAPI, Protobuf, fixtures and integration tests |
+| [`infrastructure/`](infrastructure/) · [`scripts/`](scripts/) | Compose configurations and development scripts |
 
-## 启动本机联调
+[Local setup, environment and tests](docs/engineering/development.md) · [Database migrations](docs/database/migrations.md) · [API reference](docs/api/v1.md) · [Documentation index](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
-需要 Node.js 22.12 或更新的受支持 LTS 版本和一个本机 PostgreSQL 数据库。Docker Compose 可选。测试 API 默认监听回环地址，短信与设备证明使用联调夹具。
+## Roadmap
 
-```sh
-npm --prefix backend ci
-```
+These milestones come from the [product plan](docs/prd/mvp.md#发布路线). They describe release goals; dates and acceptance results are still open.
 
-后端联调和数据库初始化会读取项目根目录的 `.env`。新工作区可将 [配置模板](.env.example) 复制为 `.env`。
-
-使用本机 PostgreSQL 时，把 `IM_DATABASE_URL` 设为本机开发库的连接串。以有建库权限的数据库账号执行初始化。目标数据库已经由管理员创建时，账号只需有权在其中创建 schema 和表。[数据库迁移](docs/database/migrations.md)
-
-```sh
-npm --prefix backend run db:init
-```
-
-使用 Docker 时，可保留模板数据库配置并运行以下命令。Compose 只在初始化空卷时执行迁移。更改 `COMPOSE_POSTGRES_*` 时，同步更新服务端的数据库连接串。
-
-```sh
-docker compose --env-file .env -f infrastructure/docker/compose.yaml up -d --wait
-```
-
-构建并启动 NestJS 联调服务。
-
-```sh
-npm --prefix backend run dev
-```
-
-使用 pnpm 时，从根目录运行 `pnpm --dir backend dev`，或在 `backend/` 目录直接运行 `pnpm dev`。
-
-| 在 `backend/` 执行 | 用途 |
+| Milestone | Focus |
 | --- | --- |
-| `pnpm dev` | 本机开发。可连续获取短信验证码，仍需输入联调码。客户端自动提交设备证明，后端在联调验证成功后激活该设备 |
-| `pnpm dev:strict` | 严格联调。启用短信限流和验证码输错次数上限，新增设备由已授权设备审批。跑完整冒烟测试时使用此模式 |
-| `pnpm start:prod`（也可用 `pnpm start`） | 自托管入口，读取进程环境，使用随机验证码和 Ed25519 设备签名。[部署步骤](docs/engineering/self-hosting.md) |
+| V0.4 | Integrate mobile, desktop and admin clients and gather pre-release evidence |
+| V1.0 | First stable secure messaging release after safety and release acceptance |
+| V1.1 | Validate the existing LiveKit calls and extend background incoming calls and media E2EE |
+| V1.2 | Application credentials, SDKs, webhooks, quotas and developer console |
+| V2.0 | Authorized bots, AI agents and enterprise knowledge bases |
+| V3.0 | Large groups and enterprise self-hosting capabilities |
 
-回环地址已有健康的本地联调服务时，重复运行 `pnpm dev` 会报告该服务已运行。在受信任的局域网联调时，从 `backend/` 运行 `pnpm dev --host`，让测试 API 在当前终端监听所有 IPv4 网卡（`0.0.0.0`），按 `Ctrl+C` 可停止。该命令沿用 `IM_ADDR` 配置的端口。如果已有实例占用端口，启动器会报错。可在原终端按 `Ctrl+C` 停止已有实例，或运行 `pnpm dev --host --port 8081` 启动独立实例。修改数据库连接或其他服务端配置后，重启原实例才会应用配置。
+## Community and license
 
-在启动服务的终端按 `Ctrl+C` 退出。
+Open an issue for ordinary bugs or feature requests, and use the security policy for vulnerabilities. [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md)
 
-数据库连接串按 `--database-url`、`.env`、进程环境变量的顺序读取。`--env-file` 可指定另一份本地配置，其相对路径以运行命令时所在的目录为准。监听端口可以用 `--port` 指定，其余服务配置优先读取进程环境变量。`.env` 已列入 Git 忽略规则。
-
-构建后端并完成本地数据库迁移后，从仓库根目录执行冒烟测试。测试命令会启动两个独立的严格联调节点，每次分配新的应用 ID 和回环端口。合成账号和消息写入这两个测试应用。
-
-```sh
-npm --prefix tests/integration ci
-npm --prefix tests/integration run smoke
-```
-
-测试进程退出后，测试记录仍按应用 ID 隔离保存在测试使用的数据库中。日常联调 API 的默认地址是 `http://127.0.0.1:8080`，WebSocket 地址是同一端口的 `/v1/ws`。需要会话在 API 重启后继续有效时，在 `.env` 中配置固定的私有 `IM_SIGNING_KEY`。
-
-默认测试覆盖跨应用凭证、历史、发送、附件授权、同步游标和快照分页令牌。复用已有的测试节点时，用 `IM_TEST_API` 和 `IM_TEST_APP_ID` 一起指定主节点。指定第二个节点时，同样提供 `IM_TEST_SECOND_API` 和 `IM_TEST_SECOND_APP_ID`。测试在注册前核对节点身份。[联调说明](docs/engineering/development.md)
-
-设置 `IM_TEST_ATTACHMENT_LIMIT=1` 可追加 100 MB 附件完整收发及超限拒绝测试。
-
-浏览器打开 [Swagger UI](http://127.0.0.1:8080/docs) 查看并试调 REST 接口，也可下载 [OpenAPI JSON](http://127.0.0.1:8080/openapi.json)。页面读取仓库的 `contracts/openapi/v1.json`，并使用当前服务端口。需要加载其他 OpenAPI 文件时可通过 `IM_OPENAPI_FILE` 指定绝对路径。文档包含规划接口，当前联调版尚未实现的接口返回 `501`。
-
-## 服务器注册准入
-
-每个实例拥有独立、持久的 UUID。自托管模板默认凭邀请码注册，普通联调实例默认公开注册。可选择在所有聊天连接上启用实例访问密钥；此时发现、登录、附件传输和 WebSocket 都要求持钥。取得访问权后，邀请模式会在注册页面额外要求邀请码。注册策略切换立即生效。
-
-部署者在服务端本机执行以下命令。命令从项目根目录的 `.env` 或进程环境读取 `IM_DATABASE_URL` 和 `IM_APP_ID`。可在首次启动 API 前执行第一条命令，将实例设为仅邀请注册。
-
-```sh
-npm --prefix backend run instance -- mode INVITE
-npm --prefix backend run instance -- issue 1 24
-```
-
-第二条命令签发一张 24 小时内可注册 1 个账号的邀请，返回管理用的 `id` 和给受邀者的 `invite_code`。请通过私密渠道发送邀请码。运行 `npm --prefix backend run instance -- revoke <id>` 可撤销邀请，运行 `npm --prefix backend run instance -- mode PUBLIC` 可恢复公开注册。Compose 部署在 API 容器中执行相同的管理操作。[自托管部署](docs/engineering/self-hosting.md)
-
-## 启动客户端
-
-第一次连接自托管实例、邀请好友或创建频道时，可按[聊天客户端操作手册](docs/client-guide.md)操作。
-
-管理后台可通过 `npm --prefix frontend ci` 和 `npm --prefix frontend run dev` 启动。默认地址是 `http://127.0.0.1:5173`。[管理后台运行说明](frontend/README.md)
-
-各端的联调范围、依赖和测试方法见 [Electron 桌面端](apps/desktop/README.md) 与 [Flutter 移动端](apps/mobile/README.md)。
-
-Electron 桌面端在主进程访问本机 API。启用联调模式后，使用测试手机号和合成消息。
-
-```powershell
-npm --prefix apps/desktop ci
-pwsh -File scripts/start-local-client.ps1 -Client Desktop
-```
-
-在 Flutter Android 模拟器中，调试构建通过 `10.0.2.2` 访问主机的 API。Flutter SDK 和对应平台工具链须已安装。
-
-使用实体手机时，见 [Android 真机调试](apps/mobile/android-device-debugging.md)。
-
-```powershell
-pwsh -File scripts/start-local-client.ps1 -Client Mobile
-```
-
-客户端优先使用各自的 API 地址配置，留空时使用 `IM_ADDR` 的端口。Flutter 在 Android 模拟器上仍默认使用 `10.0.2.2`。启动脚本只从 `.env` 读取客户端所需配置传给应用。此阶段的联调消息没有真实端到端加密。正式载荷及跨端安全验收见 [加密验证计划](docs/security/validation.md)。
+Black Hole IM is licensed under the [GNU Affero General Public License v3.0](LICENSE).

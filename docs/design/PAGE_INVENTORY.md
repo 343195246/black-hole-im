@@ -49,6 +49,6 @@ Vue 3 + Vite，入口为 [main.js](../../frontend/src/main.js) 和 [App.vue](../
 | 审核队列及举报详情 | 应用空间、状态筛选、搜索已加载举报、详情、按权查看证据、提交处理或驳回、查看记录 | `App.vue`、[style.css](../../frontend/src/style.css) |
 | 权限与会话 | 查看运营身份、会话及各应用审核权限 | `App.vue` |
 | 服务配置 | 独立管理员登录，短信、恢复邮件、附件存储、APNs／FCM 的草稿、测试、启用及版本状态 | [ServiceConfiguration.vue](../../frontend/src/ServiceConfiguration.vue) |
-| 开发接口文档 | 导航中的 `/docs` 链接，由后端提供 Swagger UI | `App.vue`、[工程 README](../../README.md) |
+| 开发接口文档 | 导航中的 `/docs` 链接，由后端提供 Swagger UI | `App.vue`、[本机联调指南](../engineering/development.md#启动本机联调) |
 
 Flutter 的平台工程只有 Android 与 iOS，Electron 渲染层依赖 preload/IPC。独立 Web IM 在当前仓库无页面、路由或状态基线。
